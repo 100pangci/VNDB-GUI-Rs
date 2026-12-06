@@ -1,12 +1,5 @@
-# Dependencies
-node_modules/
-
-# Frontend build output
-dist/
-
-# Rust / Tauri build output
-src-tauri/target/
-src-tauri/gen/
+# Rust build output
+app/target/
 
 # Release artifacts (portable builds)
 release/
@@ -41,9 +34,6 @@ ehthumbs.db
 # Vim
 *.swp
 *.swo
-
-# Local toolchains (downloaded Node, etc.)
-.toolchain/
 
 # Test / coverage
 .coverage

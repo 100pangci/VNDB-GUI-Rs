@@ -19,31 +19,11 @@ jobs:
       - name: 拉取代码
         uses: actions/checkout@v4
 
-      - name: 安装 Tauri Linux 构建依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
-
-      - name: 配置 Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
       - name: 配置 Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: 安装依赖
-        run: npm ci --no-audit --no-fund
-
-      - name: 前端构建检查
-        run: npm run build
-
-      - name: 前端单元测试
-        run: npm test
-
       - name: 运行 Rust 测试
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path app/Cargo.toml --locked
 
   build-windows:
     name: Build Windows
@@ -51,27 +31,16 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
     env:
-      # 注入 tag 版本号（v1.0.3），前端标题与应用元数据自动跟随
+      # 注入 tag 版本号（v1.0.5），build.rs 编译期读取并写入窗口标题/产物名
       APP_VERSION: ${{ github.ref_name }}
-      # Rust 端窗口标题版本（app_version.rs 编译期读取）
       VNDB_GUI_VERSION: ${{ github.ref_name }}
 
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
 
-      - name: 配置 Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
       - name: 配置 Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: 从 tag 同步应用版本号
-        shell: bash
-        run: node -e "const fs=require('fs');const f='src-tauri/tauri.conf.json';const j=JSON.parse(fs.readFileSync(f,'utf8'));j.version=process.env.APP_VERSION.replace(/^v/,'');fs.writeFileSync(f,JSON.stringify(j,null,2)+'\n')"
 
       - name: 运行 Windows 打包脚本
         shell: cmd
@@ -100,78 +69,52 @@ jobs:
       - name: 拉取代码
         uses: actions/checkout@v4
 
-      - name: 安装 Tauri Linux 构建依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
-
-      - name: 配置 Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
       - name: 配置 Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: 从 tag 同步应用版本号
-        run: node -e "const fs=require('fs');const f='src-tauri/tauri.conf.json';const j=JSON.parse(fs.readFileSync(f,'utf8'));j.version=process.env.APP_VERSION.replace(/^v/,'');fs.writeFileSync(f,JSON.stringify(j,null,2)+'\n')"
-
-      - name: 运行 Linux 打包脚本
+      - name: 在 AlmaLinux 8 容器中构建（保持 glibc 2.28 兼容基线）
         run: |
-          chmod +x build_gui_linux.sh
-          ./build_gui_linux.sh
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            -e VNDB_GUI_VERSION \
+            -e APP_VERSION \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            almalinux:8 \
+            bash -c '
+              set -euo pipefail
+              dnf install -y --setopt=install_weak_deps=False \
+                gcc gcc-c++ make curl ca-certificates git tar xz
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable
+              source "$HOME/.cargo/env"
+              chmod +x build_gui_linux.sh
+              ./build_gui_linux.sh
+              chown -R "$HOST_UID:$HOST_GID" release app/target
+            '
 
       - name: 重命名为规范格式
         run: mv "release/VNDB-GUI-${VNDB_GUI_VERSION}" "vndb-gui-${{ github.ref_name }}-linux"
+
+      - name: 校验 glibc 最低版本不超过 2.28
+        run: |
+          MAX=$(objdump -T "vndb-gui-${{ github.ref_name }}-linux" \
+            | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n1)
+          echo "最高 GLIBC 符号版本: ${MAX:-无（静态）}"
+          if [ -n "$MAX" ]; then
+            HIGHEST=$(printf '%s\n2.28\n' "$MAX" | sort -V | tail -n1)
+            if [ "$HIGHEST" != "2.28" ]; then
+              echo "ERROR: 产物要求 glibc $MAX，高于 CPUI 基线的 2.28" >&2
+              exit 1
+            fi
+          fi
 
       - name: 上传 Linux 构建产物
         uses: actions/upload-artifact@v4
         with:
           name: linux
           path: vndb-gui-${{ github.ref_name }}-linux
-
-  build-macos:
-    name: Build macOS
-    runs-on: macos-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
-    env:
-      APP_VERSION: ${{ github.ref_name }}
-      VNDB_GUI_VERSION: ${{ github.ref_name }}
-
-    steps:
-      - name: 拉取代码
-        uses: actions/checkout@v4
-
-      - name: 配置 Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - name: 配置 Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: 从 tag 同步应用版本号
-        run: node -e "const fs=require('fs');const f='src-tauri/tauri.conf.json';const j=JSON.parse(fs.readFileSync(f,'utf8'));j.version=process.env.APP_VERSION.replace(/^v/,'');fs.writeFileSync(f,JSON.stringify(j,null,2)+'\n')"
-
-      - name: 安装依赖
-        run: npm ci --no-audit --no-fund
-
-      - name: 构建 macOS 应用
-        run: npm run tauri build
-
-      - name: 打包 .app 为 zip
-        run: |
-          cd src-tauri/target/release/bundle/macos
-          ditto -c -k --sequesterRsrc VNDB-GUI.app "$GITHUB_WORKSPACE/vndb-gui-${{ github.ref_name }}-macos.zip"
-
-      - name: 上传 macOS 构建产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: vndb-gui-${{ github.ref_name }}-macos.zip
 
   release:
     name: Create Release
@@ -180,7 +123,6 @@ jobs:
     needs:
       - build-windows
       - build-linux
-      - build-macos
 
     steps:
       - name: 拉取代码
@@ -210,5 +152,4 @@ jobs:
           files: |
             artifacts/windows/vndb-gui-${{ github.ref_name }}-windows.exe
             artifacts/linux/vndb-gui-${{ github.ref_name }}-linux
-            artifacts/macos/vndb-gui-${{ github.ref_name }}-macos.zip
           body_path: release_body.md

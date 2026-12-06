@@ -1,0 +1,62 @@
+//! Integration tests, one module per area, built as one program so that a change links and starts
+//! one test binary instead of one per file. `i18n` and `zero_alloc` are separate programs: one
+//! installs translations for the whole process, the other replaces its allocator.
+
+mod common;
+
+mod access;
+mod accordion;
+mod actions;
+mod api;
+mod avatar;
+mod bidi;
+mod calendar;
+mod color_picker;
+mod combobox;
+mod controls;
+mod custom_widgets;
+mod design;
+mod dialog;
+mod drawer;
+mod dropdown_menu;
+mod editing;
+mod focus;
+mod focus_return;
+mod form;
+mod frame;
+mod icons;
+mod ime;
+mod interaction;
+mod jpeg;
+mod keys;
+mod layout_model;
+mod local;
+mod locale;
+mod menu_bar;
+mod modal_focus;
+mod nesting;
+mod number;
+mod parallel;
+mod partial;
+mod password;
+mod png;
+mod popups;
+mod radio_group;
+mod requests;
+mod resizable;
+mod rich_text;
+mod select;
+mod selection;
+mod sheet;
+mod skeleton;
+mod sorting;
+mod states;
+mod stick_to_end;
+mod table_selection;
+mod theme;
+mod toggle;
+mod tree;
+mod values;
+mod variants;
+mod widgets;
+mod windows;
