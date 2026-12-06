@@ -1,0 +1,89 @@
+name: Update CPUI
+
+on:
+  schedule:
+    # 每天 03:17 UTC 检查一次，避开整点的高峰。
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  update:
+    name: Check and update vendored CPUI
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 检查新版本并重放补丁
+        id: update
+        run: |
+          set +e
+          bash scripts/update_cpui.sh --check
+          status=$?
+          set -e
+          if [ "$status" -eq 10 ]; then
+            bash scripts/update_cpui.sh
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -eq 0 ]; then
+            echo "CPUI 已是最新。"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "检查更新失败（退出码 $status）。" >&2
+            exit 1
+          fi
+
+      - name: 读取新版本号
+        id: version
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' app/vendor/cpui/Cargo.toml | head -n1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: 格式检查与静态检查
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          # 不带 --all：vendor/cpui 保持上游原样，避免无关的格式改动混进补丁。
+          cargo fmt --manifest-path app/Cargo.toml --check
+          cargo clippy --manifest-path app/Cargo.toml --all-targets -- -D warnings
+
+      - name: 运行测试
+        if: steps.update.outputs.changed == 'true'
+        run: cargo test --manifest-path app/Cargo.toml --locked
+
+      - name: 创建或更新 PR
+        if: steps.update.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          # 用 PAT 而不是 GITHUB_TOKEN，PR 才能触发常规 CI；没有配置时退回默认 token。
+          token: ${{ secrets.CPUI_UPDATE_TOKEN || github.token }}
+          branch: update-cpui
+          delete-branch: true
+          title: "Update CPUI to ${{ steps.version.outputs.version }}"
+          body: |
+            自动更新内置的 CPUI 副本到 **${{ steps.version.outputs.version }}**。
+
+            - 从 crates.io 下载新版本并替换 `app/vendor/cpui`
+            - 重放 `app/vendor/patches/` 下的补丁（右键菜单所需的选区/编辑命令接口）
+              - `cpui-text-edit.patch`：为 `TextInput` 增加外部编辑命令、选区读取接口，
+                以及 `Ui::selected_label_text` 用于可选中文字的复制
+            - 重新生成 `app/Cargo.lock`，并已通过 fmt / clippy / test
+
+            请审查补丁在新版本上的语义是否仍成立（尤其 `context.rs`、`ui.rs`
+            与 `ui/text_input*` 附近的改动）后再合并。
+
+      - name: 上报失败原因
+        if: failure() && steps.update.outputs.changed != 'true'
+        run: |
+          echo "::error::CPUI 更新失败：大概率是补丁无法应用到新版本，需要人工更新 app/vendor/patches/ 后重试。日志见上一步。"

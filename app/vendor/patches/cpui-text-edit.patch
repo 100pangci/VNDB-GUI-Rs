@@ -1,0 +1,259 @@
+diff --git a/src/context/text.rs b/src/context/text.rs
+index 4ca7b35..e8d1a39 100644
+--- a/src/context/text.rs
++++ b/src/context/text.rs
+@@ -407,7 +407,7 @@ impl Context {
+         }
+     }
+ 
+-    fn text_of_node(&self, node: u32) -> &str {
++    pub(crate) fn text_of_node(&self, node: u32) -> &str {
+         match &self.elements[node as usize] {
+             Content::Text { text, .. } | Content::Rich { text, .. } => {
+                 &self.strings[text.start as usize..text.end as usize]
+diff --git a/src/context.rs b/src/context.rs
+index f519c8b..88c08a5 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -30,6 +30,7 @@ use crate::paint::paint;
+ use crate::style::{Direction, Style};
+ use crate::theme::Theme;
+ use crate::ui::Ui;
++use crate::ui::TextEditCommand;
+ use crate::ui::tree::TreeLine;
+ use crate::window::{Attention, Window};
+ use crate::wrap::Wrapped;
+@@ -357,6 +358,8 @@ pub struct Context {
+     pub(crate) input_lines: Vec<(u32, u32)>,
+     /// Scratch: byte ranges of lines in an input's text.
+     pub(crate) scratch_lines: Vec<(usize, usize)>,
++    /// An editing command from a context menu, for the input of the id to run this frame.
++    pub(crate) text_command: Option<(Id, TextEditCommand)>,
+ 
+     pub(crate) hot: Option<Id>,
+     /// Topmost vertical and horizontal scroll areas under the pointer.
+@@ -389,7 +392,7 @@ pub struct Context {
+     pub(crate) ime: Option<ImeTarget>,
+     pub(crate) repaint: bool,
+     /// This pass handled input that may change app state: build again.
+-    settle: bool,
++    pub(crate) settle: bool,
+     /// This pass relied on unknown or stale layout: build again.
+     pub(crate) relayout: bool,
+     /// Window size of the last pass; a change invalidates widget positions.
+@@ -543,6 +546,7 @@ impl Context {
+             edits: IdMap::default(),
+             input_lines: Vec::new(),
+             scratch_lines: Vec::new(),
++            text_command: None,
+             hot: None,
+             hot_scroll: [None; 2],
+             active: None,
+@@ -758,6 +762,8 @@ impl Context {
+     }
+ 
+     fn begin(&mut self) {
++        // A command asked for in an earlier frame but not run by its input is stale.
++        self.text_command = None;
+         // The framework's text follows the installed translations' language.
+         #[cfg(feature = "i18n")]
+         if let Some(locale) = crate::i18n::locale_since(&mut self.translations_seen) {
+diff --git a/src/lib.rs b/src/lib.rs
+index b23f671..e5f1d96 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -199,7 +199,7 @@ pub use ui::{
+     Menu, MenuBar, MenuItem, Num, NumberInput, Painter, Popover, Progress, Radio, RangeSlider,
+     Resizable, ResizableSecond, Response, RichText, RichTextUi, Select, Sheet, SidebarItem, Slider,
+     Sort, SortDirection, Spinner, Switch, Table, TableColumn, TableResponse, TableRow, Tabs, Text,
+-    TextInput, TextRun, Toast, ToastPosition, Toggle, ToggleGroup, ToggleGroupUi, ToggleItem, Tone,
+-    Tree, TreeItem, TreeUi, Ui, Widget,
++    TextEditCommand, TextInput, TextRun, Toast, ToastPosition, Toggle, ToggleGroup, ToggleGroupUi,
++    ToggleItem, Tone, Tree, TreeItem, TreeUi, Ui, Widget,
+ };
+ pub use window::{Attention, TitleBarInsets, Window};
+diff --git a/src/ui/text_input/editor.rs b/src/ui/text_input/editor.rs
+index 8ba9f10..b1213ab 100644
+--- a/src/ui/text_input/editor.rs
++++ b/src/ui/text_input/editor.rs
+@@ -17,6 +17,8 @@ use crate::input::Key;
+ use crate::ui::{Response, Ui};
+ use crate::wrap::Wrapped;
+ 
++use super::TextEditCommand;
++
+ pub(super) const DOT: &str = "•";
+ 
+ /// One dot per character. Does not allocate up to the length of the built-in dot string.
+@@ -519,6 +521,38 @@ impl Editor<'_, '_> {
+         edited
+     }
+ 
++    /// Runs a command from a context menu, such as Cut or Paste. Returns whether the text
++    /// changed.
++    pub(super) fn external(&mut self, ctx: &mut Context, command: TextEditCommand) -> bool {
++        let selected = self.cursor.has_selection();
++        let command = match command {
++            TextEditCommand::Copy | TextEditCommand::Cut if self.layout.password || !selected => {
++                return false;
++            }
++            TextEditCommand::Cut | TextEditCommand::Paste if self.read_only => return false,
++            command => command,
++        };
++        if matches!(command, TextEditCommand::Copy | TextEditCommand::Cut) {
++            ctx.clipboard = Some(self.value[self.cursor.selection()].to_owned());
++        }
++        let edited = match command {
++            TextEditCommand::Cut => edit::delete(self.value, &mut self.cursor),
++            TextEditCommand::Paste => {
++                let text = crate::platform::clipboard_text().unwrap_or_default();
++                self.insert(&flatten(&text, self.multiline))
++            }
++            TextEditCommand::SelectAll => {
++                self.cursor = Cursor::all(self.value);
++                false
++            }
++            TextEditCommand::Copy => false,
++        };
++        if edited {
++            self.relayout();
++        }
++        edited
++    }
++
+     /// Applies what was typed and the keys pressed this frame, and records a change or a
+     /// submission in `response`.
+     pub(super) fn keys(&mut self, ctx: &mut Context, response: &mut Response) {
+diff --git a/src/ui/text_input.rs b/src/ui/text_input.rs
+index 693a45e..3a95413 100644
+--- a/src/ui/text_input.rs
++++ b/src/ui/text_input.rs
+@@ -17,6 +17,19 @@ mod editor;
+ 
+ use editor::{Editor, Layout};
+ 
++/// An editing command for a text input, run with [`Ui::edit_text_input`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TextEditCommand {
++    /// Copies the selection to the clipboard.
++    Copy,
++    /// Copies the selection to the clipboard and deletes it.
++    Cut,
++    /// Replaces the selection with the clipboard's text.
++    Paste,
++    /// Selects all of the text.
++    SelectAll,
++}
++
+ /// A text input, declared with [`Ui::text_input`].
+ ///
+ /// # Examples
+@@ -473,6 +486,12 @@ impl Widget for TextInput<'_> {
+         if focused {
+             editor.keys(ctx, &mut response);
+         }
++        // A command from a context menu, sent with `Ui::edit_text_input`.
++        if !disabled && ctx.text_command.is_some_and(|(target, _)| target == id) {
++            if let Some((_, command)) = ctx.text_command.take() {
++                response.changed |= editor.external(ctx, command);
++            }
++        }
+ 
+         let caret_point = editor.caret_point();
+         scroll = editor.scroll_to(caret_point, scroll, view, line);
+diff --git a/src/ui.rs b/src/ui.rs
+index b31117f..eefa361 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -79,7 +79,7 @@ pub use switch::Switch;
+ pub use table::{Sort, SortDirection, Table, TableColumn, TableResponse, TableRow};
+ pub use tabs::Tabs;
+ pub use text::Text;
+-pub use text_input::TextInput;
++pub use text_input::{TextEditCommand, TextInput};
+ pub use toast::{Toast, ToastPosition};
+ pub use toggle::Toggle;
+ pub use toggle_group::{ToggleGroup, ToggleGroupUi, ToggleItem};
+@@ -521,6 +521,82 @@ impl<'a> Ui<'a> {
+         (self.ctx.clipboard.clone()).or_else(crate::platform::clipboard_text)
+     }
+ 
++    /// The byte range of a text input's selection, `None` if nothing is selected.
++    ///
++    /// The range is from the input's last frame. It is empty in the frame the input first
++    /// appears, and after the text was changed from outside.
++    ///
++    /// # Examples
++    ///
++    /// ```
++    /// # let mut query = String::new();
++    /// # cpui::doctest::show(move |ui| {
++    /// let search = ui.text_input(&mut query).response();
++    /// if let Some(range) = ui.text_input_selection(&search) {
++    ///     let _ = &query[range];
++    /// }
++    /// # });
++    /// ```
++    pub fn text_input_selection(&self, response: &Response) -> Option<Range<usize>> {
++        let (cursor, _, _) = *self.ctx.carets.get(&response.id)?;
++        let range = cursor.selection();
++        (!range.is_empty()).then_some(range)
++    }
++
++    /// Runs an editing command on a text input, such as the Cut, Copy or Paste of a context
++    /// menu. The command applies in this frame's build passes, and a change of the text is
++    /// reported by the input's [`changed`](Response::changed).
++    ///
++    /// It runs through the input's own editing: a password is not copied, a read-only input is
++    /// not cut or pasted into, and a single-line input turns line breaks of pasted text into
++    /// spaces. Commands other than SelectAll act on the selection; the input should hold the
++    /// focus, as a click on its context menu gives it.
++    ///
++    /// # Examples
++    ///
++    /// ```
++    /// # use cpui::TextEditCommand;
++    /// # let mut text = String::from("Copy me");
++    /// # cpui::doctest::show(move |ui| {
++    /// let field = ui.text_input(&mut text).response();
++    /// if ui.button("Select all").clicked() {
++    ///     ui.edit_text_input(&field, TextEditCommand::SelectAll);
++    /// }
++    /// # });
++    /// ```
++    pub fn edit_text_input(&mut self, response: &Response, command: TextEditCommand) {
++        self.ctx.text_command = Some((response.id, command));
++        // The input may already be declared this pass: build again to run the command.
++        self.ctx.settle = true;
++    }
++
++    /// The text selected in a label, `None` if nothing is selected.
++    ///
++    /// # Examples
++    ///
++    /// ```
++    /// # cpui::doctest::show(move |ui| {
++    /// let text = ui.text("Select some of this").selectable().response();
++    /// ui.context_menu(&text).children(|ui| {
++    ///     if ui.menu_item("Copy").clicked()
++    ///         && let Some(selected) = ui.selected_label_text()
++    ///     {
++    ///         ui.copy_text(selected);
++    ///     }
++    /// });
++    /// # });
++    /// ```
++    pub fn selected_label_text(&self) -> Option<String> {
++        let (id, cursor) = self.ctx.text_selection?;
++        let node = (self.ctx.selectables)
++            .iter()
++            .find(|(selectable, _)| *selectable == id)
++            .map(|&(_, node)| node)?;
++        let range = cursor.selection();
++        let text = self.ctx.text_of_node(node);
++        (!range.is_empty()).then(|| text[range].to_owned())
++    }
++
+     /// Sets the pointer shape. Call it every frame that needs it.
+     ///
+     /// # Examples

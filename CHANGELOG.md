@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- 恢复文字右键菜单（剪切 / 复制 / 粘贴），风格与行为同 v1.0.3：无选区时剪切 / 复制置灰，剪贴板为空时粘贴置灰，可选中文字（文件名预览）只提供复制；操作后焦点自动回到输入框
+- 模板 chip 右上角新增删除角标，悬停 chip 或角标时淡入，不再占用流式布局中的一个位置
+- 内置打过补丁的 CPUI 副本（`app/vendor/cpui`，补丁见 `app/vendor/patches/`），为右键菜单增加输入框选区与编辑命令接口
+- GitHub Actions 每日检查 CPUI 新版本，自动重放补丁、跑检查与测试并提交更新 PR（`update-cpui.yml`）；补丁冲突时工作流失败提示人工处理
+
+### Changed
+- Windows 和 Linux 改用 CPUI 原生界面与 CPU 渲染，不再启动 WebView2 或 WebKitGTK；构建也不再需要 Node.js。
+- 主窗口布局、配色（深浅色与六套配色）、双列发行面板和控件位置按原 Vue 版还原；入场、发行行、跨列高亮、复制与链接反馈等动效保留，动画结束后不再请求重绘。
+- 发行列表改为虚拟列表。搜索、文件名生成和配置均由 Rust 处理，继续使用原有配置文件。
+- 中文界面使用简体中文字形；日文发行标题优先使用系统日文字体，不随程序打包字库。
+- CPUI 的文本输入支持键盘剪切／复制／粘贴；模板变量按钮暂时只追加到模板末尾。
+- CPUI 依赖由 crates.io 改为仓库内置的补丁副本（`path` 依赖），升级由 `scripts/update_cpui.sh` 与自动化工作流完成。
+- 目录整理：删除 Vue 前端、Tauri 配置与 npm 依赖（`src/`、`index.html`、`package.json`、`node_modules` 等），Rust crate 由 `src-tauri/` 更名为 `app/`，图标目录只保留实际使用的 `icon.ico` 与 `64x64.png`。
+
 ## [v1.0.4] — 2026-08-30
 
 ### Added
