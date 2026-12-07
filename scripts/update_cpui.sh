@@ -6,13 +6,14 @@
 #   scripts/update_cpui.sh --check      # 只检查：有更新时退出码 10，无更新 0
 #
 # 更新成功后会在仓库根目录留下改动（vendor/cpui 与 Cargo.lock），由调用方提交/开 PR。
-# 补丁冲突时脚本失败（退出码 1），不会留下半成品：vendor/cpui 会被恢复原状。
+# 补丁无法应用时保留原副本；编译或测试失败时恢复 vendor/cpui 与 Cargo.lock。
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR="$ROOT/app/vendor/cpui"
 PATCHES="$ROOT/app/vendor/patches"
+LOCK="$ROOT/app/Cargo.lock"
 CRATE=cpui
 CHECK_ONLY=false
 if [[ "${1:-}" == "--check" ]]; then
@@ -50,48 +51,64 @@ if $CHECK_ONLY; then
 fi
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+CANDIDATE="$WORK/$CRATE-$NEW"
+restore=false
+cleanup() {
+    if $restore; then
+        rm -rf "$VENDOR"
+        mv "$WORK/vendor-before" "$VENDOR"
+        if [[ -f "$WORK/Cargo.lock" ]]; then
+            mv "$WORK/Cargo.lock" "$LOCK"
+        else
+            rm -f "$LOCK"
+        fi
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 echo "下载 $CRATE-$NEW…"
 curl --proto '=https' --tlsv1.2 -sSfL "https://static.crates.io/crates/$CRATE/$CRATE-$NEW.crate" \
     -o "$WORK/$CRATE-$NEW.crate"
 tar -xzf "$WORK/$CRATE-$NEW.crate" -C "$WORK"
 
-# 替换前备份，补丁失败时恢复，避免留下无法编译的半成品。
-BACKUP="$WORK/cpui-$OLD"
-cp -a "$VENDOR" "$BACKUP"
-rm -rf "$VENDOR"
-mkdir -p "$VENDOR"
-cp -a "$WORK/$CRATE-$NEW/." "$VENDOR/"
-
 shopt -s nullglob
 PATCH_FILES=("$PATCHES"/*.patch)
 shopt -u nullglob
 if (( ${#PATCH_FILES[@]} == 0 )); then
     echo "错误：$PATCHES 下没有补丁文件。" >&2
-    rm -rf "$VENDOR" && cp -a "$BACKUP" "$VENDOR"
     exit 1
 fi
 
+# 补丁路径相对于 CPUI 根目录；从主仓库子目录执行 git apply 会跳过这些路径。
+git -C "$CANDIDATE" init --quiet
 for patch in "${PATCH_FILES[@]}"; do
     echo "应用补丁 $(basename "$patch")…"
-    if ! git -C "$VENDOR" apply --check -p1 "$patch"; then
+    if ! git -C "$CANDIDATE" apply --verbose -p1 "$patch"; then
         echo "" >&2
         echo "错误：补丁 $(basename "$patch") 无法应用到 CPUI $NEW。" >&2
         echo "上游代码可能改了补丁触及的部分，需要人工更新 $PATCHES 后重试。" >&2
-        rm -rf "$VENDOR" && cp -a "$BACKUP" "$VENDOR"
         exit 1
     fi
-    git -C "$VENDOR" apply -p1 "$patch"
+done
+rm -rf "$CANDIDATE/.git"
+
+# 带上 README/LICENSE/NOTICE 一起随副本分发。
+for file in LICENSE NOTICE README.md; do
+    [[ -e "$CANDIDATE/$file" ]] || { echo "警告：新版本缺少 $file" >&2; }
 done
 
-# 补丁基于 0.1.3 的 crate 目录结构；带上 README/LICENSE/NOTICE 一起随副本分发。
-for file in LICENSE NOTICE README.md; do
-    [[ -e "$VENDOR/$file" ]] || { echo "警告：新版本缺少 $file" >&2; }
-done
+cp -a "$VENDOR" "$WORK/vendor-before"
+if [[ -f "$LOCK" ]]; then
+    cp -p "$LOCK" "$WORK/Cargo.lock"
+fi
+restore=true
+rm -rf "$VENDOR"
+mv "$CANDIDATE" "$VENDOR"
 
 echo "刷新 Cargo.lock（不带 --locked）…"
 (cd "$ROOT/app" && cargo check --quiet)
-(cd "$ROOT/app" && cargo test --quiet --lib)
+(cd "$ROOT/app" && cargo test --quiet --locked)
+restore=false
 
 echo "CPUI 已从 $OLD 更新到 $NEW，补丁已重放，Cargo.lock 已刷新。"
