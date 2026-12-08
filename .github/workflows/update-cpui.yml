@@ -6,6 +6,10 @@ on:
     - cron: "17 3 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: update-cpui
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pull-requests: write
@@ -20,6 +24,9 @@ jobs:
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
 
       - name: 配置 Rust
         uses: dtolnay/rust-toolchain@stable
@@ -68,8 +75,13 @@ jobs:
         with:
           # 用 PAT 而不是 GITHUB_TOKEN，PR 才能触发常规 CI；没有配置时退回默认 token。
           token: ${{ secrets.CPUI_UPDATE_TOKEN || github.token }}
+          base: ${{ github.event.repository.default_branch }}
           branch: update-cpui
+          add-paths: |
+            app/vendor/cpui
+            app/Cargo.lock
           delete-branch: true
+          commit-message: "Update CPUI to ${{ steps.version.outputs.version }}"
           title: "Update CPUI to ${{ steps.version.outputs.version }}"
           body: |
             自动更新内置的 CPUI 副本到 **${{ steps.version.outputs.version }}**。
