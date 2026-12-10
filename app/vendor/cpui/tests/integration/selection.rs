@@ -1,6 +1,7 @@
 //! Selecting and copying labels, and double-click word selection in inputs.
 
-use cpui::{App, Context, Key, Offscreen, Rect, Style, Theme, Ui};
+use crate::common::Driver;
+use cpui::{App, Key, Rect, Style, Ui};
 
 struct Page {
     name: String,
@@ -17,90 +18,72 @@ impl App for Page {
     }
 }
 
-struct Driver {
-    r: Offscreen,
-    ctx: Context,
-    app: Page,
+fn page() -> Driver<Page> {
+    Driver::new(Page {
+        name: "alpha beta".into(),
+        input: Rect::new(0.0, 0.0, 0.0, 0.0),
+    })
 }
 
-impl Driver {
-    fn new() -> Driver {
-        let mut d = Driver {
-            r: Offscreen::new(400.0, 300.0, 1.0).unwrap(),
-            ctx: Context::new(Theme::light()),
-            app: Page {
-                name: "alpha beta".into(),
-                input: Rect::new(0.0, 0.0, 0.0, 0.0),
-            },
-        };
-        d.frame();
-        d
-    }
+fn press(d: &mut Driver<Page>, at: (f32, f32)) {
+    d.ctx.input.pointer = Some(at);
+    (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+    d.frame();
+}
 
-    fn frame(&mut self) {
-        self.ctx.frame(&mut self.r, &mut self.app);
-    }
+fn release(d: &mut Driver<Page>) {
+    (d.ctx.input.released, d.ctx.input.down) = (true, false);
+    d.frame();
+}
 
-    fn press(&mut self, at: (f32, f32)) {
-        self.ctx.input.pointer = Some(at);
-        (self.ctx.input.pressed, self.ctx.input.down) = (true, true);
-        self.frame();
-    }
-
-    fn release(&mut self) {
-        (self.ctx.input.released, self.ctx.input.down) = (true, false);
-        self.frame();
-    }
-
-    fn copied(&mut self) -> Option<String> {
-        self.ctx.input.keys.push(Key::Copy);
-        self.ctx.frame(&mut self.r, &mut self.app).clipboard
-    }
+fn copied(d: &mut Driver<Page>) -> Option<String> {
+    d.ctx.input.keys.push(Key::Copy);
+    d.frame().clipboard
 }
 
 #[test]
 fn dragging_across_a_selectable_label_selects_its_text() {
-    let mut d = Driver::new();
-    d.press((20.0, 28.0));
+    let mut d = page();
+    press(&mut d, (20.0, 28.0));
     d.ctx.input.pointer = Some((370.0, 28.0));
     d.frame();
-    d.release();
-    assert_eq!(d.copied().as_deref(), Some("hello world 你好"));
-    d.press((200.0, 250.0));
-    d.release();
-    assert_eq!(d.copied(), None);
+    release(&mut d);
+    assert_eq!(copied(&mut d).as_deref(), Some("hello world 你好"));
+    press(&mut d, (200.0, 250.0));
+    release(&mut d);
+    assert_eq!(copied(&mut d), None);
 }
 
 #[test]
 fn double_click_selects_a_word_and_triple_click_everything() {
-    let mut d = Driver::new();
+    let mut d = page();
     for _ in 0..2 {
-        d.press((30.0, 28.0));
-        d.release();
+        press(&mut d, (30.0, 28.0));
+        release(&mut d);
     }
-    assert_eq!(d.copied().as_deref(), Some("hello"));
-    d.press((30.0, 28.0));
-    d.release();
-    assert_eq!(d.copied().as_deref(), Some("hello world 你好"));
+    assert_eq!(copied(&mut d).as_deref(), Some("hello"));
+    press(&mut d, (30.0, 28.0));
+    release(&mut d);
+    assert_eq!(copied(&mut d).as_deref(), Some("hello world 你好"));
 }
 
 #[test]
 fn plain_labels_are_not_selectable() {
-    let mut d = Driver::new();
-    d.press((20.0, 55.0));
+    let mut d = page();
+    press(&mut d, (20.0, 55.0));
     d.ctx.input.pointer = Some((200.0, 55.0));
     d.frame();
-    d.release();
-    assert_eq!(d.copied(), None);
+    release(&mut d);
+    assert_eq!(copied(&mut d), None);
 }
 
 #[test]
 fn double_click_in_a_text_input_keeps_the_whole_word() {
-    let mut d = Driver::new();
+    let mut d = page();
     let at = (d.app.input.x + 16.0, d.app.input.y + d.app.input.h / 2.0);
     for _ in 0..2 {
-        d.press(at);
-        d.release();
+        press(&mut d, at);
+        release(&mut d);
     }
-    assert_eq!(d.copied().as_deref(), Some("alpha"));
+    assert_eq!(copied(&mut d).as_deref(), Some("alpha"));
 }

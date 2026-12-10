@@ -23,9 +23,10 @@ sys-locale.workspace = true
 # Accessibility.
 accesskit.workspace = true
 accesskit_winit.workspace = true
-png = { workspace = true, optional = true }
 zune-jpeg = { workspace = true, optional = true }
-icu_segmenter = { workspace = true, optional = true }
+image-webp = { workspace = true, optional = true }
+# Where lines may break.
+icu_segmenter.workspace = true
 fluent-bundle = { workspace = true, optional = true }
 fluent-syntax = { workspace = true, optional = true }
 fluent-langneg = { workspace = true, optional = true }
@@ -33,13 +34,15 @@ unic-langid = { workspace = true, optional = true }
 
 [features]
 default = []
-# PNG decoding (`Bitmap::from_png`).
-png = ["dep:png"]
+# No longer needed: PNG decoding is always built in. Kept so that builds enabling it still work.
+png = []
 # JPEG decoding (`Bitmap::from_jpeg`).
 jpeg = ["dep:zune-jpeg"]
+# WebP decoding (`Bitmap::from_webp`).
+webp = ["dep:image-webp"]
 # Wraps Thai, Lao, Khmer and Myanmar between words; without it, anywhere between characters.
 # Their dictionaries add about 1.1 MB to the program.
-word-break = ["dep:icu_segmenter"]
+word-break = []
 # Translations of the application's text in Fluent files (`cpui::i18n`, `t!`).
 i18n = ["dep:fluent-bundle", "dep:fluent-syntax", "dep:fluent-langneg", "dep:unic-langid"]
 
@@ -54,14 +57,17 @@ libc.workspace = true
 objc2.workspace = true
 
 # Clipboard, file dialogs and the taskbar badge: Win32 on Windows. Other Unix desktops use X11 for
-# the clipboard (x11rb, already a softbuffer dependency) and zenity or kdialog for dialogs.
+# the clipboard (x11rb, already a softbuffer dependency), and the desktop portal, zenity or kdialog
+# for dialogs, over a Wayland window exported through the protocols winit already links.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
@@ -69,10 +75,19 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# Direct Manipulation, which follows a touchpad's gestures. The crate is in every CPUI program on
+# Windows already, through the accessibility layer, so only these features are added.
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectManipulation",
+    "Win32_System_Com",
+] }
+windows-core.workspace = true
 
 # System bar and keyboard insets are read through JNI.
 [target.'cfg(target_os = "android")'.dependencies]
@@ -80,6 +95,9 @@ jni.workspace = true
 
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))'.dependencies]
 x11rb.workspace = true
+wayland-backend.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
 
 # The browser: the page's canvas, clock, clipboard and console.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -95,7 +113,6 @@ name = "i18n"
 required-features = ["i18n"]
 
 [dev-dependencies]
-png.workspace = true
 accesskit_consumer.workspace = true
 
 [lints]

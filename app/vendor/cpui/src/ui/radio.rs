@@ -149,11 +149,11 @@ impl<V: PartialEq> Widget for Radio<'_, V> {
         if !disabled {
             ui.ctx.widgets.push((id, node));
             let first = !group.was_selected && group.target.is_none() && group.items.is_empty();
-            if focused || selected || first {
-                ui.focus_order(id, node);
-            }
+            ui.focus_item(id, node, focused || selected || first);
             group.items.push(id);
             group.selected |= selected;
+        } else {
+            ui.focus_order(id, node);
         }
         ui.ctx.locals.insert(key, (group as Box<dyn std::any::Any>, pass));
         ui.leaf(

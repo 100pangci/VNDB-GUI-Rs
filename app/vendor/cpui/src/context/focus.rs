@@ -24,12 +24,41 @@ impl Context {
     /// Focuses a widget and builds again to apply it this frame. Key-driven focus shows the ring.
     pub(crate) fn request_focus(&mut self, id: Id) {
         // Skip if focused, else per-frame callers never idle or scroll away.
-        if self.focus == Some(id) {
+        if self.has_focus(id) {
             return;
         }
         (self.focus, self.reveal_focus) = (Some(id), true);
         self.focus_visible = !self.input.shortcuts.is_empty() || !self.input.keys.is_empty();
         self.settle = true;
+    }
+
+    /// Whether widget `id` has the keyboard, itself or in one of its parts.
+    pub(crate) fn has_focus(&self, id: Id) -> bool {
+        let mut parts = self.parts.iter().chain(&self.parts_before);
+        self.focus == Some(id)
+            || parts.any(|&(whole, part)| whole == id && self.focus == Some(part))
+    }
+
+    /// Whether `id` has the focus or is about to, so that a widget keeps it built.
+    pub(crate) fn wants_focus(&self, id: Id) -> bool {
+        self.focus == Some(id) || self.deferred_focus == Some(id)
+    }
+
+    /// Hands what was asked of a widget made of parts, which is no Tab stop itself, to the part
+    /// that stands for it.
+    pub(super) fn focus_parts(&mut self) {
+        let part_of = |asked: Option<Id>| {
+            let whole = asked?;
+            if self.focusables.iter().any(|&(id, _)| id == whole) {
+                return None;
+            }
+            self.parts.iter().find(|&&(of, _)| of == whole).map(|&(_, part)| part)
+        };
+        let (focus, deferred) = (part_of(self.focus), part_of(self.deferred_focus));
+        if focus.is_some() {
+            (self.focus, self.settle) = (focus, true);
+        }
+        self.deferred_focus = deferred.or(self.deferred_focus);
     }
 
     /// Waits for layout to establish which widgets are inside an open or just closing modal.
@@ -40,6 +69,22 @@ impl Context {
             self.deferred_focus = None;
             self.request_focus(id);
         }
+    }
+
+    /// Takes the keyboard focus from the widget that has it, except an item of an open menu or
+    /// select, whose arrows are claimed from the app either way.
+    pub(crate) fn clear_focus(&mut self) {
+        // A request waiting for a modal would take the focus back once the modal closes.
+        self.deferred_focus = None;
+        // The menu may be declared after this call: then the last pass knows its items.
+        let mut items = self.menu_items.iter().chain(&self.menu_items_before);
+        if self.focus.is_some_and(|focus| items.any(|&(id, _)| id == focus)) {
+            return;
+        }
+        // Built again, widgets declared before this show no focus, and no input method opens.
+        self.settle |= self.focus.take().is_some();
+        // A widget Tab just reached would still select its text.
+        self.tabbed = None;
     }
 
     pub(super) fn apply_deferred_focus(&mut self) {
@@ -53,9 +98,16 @@ impl Context {
             .find(|&&(target, _)| target == id)
             .map(|&(_, node)| node);
         let Some(node) = node else {
-            self.deferred_focus = None;
+            // A row far from view is built only once asked for: look once more after the next
+            // pass. Once, or asking each frame for what cannot take focus would never rest.
+            if self.sought_focus.replace(id) == Some(id) {
+                self.deferred_focus = None;
+            } else {
+                self.settle = true;
+            }
             return;
         };
+        self.sought_focus = None;
         if self.layers[node as usize] >= self.modal_floor() {
             self.deferred_focus = None;
             self.request_focus(id);
@@ -65,9 +117,32 @@ impl Context {
     /// Returns whether Escape should close this popup: it is the topmost closable one, or none was
     /// laid out last pass. Also registers it as closable and claims Escape.
     pub(crate) fn escape_closes(&mut self, closer: Id) -> bool {
-        self.closers.push(closer);
+        self.closers.push((closer, None));
         self.claim_keys(crate::input::KeySet::of(&[Key::Escape]));
         self.input.keys.contains(&Key::Escape) && self.escape_target.is_none_or(|t| t == closer)
+    }
+
+    /// Registers `closer` as closable with Escape without closing it this pass.
+    pub(crate) fn register_closer(&mut self, closer: Id) {
+        self.closers.push((closer, None));
+        self.claim_keys(crate::input::KeySet::of(&[Key::Escape]));
+    }
+
+    /// Registers `closer`, laid out as `node` and passed through by the pointer, as closable with
+    /// Escape, which [`Self::is_top_closer`] then tells next pass.
+    pub(crate) fn register_closer_at(&mut self, closer: Id, node: u32) {
+        self.closers.push((closer, Some(node)));
+        self.claim_keys(crate::input::KeySet::of(&[Key::Escape]));
+    }
+
+    /// Returns whether the previous pass had anything for Escape to close.
+    pub(crate) fn has_closer(&self) -> bool {
+        self.escape_target.is_some()
+    }
+
+    /// Returns whether `closer` was the topmost closable popup in the previous pass.
+    pub(crate) fn is_top_closer(&self, closer: Id) -> bool {
+        self.escape_target == Some(closer)
     }
 
     pub(crate) fn modal_floor(&self) -> u16 {
@@ -100,27 +175,48 @@ impl Context {
     pub(super) fn move_focus(&mut self) {
         let floor = self.modal_floor();
         let (tree, clips, layers) = (&self.tree, &self.clips, &self.layers);
+        // What a table has scrolled away across is still reached, and then shown.
+        let panned = |n: usize| {
+            let rect = tree.nodes[n].rect;
+            let mut at = tree.nodes[n].parent;
+            while at != NONE && !tree.nodes[at as usize].pans {
+                at = tree.nodes[at as usize].parent;
+            }
+            at != NONE && {
+                let area = clips[at as usize].intersect(tree.nodes[at as usize].rect);
+                let beside = rect.x >= area.right() || rect.right() <= area.x;
+                let level = rect.y < area.bottom() && rect.bottom() > area.y;
+                area.w > 0.0 && area.h > 0.0 && beside && level
+            }
+        };
         // A link inside text counts by its own part shown, not its paragraph's.
         let reachable = |&&(id, node): &&(Id, u32)| {
             let n = node as usize;
             let seen = clips[n].intersect(tree.nodes[n].rect);
-            layers[n] >= floor && seen.w > 0.0 && seen.h > 0.0 && self.link_shown(id, node)
+            layers[n] >= floor
+                && (seen.w > 0.0 && seen.h > 0.0 || panned(n))
+                && self.link_shown(id, node)
         };
-        let count = self.focusables.iter().filter(reachable).count();
-        if count == 0 {
+        let all = || self.focusables.iter().filter(reachable).map(|&(id, _)| id);
+        let stops = || all().filter(|id| !self.tab_skipped.contains(id));
+        // From where the focus is, even on one Tab passes over, as after a click; around the
+        // ends, or from them without one.
+        let current = self.focus;
+        let other = |id: &Id| Some(*id) != current;
+        let next = match self.input.shift {
+            false => (all().skip_while(other).skip(1))
+                .find(|id| !self.tab_skipped.contains(id))
+                .or_else(|| stops().next()),
+            true => (all().take_while(other).filter(|id| !self.tab_skipped.contains(id)))
+                .last()
+                .or_else(|| stops().last()),
+        };
+        // None reachable, or Tab passes over them all.
+        if next.is_none() {
             return;
         }
-        let current =
-            (self.focusables.iter().filter(reachable)).position(|&(id, _)| Some(id) == self.focus);
-        let next = match (current, self.input.shift) {
-            (Some(i), false) => (i + 1) % count,
-            (Some(i), true) => (i + count - 1) % count,
-            (None, false) => 0,
-            (None, true) => count - 1,
-        };
-        let id = self.focusables.iter().filter(reachable).nth(next).map(|&(id, _)| id);
-        self.focus = id;
-        (self.focus_visible, self.tabbed, self.reveal_focus) = (true, id, true);
+        self.focus = next;
+        (self.focus_visible, self.tabbed, self.reveal_focus) = (true, next, true);
     }
 
     /// Up and Down: cycles through the topmost menu, starting at an end if focus is outside.
@@ -164,6 +260,9 @@ impl Context {
         let mut candidates = self.focusables.iter().chain(&self.menu_items);
         if let Some(&(_, node)) = candidates.find(|&&(id, _)| id == focus) {
             self.reveal_link_or_node(focus, node);
+        } else {
+            // A row far from view is built only once it has the focus, as the next pass does.
+            self.reveal_focus = self.settle;
         }
     }
 
@@ -183,8 +282,13 @@ impl Context {
         let mut parent = self.tree.nodes[node as usize].parent;
         while parent != NONE {
             let n = &self.tree.nodes[parent as usize];
-            let scroller = self.scrollers.iter().find(|&&(_, s)| s == parent);
-            if let Some(state) = scroller.and_then(|&(id, _)| self.scroll.get_mut(&id)) {
+            // Down and across, for an area that scrolls both ways.
+            let own = self.scrollers.iter().filter(|s| s.1 == parent).map(|s| s.0);
+            let followed = self.followers.iter().filter(|f| f.1 == parent);
+            for id in own.chain(followed.map(|f| super::across(f.0))) {
+                let Some(state) = self.scroll.get_mut(&id) else {
+                    continue;
+                };
                 let p = n.style.padding;
                 let len = state.viewport;
                 let (start, item) = if state.horizontal {
@@ -207,6 +311,7 @@ impl Context {
                 let moved = offset - state.offset;
                 if moved != 0.0 {
                     state.offset = offset;
+                    self.inertia.iter_mut().for_each(|i| i.stop(id));
                     self.relayout = true;
                     if state.horizontal {
                         rect.x -= moved;

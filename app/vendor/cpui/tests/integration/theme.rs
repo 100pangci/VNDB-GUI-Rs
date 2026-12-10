@@ -1,7 +1,7 @@
 //! Themes: choice by appearance, changes during a build, interaction in custom widgets and
 //! transitions with their own motion.
 
-use cpui::{App, Appearance, Color, Context, Motion, Offscreen, Rect, Theme, Ui};
+use cpui::{App, Appearance, Color, Context, Motion, Offscreen, Rect, TextScale, Theme, Ui};
 
 fn target() -> Offscreen {
     Offscreen::new(300.0, 200.0, 1.0).expect("offscreen target")
@@ -16,10 +16,15 @@ fn still() -> (Theme, Theme) {
     (still(Theme::light()), still(Theme::dark()))
 }
 
+/// The pixel at `(x, y)`.
+fn pixel(target: &Offscreen, x: f32, y: f32) -> Color {
+    let image = target.snapshot();
+    Color::hex(image.pixels[(y as u32 * image.width + x as u32) as usize] & 0x00ff_ffff)
+}
+
 /// The bottom left pixel.
 fn corner(target: &Offscreen) -> Color {
-    let image = target.snapshot();
-    Color::hex(image.pixels[((image.height - 1) * image.width) as usize] & 0x00ff_ffff)
+    pixel(target, 0.0, target.snapshot().height as f32 - 1.0)
 }
 
 #[test]
@@ -124,10 +129,8 @@ fn accent_reaches_the_painted_button() {
     let (mut r, mut ctx, mut app) = (target(), Context::new(Theme::light()), Text::default());
     ctx.set_theme(Theme::light().with_accent(Color::hex(0x16a34a)));
     ctx.frame(&mut r, &mut app);
-    let image = r.snapshot();
     let (x, y) = (app.button.x + 4.0, app.button.y + app.button.h / 2.0);
-    let pixel = image.pixels[(y as u32 * image.width + x as u32) as usize] & 0x00ff_ffff;
-    assert_eq!(pixel, 0x16a34a);
+    assert_eq!(pixel(&r, x, y), Color::hex(0x16a34a));
 }
 
 #[test]
@@ -395,4 +398,152 @@ fn a_theme_without_motion_turns_transitions_off() {
     let (shown, repaint) = eased(still().0, Motion::new(0.5).ease_in_out(), 1);
     assert_eq!(shown, [1.0]);
     assert!(!repaint);
+}
+
+/// A checked box under the app's theme and one under a scoped accent, which also sets the app's
+/// theme when `dark` and panics when `panics`.
+struct Scoped {
+    accent: Color,
+    dark: bool,
+    panics: bool,
+    builds: u32,
+    boxes: [Rect; 2],
+}
+
+impl App for Scoped {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.builds += 1;
+        let mut on = true;
+        self.boxes[0] = ui.checkbox(&mut on, "应用").response().rect();
+        let scoped = ui.theme().with_accent(self.accent);
+        ui.with_theme(scoped, |ui| {
+            self.boxes[1] = ui.checkbox(&mut on, "局部").response().rect();
+            if self.dark {
+                ui.set_theme(still().1);
+            }
+            assert!(!self.panics, "the app panics within the scope");
+        });
+    }
+}
+
+#[test]
+fn a_scoped_theme_paints_its_part_without_another_pass() {
+    let (light, dark) = still();
+    let (mut r, mut ctx) = (target(), Context::new(light));
+    let mut app = Scoped {
+        accent: Color::hex(0x16a34a),
+        dark: false,
+        panics: false,
+        builds: 0,
+        boxes: [Rect::new(0.0, 0.0, 0.0, 0.0); 2],
+    };
+    // Above the check mark.
+    let fill = |r: &Offscreen, b: Rect| pixel(r, b.x + 8.0, b.y + 2.0);
+    ctx.frame(&mut r, &mut app);
+    ctx.frame(&mut r, &mut app);
+    assert_eq!(fill(&r, app.boxes[0]), light.accent);
+    assert_eq!(fill(&r, app.boxes[1]), Color::hex(0x16a34a));
+
+    // Only the scoped part changes, in a single pass.
+    app.accent = Color::hex(0x2563eb);
+    app.builds = 0;
+    ctx.frame(&mut r, &mut app);
+    assert_eq!(app.builds, 1);
+    assert_eq!(fill(&r, app.boxes[0]), light.accent);
+    assert_eq!(fill(&r, app.boxes[1]), Color::hex(0x2563eb));
+
+    // Setting the app's theme within the scope applies to the app.
+    app.dark = true;
+    ctx.frame(&mut r, &mut app);
+    assert_eq!(corner(&r), dark.background);
+    assert_eq!(fill(&r, app.boxes[0]), dark.accent);
+
+    // A context kept after a panic within the scope builds with the app's theme again.
+    app.accent = Color::hex(0xdc2626);
+    app.panics = true;
+    let frame = std::panic::AssertUnwindSafe(|| ctx.frame(&mut r, &mut app));
+    assert!(std::panic::catch_unwind(frame).is_err());
+    app.panics = false;
+    ctx.frame(&mut r, &mut app);
+    assert_eq!(fill(&r, app.boxes[0]), dark.accent);
+}
+
+#[test]
+fn text_scales_replace_each_other_exactly() {
+    let scales = [0.85, 1.0, 1.25, 1.5, 2.25];
+    // Both platform sizes, and a denser theme.
+    for base in [
+        Theme::light().with_font_size(14),
+        Theme::light().with_font_size(13),
+        Theme::dark().compact(),
+    ] {
+        for from in scales {
+            let scaled = base.with_text_scale(from);
+            assert_eq!(scaled.with_text_scale(1.0), base, "{from}");
+            for to in scales {
+                assert_eq!(
+                    scaled.with_text_scale(to),
+                    base.with_text_scale(to),
+                    "{from} {to}"
+                );
+            }
+            // Sizes set on a scaled theme are at 1, and keep its scale.
+            let built = (base.with_font_size(16), base.compact());
+            assert_eq!(scaled.with_font_size(16), built.0.with_text_scale(from));
+            assert_eq!(scaled.compact(), built.1.with_text_scale(from));
+        }
+    }
+}
+
+/// Records the theme a window shows, a scoped theme, and the height of text sized by the app.
+#[derive(Default)]
+struct Scaled {
+    label: f32,
+    shown: Option<Theme>,
+    scoped: Option<Theme>,
+    height: f32,
+}
+
+impl App for Scaled {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let shown = ui.theme();
+        self.shown = Some(shown);
+        let compact = Theme::light().with_font_size(14).compact();
+        ui.with_theme(compact, |ui| self.scoped = Some(ui.theme()));
+        let label = self.label;
+        let (_, column) = ui.column().children_with_response(|ui| {
+            ui.text("Label").text_size(label);
+        });
+        self.height = column.rect().h;
+        // Passed back, the theme shown does not compound the scale.
+        ui.set_theme(shown.with_accent(Color::hex(0x16a34a)));
+    }
+}
+
+#[test]
+fn the_text_size_scales_each_theme_once() {
+    let base = Theme::light().with_font_size(14);
+    let run = |scale: f32, label: f32| {
+        let (mut ctx, mut target) = (Context::new(base), target());
+        ctx.set_system_text_scale(scale);
+        let mut app = Scaled {
+            label,
+            ..Scaled::default()
+        };
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        (ctx, app)
+    };
+    let (mut ctx, app) = run(1.5, 20.0);
+    let shown = app.shown.unwrap();
+    assert_eq!((shown.font_size, shown.control_height), (21.0, 40.0));
+    // A scoped theme is shown at the same scale.
+    let scoped = app.scoped.unwrap();
+    assert_eq!((scoped.font_size, scoped.control_height), (21.0, 36.0));
+    // 20 px of the app's grows as the theme's sizes do, to 27 px.
+    assert_eq!(app.height, run(1.0, 27.0).1.height);
+    // A fixed scale of 1 ignores the system's.
+    ctx.set_text_scale(TextScale::Fixed(1.0));
+    assert_eq!(ctx.theme().font_size, 14.0);
 }

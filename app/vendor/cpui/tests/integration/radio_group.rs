@@ -1,4 +1,5 @@
-//! Radio and toggle groups: arrow keys within the group, and one Tab stop for it.
+//! Radio groups, toggle groups and segmented controls: arrow keys within the group, and one Tab
+//! stop for it.
 
 use crate::common::Driver;
 use cpui::accesskit::{NodeId, Role};
@@ -169,4 +170,71 @@ fn tab_enters_a_toggle_group_at_its_pressed_toggle() {
         d.id(Role::Button, "Board"),
         "leaves the group backwards"
     );
+}
+
+struct Settings {
+    mode: u8,
+    /// Hides the "Commit" segment.
+    outside: bool,
+}
+
+impl App for Settings {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.segmented(&mut self.mode).aria_label("Mode").children(|group| {
+            group.item(0, "Off");
+            group.item(1, "Native");
+            group.item(2, "English").disabled(true);
+            group.item(3, "Auto").badge("new");
+            group.item(4, "Commit").hidden(self.outside);
+        });
+    }
+}
+
+/// A segmented control is a radio group: one chosen always, one Tab stop on it, and arrows that
+/// choose, wrapping and skipping a disabled or hidden segment.
+#[test]
+fn a_segmented_control_chooses_like_a_radio_group() {
+    let mut d = Driver::new(Settings {
+        mode: 1,
+        outside: true,
+    });
+    let present =
+        |d: &Driver<Settings>, label| d.nodes().iter().any(|(_, node)| node.label() == Some(label));
+    assert!(
+        !present(&d, "Commit"),
+        "screen readers skip a hidden segment"
+    );
+    let checked = |d: &Driver<Settings>, label| {
+        d.node(Role::RadioButton, label).toggled() == Some(cpui::accesskit::Toggled::True)
+    };
+    // Named by its label, and its badge described.
+    d.node(Role::RadioGroup, "Mode");
+    assert_eq!(d.node(Role::RadioButton, "Auto").description(), Some("new"));
+    d.click(Role::RadioButton, "Native");
+    assert!(
+        checked(&d, "Native") && d.app.mode == 1,
+        "clicking the chosen one keeps it"
+    );
+    d.click(Role::RadioButton, "English");
+    assert_eq!(d.app.mode, 1, "a disabled segment cannot be chosen");
+    // Clicking the disabled one took focus away; coming back lands on the chosen one.
+    tab(&mut d, true);
+    assert_eq!(focus(&d), d.id(Role::RadioButton, "Native"));
+    d.key(Key::Right);
+    assert_eq!(
+        (d.app.mode, focus(&d)),
+        (3, d.id(Role::RadioButton, "Auto"))
+    );
+    d.key(Key::Right);
+    assert_eq!(d.app.mode, 0, "wraps after the last");
+    d.key(Key::End);
+    assert!(checked(&d, "Auto"));
+    d.key(Key::Home);
+    assert_eq!(d.app.mode, 0);
+    // Shown again, it can be chosen.
+    d.app.outside = false;
+    d.frame();
+    assert!(present(&d, "Commit"));
+    d.key(Key::End);
+    assert_eq!(d.app.mode, 4);
 }

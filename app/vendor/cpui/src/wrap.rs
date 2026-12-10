@@ -1,9 +1,7 @@
 //! Line wrapping without allocation.
 //!
-//! Lines break after spaces, beside CJK characters, between the words of scripts written without
-//! spaces (see [`words`]) and at `\n`, only between grapheme clusters.
-//! Closing punctuation never starts a line and opening punctuation never ends one. An unbreakable
-//! run wider than the line is split by grapheme. Trailing spaces take no width. Punctuation
+//! Lines break where the Unicode line breaking algorithm allows (see [`breaks`]) and at `\n`. An
+//! unbreakable run wider than the line is split by grapheme. Trailing spaces take no width. Punctuation
 //! squeezed across a seam is measured squeezed (see [`joint`]). Text in styled runs measures
 //! each range by its runs and may keep a run on one line (see [`Measure`]).
 
@@ -12,11 +10,59 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-mod words;
+mod breaks;
 
 /// Baseline distance of wrapped lines: 1.5 × `size`, at least `line`.
 pub(crate) fn line_advance(line: f32, size: f32) -> f32 {
     (size * 1.5).max(line).round()
+}
+
+/// The vertical layout of a text's lines, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LineBox {
+    /// Height of a line.
+    pub(crate) line: f32,
+    /// Distance from one line's top to the next.
+    pub(crate) advance: f32,
+    /// Height of the glyphs, centered in a line.
+    pub(crate) glyphs: f32,
+}
+
+impl LineBox {
+    /// Lines as tall as the font, with room between wrapped ones; or `line_height` each.
+    pub(crate) fn new(m: &cpui_render::Metrics, size: f32, line_height: Option<f32>) -> LineBox {
+        let glyphs = (m.ascent + m.descent).ceil();
+        let (line, advance) = match line_height {
+            Some(height) => (height.max(0.0), height.max(0.0)),
+            None => (glyphs, line_advance(glyphs, size)),
+        };
+        LineBox {
+            line,
+            advance,
+            glyphs,
+        }
+    }
+
+    /// Height of `lines` lines, at least one.
+    pub(crate) fn height(&self, lines: usize) -> f32 {
+        self.line + self.advance * lines.saturating_sub(1) as f32
+    }
+
+    /// Top of the glyphs in a line.
+    pub(crate) fn glyph_top(&self) -> f32 {
+        (self.line - self.glyphs) / 2.0
+    }
+
+    /// How far the glyphs reach past the first and last lines.
+    pub(crate) fn overflow(&self) -> f32 {
+        (-self.glyph_top()).max(0.0)
+    }
+}
+
+impl std::hash::Hash for LineBox {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        [self.line, self.advance, self.glyphs].map(f32::to_bits).hash(h);
+    }
 }
 
 pub(crate) const ELLIPSIS: &str = "…";
@@ -89,30 +135,40 @@ impl<F: FnMut(&str) -> f32> Measure for F {
     }
 }
 
-/// Returns the bytes kept when truncating to `width`, without trailing spaces.
-pub(crate) fn truncate(text: &str, width: f32, mut width_of: impl Measure) -> usize {
+/// Returns the end of the bytes of `text[range]` kept when truncating them to `width`, without
+/// trailing spaces.
+pub(crate) fn truncate(
+    text: &str,
+    range: Range<usize>,
+    width: f32,
+    width_of: &mut impl Measure,
+) -> usize {
     let mut used = 0.0;
-    let mut end = 0;
+    let mut end = range.start;
     let mut prev = None;
-    for (at, g) in text.grapheme_indices(true) {
-        let here = at..at + g.len();
-        let seam = prev.map_or(0.0, |prev| joint(text, prev, here.clone(), &mut width_of));
-        used += width_of.width(text, here.clone()) + seam;
+    let tabbed = text[range.clone()].contains('\t');
+    for (at, g) in text[range.clone()].grapheme_indices(true) {
+        let here = range.start + at..range.start + at + g.len();
+        let seam = prev.map_or(0.0, |prev| joint(text, prev, here.clone(), width_of));
+        used = match tabbed {
+            true => width_of.width(text, range.start..here.end),
+            false => used + width_of.width(text, here.clone()) + seam,
+        };
         if used > width {
             break;
         }
         end = here.end;
         prev = Some(here);
     }
-    text[..end].trim_end_matches(' ').len()
+    range.start + text[range.start..end].trim_end_matches(BLANK).len()
 }
 
 /// Returns how much wider (usually negative) `a` and `b` are joined than measured apart.
 ///
 /// Full-width punctuation is squeezed across the seam (see `cpui-render`). Measured only when both
-/// sides are non-ASCII punctuation barred from a line start or end; otherwise 0.
+/// sides are punctuation it squeezes; otherwise 0.
 fn joint(text: &str, a: Range<usize>, b: Range<usize>, width_of: &mut impl Measure) -> f32 {
-    let punct = |c: char| !c.is_ascii() && (no_break_before(c) || no_break_after(c));
+    let punct = cpui_render::squeezable;
     let (Some(p), Some(n)) = (
         text[a.clone()].chars().next_back(),
         text[b.clone()].chars().next(),
@@ -141,8 +197,13 @@ pub(crate) fn measure(text: &str, mut width_of: impl Measure) -> (f32, f32) {
             if let Some(prev) = prev.replace(unit.clone()) {
                 line += joint(text, prev, unit.clone(), &mut width_of);
             }
+            let trimmed = trim_end(text, unit.clone());
             let full = width_of.width(text, unit.clone());
-            let visible = width_of.width(text, trim_end(text, unit));
+            let visible = if trimmed == unit {
+                full
+            } else {
+                width_of.width(text, trimmed)
+            };
             match indent {
                 // Still in the leading spaces.
                 Some(lead) if visible == 0.0 => indent = Some(lead + full),
@@ -154,15 +215,21 @@ pub(crate) fn measure(text: &str, mut width_of: impl Measure) -> (f32, f32) {
             }
             line += full;
         }
+        if paragraph.contains('\t') {
+            line = width_of.width(text, base..base + paragraph.len());
+        }
         widest_line = widest_line.max(line);
         base += paragraph.len() + 1;
     }
     (widest_line, widest_unit)
 }
 
-/// `range` without its trailing spaces.
+/// What a line may end in without counting toward its width.
+const BLANK: [char; 2] = [' ', '\t'];
+
+/// `range` without its trailing spaces and tabs.
 fn trim_end(text: &str, range: Range<usize>) -> Range<usize> {
-    range.start..range.start + text[range].trim_end_matches(' ').len()
+    range.start..range.start + text[range].trim_end_matches(BLANK).len()
 }
 
 /// Extends `unit` over the units after it that `measure` keeps on its line.
@@ -184,27 +251,95 @@ pub(crate) fn break_lines(
     text: &str,
     width: f32,
     mut width_of: impl Measure,
+    line: impl FnMut(Range<usize>),
+) -> usize {
+    wrap_lines(text, width, &mut width_of, true, usize::MAX, line)
+}
+
+/// As [`break_lines`], but passing at most `max` lines. When visible text follows the last one, it
+/// is cut to leave `room` for an ellipsis, as [`truncate`] cuts, and this returns true.
+pub(crate) fn clamp_lines(
+    text: &str,
+    width: f32,
+    max: usize,
+    room: f32,
+    mut width_of: impl Measure,
+    mut line: impl FnMut(Range<usize>),
+) -> bool {
+    let mut last = None;
+    wrap_lines(text, width, &mut width_of, true, max, |r| {
+        if let Some(before) = last.replace(r) {
+            line(before);
+        }
+    });
+    let last = last.unwrap_or(0..0);
+    if text[last.end..].trim().is_empty() {
+        line(last);
+        return false;
+    }
+    // The rest of its paragraph, cut to fit with the ellipsis.
+    let end = text[last.start..].find('\n').map_or(text.len(), |n| last.start + n);
+    let cut = truncate(text, last.start..end, width - room, &mut width_of);
+    line(last.start..cut);
+    true
+}
+
+/// As [`break_lines`], but keeping each line's trailing spaces, which still do not count toward its
+/// width, so that the caret, a selection and input method text can sit among or after them.
+fn break_editable_lines(
+    text: &str,
+    width: f32,
+    mut width_of: impl Measure,
+    line: impl FnMut(Range<usize>),
+) -> usize {
+    wrap_lines(text, width, &mut width_of, false, usize::MAX, line)
+}
+
+/// Stops after `max` lines.
+fn wrap_lines(
+    text: &str,
+    width: f32,
+    width_of: &mut impl Measure,
+    trim: bool,
+    max: usize,
     mut line: impl FnMut(Range<usize>),
 ) -> usize {
     let mut lines = 0;
+    // Returns whether `max` lines are out.
     let mut emit = |r: Range<usize>| {
-        line(trim_end(text, r));
+        line(if trim { trim_end(text, r) } else { r });
         lines += 1;
+        lines >= max
     };
     let mut base = 0;
     for paragraph in text.split('\n') {
         // `ink`: the line has visible text. `prev`: its last unit.
         let (mut start, mut used, mut ink) = (base, 0.0f32, false);
         let mut prev: Option<Range<usize>> = None;
+        // A tab reaches a stop from the start of its line, so with one, text is not measured unit
+        // by unit but from `anchor`, `anchored` from that start: the line's own, or past a tab,
+        // where a stop is.
+        let tabbed = width.is_finite() && paragraph.contains('\t');
+        let (mut anchor, mut anchored) = (base, 0.0f32);
         let mut units = units(paragraph, base).peekable();
         while let Some(unit) = units.next() {
-            let unit = glue(unit, &mut units, &width_of);
-            let visible = width_of.width(text, trim_end(text, unit.clone()));
+            let unit = glue(unit, &mut units, &*width_of);
+            let trimmed = trim_end(text, unit.clone());
+            let alone = width_of.width(text, trimmed.clone());
+            let mut visible = alone;
             let mut seam = (prev.replace(unit.clone()))
-                .map_or(0.0, |prev| joint(text, prev, unit.clone(), &mut width_of));
-            if ink && used + seam + visible > width {
-                emit(start..unit.start);
-                (start, used, ink, seam) = (unit.start, 0.0, false, 0.0);
+                .map_or(0.0, |prev| joint(text, prev, unit.clone(), width_of));
+            if tabbed && !trimmed.is_empty() {
+                let end = anchored + width_of.width(text, anchor..trimmed.end);
+                (visible, seam) = (end - used, 0.0);
+            }
+            // Blanks alone, as a tab after another, hang at the end of the line.
+            if ink && !trimmed.is_empty() && used + seam + visible > width {
+                if emit(start..unit.start) {
+                    return lines;
+                }
+                (start, used, ink, seam, visible) = (unit.start, 0.0, false, 0.0, alone);
+                (anchor, anchored) = (start, 0.0);
             }
             if !ink && visible > 0.0 && used + visible > width {
                 // Too wide alone: split by grapheme, keeping the indent with the first character.
@@ -213,18 +348,33 @@ pub(crate) fn break_lines(
                     let w = width_of.width(text, at..at + g.len());
                     let visible = !g.trim().is_empty();
                     if ink && visible && used + w > width {
-                        emit(start..at);
+                        if emit(start..at) {
+                            return lines;
+                        }
                         (start, used) = (at, 0.0);
                     }
                     used += w;
                     ink |= visible;
                 }
+                (anchor, anchored) = (start, 0.0);
                 continue;
             }
-            used += width_of.width(text, unit) + seam;
+            let full = if tabbed {
+                anchored + width_of.width(text, anchor..unit.end) - used
+            } else if trimmed == unit {
+                visible
+            } else {
+                width_of.width(text, unit.clone())
+            };
+            used += full + seam;
             ink |= visible > 0.0;
+            if tabbed && text[..unit.end].ends_with('\t') {
+                (anchor, anchored) = (unit.end, used);
+            }
         }
-        emit(start..base + paragraph.len());
+        if emit(start..base + paragraph.len()) {
+            return lines;
+        }
         base += paragraph.len() + 1;
     }
     lines
@@ -239,12 +389,16 @@ pub(crate) struct Wrapped {
     key: Option<(u32, u32, u64)>,
     /// Lines of the paragraphs wrapped again, kept to reuse its memory.
     redone: Vec<(usize, usize)>,
+    /// Whether lines are measured too, as text that scrolls across needs.
+    pub(crate) measured: bool,
+    /// The width of each line, where measured.
+    widths: Vec<f32>,
 }
 
 impl Wrapped {
-    /// Updates `lines`, last wrapped from the text this saw, to `text` at `width` as
-    /// [`break_lines`] would. `measure`, the font size's bits and the fonts' revision, changes
-    /// whenever `width_of` measures differently.
+    /// Updates `lines`, last wrapped from the text this saw, to `text` at `width`, keeping
+    /// trailing spaces for editable inputs. `measure`, the font size's bits and the fonts'
+    /// revision, changes whenever `width_of` measures differently.
     pub(crate) fn rewrap(
         &mut self,
         text: &str,
@@ -254,9 +408,14 @@ impl Wrapped {
         lines: &mut Vec<(usize, usize)>,
     ) {
         let key = Some((width.to_bits(), measure.0, measure.1));
-        if self.key != key || lines.is_empty() {
+        if self.key != key || lines.is_empty() || self.measured == self.widths.is_empty() {
             lines.clear();
-            break_lines(text, width, width_of, |r| lines.push((r.start, r.end)));
+            break_editable_lines(text, width, &mut width_of, |r| lines.push((r.start, r.end)));
+            self.widths.clear();
+            if self.measured {
+                let widths = lines.iter().map(|&(a, b)| width_of(&text[a..b]));
+                self.widths.extend(widths);
+            }
         } else if self.text != text {
             let old = self.text.as_str();
             let mut prefix = common_prefix(old.as_bytes(), text.as_bytes());
@@ -277,12 +436,16 @@ impl Wrapped {
             let to = lines.partition_point(|&(a, _)| a <= old_end);
             let redone = &mut self.redone;
             redone.clear();
-            break_lines(&text[start..end], width, &mut width_of, |r| {
+            break_editable_lines(&text[start..end], width, &mut width_of, |r| {
                 redone.push((start + r.start, start + r.end));
             });
             for line in &mut lines[to..] {
                 line.0 = line.0 + text.len() - old.len();
                 line.1 = line.1 + text.len() - old.len();
+            }
+            if self.measured {
+                let widths = redone.iter().map(|&(a, b)| width_of(&text[a..b]));
+                self.widths.splice(from..to, widths);
             }
             lines.splice(from..to, redone.drain(..));
         }
@@ -291,6 +454,11 @@ impl Wrapped {
             self.text.clear();
             self.text.push_str(text);
         }
+    }
+
+    /// The widest line, where measured.
+    pub(crate) fn widest(&self) -> f32 {
+        self.widths.iter().fold(0.0, |widest, &w| widest.max(w))
     }
 }
 
@@ -312,131 +480,12 @@ fn common_suffix(a: &[u8], b: &[u8]) -> usize {
 /// Byte ranges of the unbreakable units of the paragraph `text`, each with its trailing spaces,
 /// offset by `base`.
 fn units(text: &str, base: usize) -> impl Iterator<Item = Range<usize>> + '_ {
-    let mut graphemes = text.grapheme_indices(true).peekable();
-    let words = words::Words::of(text);
     let mut start = 0;
-    std::iter::from_fn(move || {
-        let (_, first) = graphemes.next()?;
-        let mut prev = first;
-        while let Some(&(at, next)) = graphemes.peek() {
-            if breaks_between(prev, next) || words.breaks_at(at) {
-                let unit = base + start..base + at;
-                start = at;
-                return Some(unit);
-            }
-            prev = next;
-            graphemes.next();
-        }
-        let unit = base + start..base + text.len();
-        start = text.len();
-        Some(unit)
+    breaks::breaks(text).filter(|&at| at > 0).map(move |at| {
+        let unit = base + start..base + at;
+        start = at;
+        unit
     })
-}
-
-fn breaks_between(prev: &str, next: &str) -> bool {
-    let (Some(p), Some(n)) = (prev.chars().next_back(), next.chars().next()) else {
-        return false;
-    };
-    if n == ' ' {
-        return false;
-    }
-    if p == ' ' {
-        return !no_break_before(n);
-    }
-    if no_break_after(p) || no_break_before(n) {
-        return false;
-    }
-    is_cjk(p) || is_cjk(n)
-}
-
-/// CJK, full-width and emoji characters, breakable on both sides.
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
-        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F300..=0x1FAFF
-        | 0x20000..=0x3FFFD)
-}
-
-/// Never starts a line.
-fn no_break_before(c: char) -> bool {
-    matches!(
-        c,
-        '，' | '。'
-            | '、'
-            | '；'
-            | '：'
-            | '！'
-            | '？'
-            | '）'
-            | '」'
-            | '』'
-            | '】'
-            | '》'
-            | '〉'
-            | '〕'
-            | '〗'
-            | '〙'
-            | '〛'
-            | '…'
-            | '—'
-            | '～'
-            | '・'
-            | '’'
-            | '”'
-            | '％'
-            | '·'
-            | ','
-            | '.'
-            | ';'
-            | ':'
-            | '!'
-            | '?'
-            | ')'
-            | ']'
-            | '}'
-            | '%'
-            | 'ぁ'
-            | 'ぃ'
-            | 'ぅ'
-            | 'ぇ'
-            | 'ぉ'
-            | 'っ'
-            | 'ゃ'
-            | 'ゅ'
-            | 'ょ'
-            | 'ー'
-            | 'ァ'
-            | 'ィ'
-            | 'ゥ'
-            | 'ェ'
-            | 'ォ'
-            | 'ッ'
-            | 'ャ'
-            | 'ュ'
-            | 'ョ'
-    )
-}
-
-/// Never ends a line.
-fn no_break_after(c: char) -> bool {
-    matches!(
-        c,
-        '（' | '「'
-            | '『'
-            | '【'
-            | '《'
-            | '〈'
-            | '〔'
-            | '〖'
-            | '〘'
-            | '〚'
-            | '‘'
-            | '“'
-            | '('
-            | '['
-            | '{'
-    )
 }
 
 #[cfg(test)]

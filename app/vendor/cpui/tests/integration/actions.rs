@@ -1,6 +1,6 @@
 //! Actions and keymaps: triggering, what blocks keys, and reading and writing key text.
 
-use crate::common::rect_center;
+use crate::common::{Driver, rect_center};
 use cpui::{
     Action, App, Context, Key, KeyCode, Keymap, KeymapProblem, Mods, Offscreen, Rect, Shortcut,
     Theme, Ui,
@@ -76,56 +76,36 @@ impl App for Editor {
     }
 }
 
-struct Driver {
-    target: Offscreen,
-    ctx: Context,
-    app: Editor,
+/// The editor with the keys bound and its second frame built.
+fn editor(app: Editor) -> Driver<Editor> {
+    let mut d = Driver::with_size(app, 400.0, 400.0);
+    d.ctx.set_keymap(
+        Keymap::new()
+            .bind("mod-s", Command::Save)
+            .bind("f5", Command::Rescan)
+            .bind("mod-r", Command::Rescan)
+            .bind("mod-a", Command::SelectAll)
+            .bind("j", Command::Next),
+    );
+    d.frame();
+    d
 }
 
-impl Driver {
-    fn new(app: Editor) -> Driver {
-        let mut ctx = Context::new(Theme::light());
-        ctx.set_keymap(
-            Keymap::new()
-                .bind("mod-s", Command::Save)
-                .bind("f5", Command::Rescan)
-                .bind("mod-r", Command::Rescan)
-                .bind("mod-a", Command::SelectAll)
-                .bind("j", Command::Next),
-        );
-        let mut d = Driver {
-            target: Offscreen::new(400.0, 400.0, 1.0).unwrap(),
-            ctx,
-            app,
-        };
-        d.frame();
-        d.frame();
-        d
+/// Presses `shortcut`, then draws an idle frame.
+fn press(d: &mut Driver<Editor>, shortcut: Shortcut) {
+    d.ctx.input.shortcuts.push(shortcut);
+    if let Some(key) = editing_key(shortcut) {
+        d.ctx.input.keys.push(key);
     }
+    d.frame();
+    d.frame();
+}
 
-    fn frame(&mut self) {
-        self.ctx.frame(&mut self.target, &mut self.app);
-    }
-
-    /// Presses `shortcut`, then draws an idle frame.
-    fn press(&mut self, shortcut: Shortcut) {
-        self.ctx.input.shortcuts.push(shortcut);
-        if let Some(key) = editing_key(shortcut) {
-            self.ctx.input.keys.push(key);
-        }
-        self.frame();
-        self.frame();
-    }
-
-    fn click(&mut self, r: Rect) {
-        self.ctx.input.pointer = Some(rect_center(r));
-        self.frame();
-        (self.ctx.input.pressed, self.ctx.input.down) = (true, true);
-        self.frame();
-        (self.ctx.input.released, self.ctx.input.down) = (true, false);
-        self.frame();
-        self.frame();
-    }
+fn click(d: &mut Driver<Editor>, r: Rect) {
+    d.ctx.input.pointer = Some(rect_center(r));
+    d.frame();
+    d.click_at(rect_center(r));
+    d.frame();
 }
 
 /// The editing key a host sends with a shortcut; only select all is needed.
@@ -136,20 +116,20 @@ fn editing_key(shortcut: Shortcut) -> Option<Key> {
 #[test]
 fn a_key_triggers_its_action_once() {
     for query_after in [false, true] {
-        let mut d = Driver::new(Editor {
+        let mut d = editor(Editor {
             query_after,
             ..Editor::default()
         });
-        d.press(Shortcut::command('s'));
+        press(&mut d, Shortcut::command('s'));
         assert_eq!(
             d.app.count(Command::Save),
             1,
             "query after the button: {query_after}"
         );
-        d.press(Shortcut::new(Key::F5));
-        d.press(Shortcut::command('r'));
+        press(&mut d, Shortcut::new(Key::F5));
+        press(&mut d, Shortcut::command('r'));
         assert_eq!(d.app.count(Command::Rescan), 2);
-        d.press(Shortcut::command('s').shift());
+        press(&mut d, Shortcut::command('s').shift());
         assert_eq!(
             d.app.count(Command::Save),
             1,
@@ -161,11 +141,12 @@ fn a_key_triggers_its_action_once() {
 #[test]
 fn a_bound_button_triggers_its_action_once() {
     for query_after in [false, true] {
-        let mut d = Driver::new(Editor {
+        let mut d = editor(Editor {
             query_after,
             ..Editor::default()
         });
-        d.click(d.app.save);
+        let at = d.app.save;
+        click(&mut d, at);
         assert_eq!(
             d.app.count(Command::Save),
             1,
@@ -177,33 +158,36 @@ fn a_bound_button_triggers_its_action_once() {
 
 #[test]
 fn a_disabled_action_ignores_keys_and_disables_its_buttons() {
-    let mut d = Driver::new(Editor {
+    let mut d = editor(Editor {
         busy: true,
         ..Editor::default()
     });
-    d.press(Shortcut::new(Key::F5));
-    d.click(d.app.rescan);
+    press(&mut d, Shortcut::new(Key::F5));
+    let at = d.app.rescan;
+    click(&mut d, at);
     assert_eq!(d.app.count(Command::Rescan), 0);
     d.app.busy = false;
     d.frame();
-    d.press(Shortcut::new(Key::F5));
-    d.click(d.app.rescan);
+    press(&mut d, Shortcut::new(Key::F5));
+    let at = d.app.rescan;
+    click(&mut d, at);
     assert_eq!(d.app.count(Command::Rescan), 2);
 }
 
 #[test]
 fn a_focused_text_input_keeps_its_keys() {
-    let mut d = Driver::new(Editor::default());
-    d.press(Shortcut::new('j'));
-    d.press(Shortcut::command('a'));
+    let mut d = editor(Editor::default());
+    press(&mut d, Shortcut::new('j'));
+    press(&mut d, Shortcut::command('a'));
     assert_eq!(
         (d.app.count(Command::Next), d.app.count(Command::SelectAll)),
         (1, 1)
     );
-    d.click(d.app.input);
-    d.press(Shortcut::new('j'));
-    d.press(Shortcut::command('a'));
-    d.press(Shortcut::command('s'));
+    let at = d.app.input;
+    click(&mut d, at);
+    press(&mut d, Shortcut::new('j'));
+    press(&mut d, Shortcut::command('a'));
+    press(&mut d, Shortcut::command('s'));
     assert_eq!(
         (d.app.count(Command::Next), d.app.count(Command::SelectAll)),
         (1, 1),
@@ -257,20 +241,20 @@ fn ui_shortcut_skips_keys_the_focused_widget_handles() {
 
 #[test]
 fn a_modal_dialog_keeps_keys_from_actions_outside_it() {
-    let mut d = Driver::new(Editor {
+    let mut d = editor(Editor {
         dialog: true,
         ..Editor::default()
     });
     d.frame();
-    d.press(Shortcut::new('j'));
-    d.press(Shortcut::command('s'));
+    press(&mut d, Shortcut::new('j'));
+    press(&mut d, Shortcut::command('s'));
     assert_eq!((d.app.in_dialog, d.app.count(Command::Next)), (1, 0));
     assert_eq!(d.app.count(Command::Save), 0);
 }
 
 #[test]
 fn trigger_reports_the_action_within_the_same_frame() {
-    let mut d = Driver::new(Editor::default());
+    let mut d = editor(Editor::default());
     let passes = d.app.passes;
     d.app.palette = Some(Command::Save);
     d.frame();
@@ -283,7 +267,7 @@ fn trigger_reports_the_action_within_the_same_frame() {
 
 #[test]
 fn key_for_gives_the_first_key_of_this_platform() {
-    let d = Driver::new(Editor::default());
+    let d = editor(Editor::default());
     assert_eq!(d.app.save_key, Some(Shortcut::command('s')));
     let keymap = Keymap::new().bind("cmd-,", Command::Save).bind("ctrl-alt-s", Command::Save);
     let first = keymap.keys(Command::Save).next();
@@ -315,6 +299,34 @@ fn shortcuts_parse_and_show() {
     for bad in ["", "mod-", "f13", "super-s", "mod-shift-enterr", " "] {
         assert_eq!(Shortcut::parse(bad), None, "{bad:?}");
     }
+    // Written as they are parsed, for libraries that register shortcuts with the system.
+    for text in [
+        "mod-shift-s",
+        "mod--",
+        "ctrl-alt-f2",
+        "cmd-pagedown",
+        "shift-escape",
+        "é",
+    ] {
+        let shortcut = Shortcut::parse(text).unwrap();
+        let written = shortcut.to_text().unwrap();
+        assert_eq!(
+            Shortcut::parse(&written),
+            Some(shortcut),
+            "{text} as {written}"
+        );
+    }
+    assert_eq!(
+        Shortcut::parse("Alt-Up").unwrap().to_text().as_deref(),
+        Some("alt-up")
+    );
+    let upper = Shortcut {
+        key: KeyCode::Char('S'),
+        ..Shortcut::command('s')
+    };
+    assert_eq!(upper.to_text().as_deref(), Some("mod-s"));
+    assert_eq!(Shortcut::new(Key::SelectAll).to_text(), None);
+    assert_eq!(Shortcut::new(' ').to_text(), None);
     let shown = Shortcut::parse("mod-shift-pageup").unwrap().to_string();
     if cfg!(target_vendor = "apple") {
         assert_eq!(shown, "⇧⌘⇞");

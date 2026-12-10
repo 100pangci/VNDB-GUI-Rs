@@ -1,4 +1,4 @@
-//! Indeterminate checkboxes, line tabs, range sliders and sidebar items.
+//! Indeterminate checkboxes, line tabs, range sliders, sidebar items and unframed inputs.
 
 use crate::common::{Driver, center};
 use cpui::accesskit::{Action, AriaCurrent, Role, Toggled};
@@ -188,6 +188,23 @@ fn each_thumb_of_a_range_slider_takes_the_keyboard() {
     assert_eq!((d.app.low, d.app.high), (0, 0));
 }
 
+#[test]
+fn a_range_slider_names_its_thumbs_and_takes_its_own_name_as_a_whole() {
+    struct Priced;
+    impl App for Priced {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let (mut low, mut high) = (1, 9);
+            ui.field("Price").children(|ui| {
+                ui.range_slider(&mut low, &mut high, 0..=10);
+            });
+        }
+    }
+    let d = Driver::new(Priced);
+    let whole = d.node(Role::Group, "Price");
+    let thumbs = [d.id(Role::Slider, "Minimum"), d.id(Role::Slider, "Maximum")];
+    assert_eq!(whole.children(), thumbs);
+}
+
 #[derive(Default)]
 struct Nav {
     page: u8,
@@ -246,4 +263,32 @@ fn sidebar_items_are_links_not_tabs() {
     assert!(inbox.supports_action(Action::Click) && inbox.supports_action(Action::Focus));
     assert!(inbox.children().is_empty(), "the link speaks for its text");
     assert!(!d.node(Role::Link, "Spam").supports_action(Action::Click));
+}
+
+#[derive(Default)]
+struct Composer {
+    message: String,
+    input: cpui::Rect,
+    caret: Option<cpui::Rect>,
+}
+
+impl App for Composer {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().w(200).p(8).bordered().children(|ui| {
+            let input = ui.textarea(&mut self.message).multiline(2).w_fill().unframed();
+            let input = input.response();
+            self.input = input.rect();
+            self.caret = ui.text_selection(&input).map(|s| s.caret_rect);
+        });
+    }
+}
+
+#[test]
+fn an_unframed_input_puts_its_text_at_its_edge_and_stays_an_input() {
+    let mut d = Driver::new(Composer::default());
+    d.click_node(&d.first(Role::MultilineTextInput));
+    let (input, caret) = (d.app.input, d.app.caret.unwrap());
+    assert_eq!((caret.x, caret.y), (input.x, input.y), "no padding");
+    d.type_text("Hi");
+    assert_eq!(d.app.message, "Hi");
 }

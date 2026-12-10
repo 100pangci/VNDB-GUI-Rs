@@ -19,6 +19,7 @@ struct Page {
     /// Where the runs of `text` are cut.
     cuts: &'static [usize],
     clicked: Vec<Target>,
+    middle_clicked: Vec<Target>,
     disabled: bool,
 }
 
@@ -28,6 +29,7 @@ impl Page {
             text,
             cuts,
             clicked: Vec::new(),
+            middle_clicked: Vec::new(),
             disabled: false,
         }
     }
@@ -48,7 +50,7 @@ impl App for Page {
                 })
                 .aria_label("runs");
             });
-            let clicked = ui
+            let (key, response) = ui
                 .rich_text(|t| {
                     t.text("Assigned to ");
                     t.tag("@alice", Target::User(7));
@@ -61,8 +63,12 @@ impl App for Page {
                 })
                 .selectable()
                 .disabled(self.disabled)
-                .clicked_key();
-            self.clicked.extend(clicked);
+                .key_with_response();
+            if response.clicked() {
+                self.clicked.extend(key);
+            } else {
+                self.middle_clicked.extend(key);
+            }
         });
     }
 }
@@ -83,6 +89,15 @@ impl Driver<Page> {
     fn message(&self) -> Node {
         let found = self.nodes().into_iter().find(|(_, n)| n.value() == Some(MESSAGE));
         found.expect("the message").1
+    }
+
+    /// Presses and releases the middle button on `node`.
+    fn middle_click(&mut self, node: &Node) {
+        self.ctx.input.pointer = Some(center(node));
+        (self.ctx.input.middle_pressed, self.ctx.input.middle_down) = (true, true);
+        self.frame();
+        (self.ctx.input.middle_released, self.ctx.input.middle_down) = (true, false);
+        self.frame();
     }
 
     fn copied(&mut self) -> Option<String> {
@@ -159,6 +174,12 @@ fn clicking_a_link_or_tag_reports_its_key() {
     let (_, y0, x1, y1) = bounds(&alice);
     d.click_at(((x1 + 3.0) as f32, ((y0 + y1) / 2.0) as f32));
     assert_eq!(d.app.clicked.len(), 2);
+    // The middle button reports the key apart, and takes no focus.
+    d.middle_click(&plan);
+    assert_eq!(d.app.middle_clicked, [Target::Plan]);
+    assert_eq!(d.app.clicked.len(), 2);
+    let tree = d.ctx.accessibility();
+    assert_ne!(tree.focus, d.id(Role::Link, "the plan"), "no focus");
 }
 
 #[test]

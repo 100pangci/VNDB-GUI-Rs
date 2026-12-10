@@ -50,7 +50,7 @@ struct Groups {
 
 impl App for Groups {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        let changed = ui.toggle_group(&mut self.align).children(|group| {
+        let changed = ui.toggle_group(&mut self.align).aria_label("Alignment").children(|group| {
             group.item(0, "Left");
             group.item(1, "Center");
             group.item(2, "Right").disabled(true);
@@ -70,6 +70,8 @@ fn pressed(d: &Driver<Groups>, label: &str) -> bool {
 #[test]
 fn a_group_keeps_one_pressed_or_none() {
     let mut d = Driver::new(Groups::default());
+    // Named by its label.
+    d.node(Role::Group, "Alignment");
     d.click(Role::Button, "Left");
     assert_eq!(d.app.align, Some(0));
     d.click(Role::Button, "Center");

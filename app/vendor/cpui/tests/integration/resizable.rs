@@ -8,6 +8,7 @@ struct Page {
     size: f32,
     vertical: bool,
     second: u32,
+    sized_second: bool,
 }
 
 impl App for Page {
@@ -15,6 +16,11 @@ impl App for Page {
         let vertical = self.vertical;
         let panes = ui.resizable(&mut self.size).min(100).max(400);
         let panes = if vertical { panes.vertical() } else { panes };
+        let panes = if self.sized_second {
+            panes.size_second().min_rest(250)
+        } else {
+            panes
+        };
         let rest = panes.first(|ui| {
             ui.button("左");
         });
@@ -31,6 +37,7 @@ fn page(vertical: bool) -> Driver<Page> {
         size: 200.0,
         vertical,
         second: 0,
+        sized_second: false,
     };
     Driver::with_size(app, 600.0, 400.0)
 }
@@ -50,6 +57,19 @@ fn places(d: &Driver<Page>) -> [(f64, f64); 3] {
         at(Role::Splitter, None),
         at(Role::Button, Some("右")),
     ]
+}
+
+/// Drags the divider to `x`.
+fn drag(d: &mut Driver<Page>, x: f32) {
+    let bar = center(&d.first(Role::Splitter));
+    d.ctx.input.pointer = Some(bar);
+    (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+    d.frame();
+    d.ctx.input.pointer = Some((x, bar.1));
+    d.frame();
+    (d.ctx.input.released, d.ctx.input.down) = (true, false);
+    d.frame();
+    d.frame();
 }
 
 #[test]
@@ -78,18 +98,7 @@ fn panes_sit_on_either_side_of_the_divider() {
 #[test]
 fn dragging_the_divider_resizes_within_the_limits() {
     let mut d = page(false);
-    let bar = center(&d.first(Role::Splitter));
-    let drag_to = |d: &mut Driver<Page>, x: f32| {
-        d.ctx.input.pointer = Some(bar);
-        (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
-        d.frame();
-        d.ctx.input.pointer = Some((x, bar.1));
-        d.frame();
-        (d.ctx.input.released, d.ctx.input.down) = (true, false);
-        d.frame();
-        d.frame();
-    };
-    drag_to(&mut d, 302.5);
+    drag(&mut d, 302.5);
     assert_eq!(d.app.size, 300.0, "the handle's center follows the pointer");
     assert_eq!(places(&d)[2].0, 305.0);
     d.ctx.input.pointer = Some((150.0, 50.0));
@@ -100,17 +109,6 @@ fn dragging_the_divider_resizes_within_the_limits() {
 #[test]
 fn the_limits_hold_and_leave_room_for_the_second_pane() {
     let mut d = page(false);
-    let drag = |d: &mut Driver<Page>, x: f32| {
-        let bar = center(&d.first(Role::Splitter));
-        d.ctx.input.pointer = Some(bar);
-        (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
-        d.frame();
-        d.ctx.input.pointer = Some((x, bar.1));
-        d.frame();
-        (d.ctx.input.released, d.ctx.input.down) = (true, false);
-        d.frame();
-        d.frame();
-    };
     drag(&mut d, 10.0);
     assert_eq!(d.app.size, 100.0, "not below the minimum");
     drag(&mut d, 590.0);
@@ -120,6 +118,7 @@ fn the_limits_hold_and_leave_room_for_the_second_pane() {
         size: 400.0,
         vertical: false,
         second: 0,
+        sized_second: false,
     };
     let d = Driver::with_size(app, 300.0, 200.0);
     assert_eq!(places(&d)[1].0, 195.0);
@@ -140,6 +139,22 @@ fn the_keyboard_moves_a_focused_divider() {
     assert_eq!(d.app.size, 100.0);
     d.key(Key::End);
     assert_eq!(d.app.size, 400.0);
+}
+
+#[test]
+fn the_second_pane_can_be_the_sized_one() {
+    let mut d = page(false);
+    d.app.sized_second = true;
+    d.frame();
+    // 200 for the second pane of 600, and the divider before it.
+    assert_eq!(places(&d)[2].0, 400.0);
+    drag(&mut d, 347.5);
+    assert_eq!((d.app.size, places(&d)[2].0), (250.0, 350.0));
+    // The press focused the divider.
+    d.key(Key::Left);
+    assert_eq!(d.app.size, 266.0, "the divider moves the way of the arrow");
+    drag(&mut d, 10.0);
+    assert_eq!(d.app.size, 345.0, "the first pane keeps its own minimum");
 }
 
 /// Later widgets do not fall into the split.

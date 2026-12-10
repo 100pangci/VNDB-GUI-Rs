@@ -1,6 +1,8 @@
-//! App requests: focus and the clipboard.
+//! App requests: focus, the clipboard and timed redraws.
 
-use cpui::{App, Context, Offscreen, Response, Shortcut, Theme, Ui};
+use std::time::{Duration, Instant};
+
+use cpui::{App, ClipboardImage, Context, Offscreen, Response, Shortcut, Theme, Ui};
 
 #[derive(Default)]
 struct Search {
@@ -62,20 +64,59 @@ fn copy_text_reaches_the_frame_output() {
 }
 
 #[test]
-fn clipboard_text_returns_text_copied_earlier_in_the_frame() {
-    struct Copy(Option<String>);
+fn a_timed_redraw_waits_for_the_earliest_request() {
+    struct Clock;
+    impl App for Clock {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.request_repaint_after(Duration::from_secs(60));
+            ui.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+    let mut target = Offscreen::new(300.0, 200.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::light());
+    let now = Instant::now();
+    ctx.input.time = Some(now);
+    let output = ctx.frame(&mut target, &mut Clock);
+    assert_eq!(output.wake, Some(now + Duration::from_secs(1)));
+    assert!(!output.repaint, "no frame before it");
+}
+
+#[test]
+fn the_clipboard_returns_what_was_copied_earlier_in_the_frame() {
+    /// Copies text, then an image when it has one, and reads both back.
+    struct Copy {
+        image: Option<ClipboardImage>,
+        read: (Option<String>, Option<ClipboardImage>),
+    }
     impl App for Copy {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             ui.copy_text("first\nsecond");
-            self.0 = ui.clipboard_text();
+            if let Some(image) = self.image.clone() {
+                ui.copy_image(image);
+            }
+            self.read = (ui.clipboard_text(), ui.clipboard_image());
         }
     }
+    let png = cpui_render::png::encode(1, 1, &[37, 99, 235, 255]);
+    let image = ClipboardImage::from_png(png).unwrap();
+
     let mut target = Offscreen::new(100.0, 100.0, 1.0).unwrap();
     let mut ctx = Context::new(Theme::light());
-    let mut app = Copy(None);
+    let mut app = Copy {
+        image: None,
+        read: (None, None),
+    };
     let output = ctx.frame(&mut target, &mut app);
-    assert_eq!(app.0.as_deref(), Some("first\nsecond"));
+    assert_eq!(app.read.0.as_deref(), Some("first\nsecond"));
     assert_eq!(output.clipboard.as_deref(), Some("first\nsecond"));
+    // The image copied after the text takes its place.
+    app.image = Some(image.clone());
+    let output = ctx.frame(&mut target, &mut app);
+    assert_eq!(app.read, (None, Some(image.clone())));
+    assert_eq!(
+        (output.clipboard, output.clipboard_image),
+        (None, Some(image))
+    );
 }
 
 #[derive(Default)]

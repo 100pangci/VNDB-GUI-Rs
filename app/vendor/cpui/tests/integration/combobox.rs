@@ -364,10 +364,13 @@ fn closing_without_choosing_puts_the_chosen_option_back() {
     d.type_text("gr");
     d.frame();
     assert_eq!(d.first(Role::ComboBox).value(), Some("gr"));
+    let field = d.first_of(Role::ComboBox).0;
     d.key(Key::Escape);
     d.frame();
     assert_eq!(d.first(Role::ComboBox).value(), Some("Banana"));
     assert_eq!((d.app.fruit, d.app.changes), (3, 0));
+    // Closing the list leaves the keyboard in the field.
+    assert_eq!(d.ctx.accessibility().focus, field);
 }
 
 #[derive(Default)]
@@ -419,7 +422,25 @@ fn several_options_are_chosen_and_removed() {
     d.click_node(&remove);
     d.frame();
     assert!(d.app.fruits.is_empty());
+    assert_eq!(d.first(Role::ComboBox).is_expanded(), Some(true));
     assert_eq!(d.app.changes, 6);
+}
+
+#[test]
+fn a_click_on_the_arrow_or_a_check_is_on_the_field_or_its_option() {
+    let mut d = Driver::new(Many::default());
+    // The arrow is past the end of the text, and a check at the end of its option.
+    let text = d.first(Role::ComboBox).bounds().unwrap();
+    d.click_at((text.x1 as f32 + 13.0, (text.y0 + text.y1) as f32 / 2.0));
+    assert_eq!(d.first(Role::ComboBox).is_expanded(), Some(true));
+    d.click(Role::ListBoxOption, "Banana");
+    d.frame();
+    let option = d.node(Role::ListBoxOption, "Banana").bounds().unwrap();
+    d.click_at((
+        option.x1 as f32 - 13.0,
+        (option.y0 + option.y1) as f32 / 2.0,
+    ));
+    assert!(d.app.fruits.is_empty());
 }
 
 struct NumberedLabel {
@@ -506,4 +527,33 @@ fn a_long_list_builds_and_formats_the_options_near_view_and_follows_the_keyboard
     assert_eq!(d.first(Role::ListBox).size_of_set(), Some(0));
     d.key(Key::Enter);
     assert_eq!(d.app.value, 100);
+}
+
+#[test]
+fn a_field_over_a_combobox_scrolled_out_of_view_takes_the_press() {
+    #[derive(Default)]
+    struct Scrolled {
+        name: String,
+        fruit: u8,
+    }
+
+    impl App for Scrolled {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.text_input(&mut self.name).w(200);
+            ui.scroll().h(80).children(|ui| {
+                ui.combobox(&mut self.fruit, &FRUITS).w(200);
+                ui.column().h(200);
+            });
+        }
+    }
+
+    let mut d = Driver::new(Scrolled::default());
+    // The combobox scrolls up under the field.
+    d.ctx.input.pointer = Some((50.0, 60.0));
+    d.ctx.input.scroll = 40.0;
+    d.frame();
+    let name = d.first(Role::TextInput);
+    d.click_node(&name);
+    d.type_text("Kiwi");
+    assert_eq!(d.app.name, "Kiwi");
 }

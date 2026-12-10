@@ -1,5 +1,7 @@
-//! Sliders, tabs, progress bars and bitmaps.
+//! Sliders, tabs, progress bars, bitmaps and bitmap icons.
 
+use crate::common::Driver;
+use cpui::accesskit::Role;
 use cpui::{App, Bitmap, Context, Key, Offscreen, Rect, Style, Theme, Ui};
 
 #[derive(Default)]
@@ -147,4 +149,164 @@ fn bitmaps_check_their_size_and_draw_without_redrawing_when_unchanged() {
     let reds = image.pixels.iter().filter(|&&p| p & 0xffffff == 0xff0000).count();
     let greens = image.pixels.iter().filter(|&&p| p & 0xffffff == 0x00ff00).count();
     assert_eq!((reds, greens), (4, 4));
+}
+
+#[test]
+fn bitmaps_drawn_smaller_average_the_pixels_they_cover() {
+    struct Images(Vec<(Bitmap, (f32, f32))>, Vec<Rect>);
+    impl App for Images {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.1 = (self.0.iter())
+                .map(|(bitmap, (w, h))| ui.image(bitmap).size(*w, *h).response().rect())
+                .collect();
+        }
+    }
+    let gray = |v: u8| [v, v, v, 255];
+    // Black, white and black two pixels wide: each covers one and a half.
+    let thirds = [gray(0), gray(255), gray(0)].concat();
+    // A 4 × 4 checkerboard 2 × 2: each covers two white pixels of four.
+    let board: Vec<u8> =
+        (0..16).flat_map(|i| gray(if (i + i / 4) % 2 == 0 { 255 } else { 0 })).collect();
+    // Red beside clear, one pixel wide: half covered, and still red.
+    let edge = [[255, 0, 0, 255], [0, 0, 0, 0]].concat();
+    let images = vec![
+        (Bitmap::from_rgba(3, 1, thirds).unwrap(), (2.0, 1.0)),
+        (Bitmap::from_rgba(4, 4, board).unwrap(), (2.0, 2.0)),
+        (Bitmap::from_rgba(2, 1, edge).unwrap(), (1.0, 1.0)),
+    ];
+    let mut d = Driver::new(Images(images, Vec::new()));
+    d.frame();
+    let image = d.r.snapshot();
+    let at = |rect: Rect, x: f32, y: f32| {
+        let (x, y) = ((rect.x + x) as usize, (rect.y + y) as usize);
+        image.pixels[y * image.width as usize + x] & 0xff_ffff
+    };
+    let [thirds, board, edge] = d.app.1[..] else {
+        panic!("three images")
+    };
+    assert_eq!([at(thirds, 0.0, 0.0), at(thirds, 1.0, 0.0)], [0x55_5555; 2]);
+    assert_eq!(
+        [0.0, 1.0].map(|y| [at(board, 0.0, y), at(board, 1.0, y)]),
+        [[0x80_8080; 2]; 2]
+    );
+    assert_eq!(
+        at(edge, 0.0, 0.0),
+        0xff_7f7f,
+        "half red over the white background"
+    );
+}
+
+#[test]
+fn bitmaps_drawn_smaller_stay_averaged_as_they_scroll() {
+    struct Board(Bitmap, Rect);
+    impl App for Board {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.scroll().w(40).h(60).children(|ui| {
+                // At 1.5×, its top is on the middle of a pixel.
+                ui.column().pt(7).h(400).children(|ui| {
+                    self.1 = ui.image(&self.0).size(3, 3).response().rect();
+                });
+            });
+        }
+    }
+    let gray = |v: u8| [v, v, v, 255];
+    // A 1-pixel checkerboard, drawn smaller: averaged, it has neither black nor white.
+    let board = (0..36).flat_map(|i| gray(if (i + i / 6) % 2 == 0 { 255 } else { 0 }));
+    let board = Bitmap::from_rgba(6, 6, board.collect::<Vec<u8>>()).unwrap();
+    let mut target = Offscreen::new(40.0, 60.0, 1.5).unwrap();
+    let mut ctx = Context::new(Theme::light());
+    let mut app = Board(board, Rect::default());
+    ctx.frame(&mut target, &mut app);
+    for step in 0..24 {
+        (ctx.input.pointer, ctx.input.scroll) = (Some((20.0, 30.0)), 0.25);
+        (ctx.input.touch_scroll, ctx.input.down) = (true, true);
+        ctx.frame(&mut target, &mut app);
+        let image = target.snapshot();
+        // Its rect is from before this step: look a pixel inside it.
+        let px = |v: f32| (v * 1.5) as u32;
+        let r = app.1;
+        let (xs, ys) = (
+            px(r.x) + 1..px(r.right()) - 1,
+            px(r.y) + 1..px(r.bottom()) - 1,
+        );
+        for (x, y) in ys.flat_map(|y| xs.clone().map(move |x| (x, y))) {
+            let p = image.pixels[(y * image.width + x) as usize] & 0xff_ffff;
+            assert!(
+                p != 0 && p != 0xff_ffff,
+                "step {step}: {p:06x} at ({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bitmap_icon_is_scaled_into_the_icon_square_without_stretching() {
+    struct Service(Bitmap);
+    impl App for Service {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.button("Service").icon(&self.0);
+        }
+    }
+    // Four times an icon's size, twice as wide as tall.
+    let red = Bitmap::from_rgba(64, 32, [255, 0, 0, 255].repeat(64 * 32)).unwrap();
+    let theme = Theme::light();
+    let mut r = Offscreen::new(200.0, 60.0, 1.0).unwrap();
+    Context::new(theme).frame(&mut r, &mut Service(red));
+    let image = r.snapshot();
+    let (xs, ys): (Vec<u32>, Vec<u32>) = (0..image.width * image.height)
+        .filter(|&i| image.pixels[i as usize] & 0xffffff == 0xff0000)
+        .map(|i| (i % image.width, i / image.width))
+        .unzip();
+    let extent = |v: Vec<u32>| v.iter().max().unwrap() - v.iter().min().unwrap() + 1;
+    let (w, h, side) = (extent(xs), extent(ys), theme.font_size as u32 + 2);
+    assert!(w == side && h.abs_diff(side / 2) <= 1, "{w}×{h} in {side}");
+}
+
+/// Open files in a window too narrow for their tabs.
+struct Files {
+    open: Vec<u8>,
+    file: u8,
+    /// The tab asked to close, which the app removes when it likes.
+    asked: Option<u8>,
+}
+
+impl App for Files {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let tabs: Vec<(u8, String)> =
+            (self.open.iter()).map(|&n| (n, format!("文件 {n}"))).collect();
+        let mut closed = None;
+        ui.tabs(&mut self.file, &tabs).closable(&mut closed);
+        self.asked = closed.or(self.asked);
+    }
+}
+
+#[test]
+fn closable_tabs_scroll_to_the_selection_and_close() {
+    let files = Files {
+        open: (1..=8).collect(),
+        file: 1,
+        asked: None,
+    };
+    let mut d = Driver::with_size(files, 240.0, 100.0);
+    let tab = |d: &Driver<Files>, n: u8| {
+        let node = d.node(Role::Tab, &format!("文件 {n}"));
+        node.bounds().unwrap()
+    };
+    d.key(Key::Tab);
+    d.key(Key::End);
+    d.frame();
+    assert!(tab(&d, 8).x1 <= 240.0, "the selection is shown");
+    // Delete asks to close the selected tab, which stays selected until the app removes it;
+    // then the one before takes its place.
+    d.key(Key::Delete);
+    d.frame();
+    assert_eq!((d.app.asked, d.app.file), (Some(8), 8));
+    d.app.open.pop();
+    d.frame();
+    d.frame();
+    assert_eq!(d.app.file, 7);
+    // A click on another tab's button asks for that one, and selects nothing.
+    let before = tab(&d, 6);
+    d.click_at((before.x1 as f32 - 14.0, before.y0 as f32 + 12.0));
+    assert_eq!((d.app.asked, d.app.file), (Some(6), 7));
 }

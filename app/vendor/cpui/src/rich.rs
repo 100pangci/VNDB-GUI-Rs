@@ -8,10 +8,10 @@
 
 use std::ops::Range;
 
-use cpui_render::{Color, Direction, Font, FontSystem, Frame, Rect, Stroke};
+use cpui_render::{Color, Direction, Font, FontSystem, Frame, Rect, Stroke, tab_stop};
 
 use crate::element::Content;
-use crate::theme::Theme;
+use crate::paint::{Ink, rule};
 use crate::wrap::Measure;
 
 /// What a run is, which decides its look; links and tags take input.
@@ -40,6 +40,8 @@ pub(crate) struct Run {
     pub(crate) background: Option<Color>,
     pub(crate) underline: bool,
     pub(crate) line_through: bool,
+    /// Set by the application; `None` takes the paragraph's.
+    pub(crate) tabular_nums: Option<bool>,
     /// Of a link or tag: the pointer over it (0–1), held on it, and its focus ring (0–1).
     pub(crate) hover: f32,
     pub(crate) pressed: bool,
@@ -74,6 +76,7 @@ impl Run {
             background: None,
             underline: false,
             line_through: false,
+            tabular_nums: None,
             hover: 0.0,
             pressed: false,
             ring: 0.0,
@@ -127,6 +130,12 @@ impl Piece {
     fn range(&self) -> Range<usize> {
         self.text.0 as usize..self.text.1 as usize
     }
+
+    /// For the piece of a tab, as wide as to its stop whatever its font says: where byte `at`
+    /// of it is from its left.
+    fn tab_x(&self, at: usize) -> f32 {
+        if (at == 0) != self.rtl { 0.0 } else { self.w }
+    }
 }
 
 /// Measures ranges of a paragraph by its runs, for [`crate::wrap`].
@@ -136,21 +145,37 @@ pub(crate) struct RunWidths<'r> {
     pub(crate) runs: &'r [Run],
     /// Where the measured text starts in `Context::strings`.
     pub(crate) base: u32,
+    /// The paragraph's own font, which sets the tab stops.
+    pub(crate) font: Font,
 }
 
 impl Measure for RunWidths<'_> {
     fn width(&mut self, text: &str, range: Range<usize>) -> f32 {
         let (a, b) = (self.base + range.start as u32, self.base + range.end as u32);
         let first = self.runs.partition_point(|r| r.text.1 <= a);
+        let digit = match text[range].contains('\t') {
+            true => self.fonts.measure(self.font, "0"),
+            false => 0.0,
+        };
         let mut w = 0.0;
         for run in self.runs[first..].iter().take_while(|r| r.text.0 < b) {
             let (lo, hi) = (a.max(run.text.0), b.min(run.text.1));
             if lo >= hi {
                 continue;
             }
+            if lo == run.text.0 {
+                w += run.look.pad;
+            }
             let piece = (lo - self.base) as usize..(hi - self.base) as usize;
-            w += self.fonts.measure(run.look.font, &text[piece]);
-            w += run.look.pad * (u32::from(lo == run.text.0) + u32::from(hi == run.text.1)) as f32;
+            for (i, between) in text[piece].split('\t').enumerate() {
+                if i > 0 {
+                    w = tab_stop(w, digit);
+                }
+                w += self.fonts.measure(run.look.font, between);
+            }
+            if hi == run.text.1 {
+                w += run.look.pad;
+            }
         }
         w
     }
@@ -196,20 +221,40 @@ impl Line<'_> {
         pieces: &mut Vec<Piece>,
     ) -> f32 {
         let text = &self.strings[a as usize..b as usize];
+        // A tab is placed on its own, at a width of the line's.
+        let tab = |at: u32| self.strings.as_bytes()[at as usize] == b'\t';
         order.clear();
         if dir.is_rtl() || has_rtl(text) {
             // The renderer's reordering of the whole line, merged into runs of one direction.
             self.fonts.clusters(self.font, text, dir, |c| {
                 let (lo, hi) = (a + c.range.start as u32, a + c.range.end as u32);
                 match order.last_mut() {
-                    Some(last) if last.2 == c.rtl && c.rtl && hi == last.0 => last.0 = lo,
-                    Some(last) if last.2 == c.rtl && !c.rtl && lo == last.1 => last.1 = hi,
+                    Some(last) if last.2 != c.rtl || tab(lo) || tab(last.0) => {
+                        order.push((lo, hi, c.rtl));
+                    }
+                    Some(last) if c.rtl && hi == last.0 => last.0 = lo,
+                    Some(last) if !c.rtl && lo == last.1 => last.1 = hi,
                     _ => order.push((lo, hi, c.rtl)),
                 }
             });
-        } else if a < b {
-            order.push((a, b, false));
+        } else {
+            let mut from = a;
+            for (at, _) in text.match_indices('\t') {
+                let at = a + at as u32;
+                if from < at {
+                    order.push((from, at, false));
+                }
+                order.push((at, at + 1, false));
+                from = at + 1;
+            }
+            if from < b {
+                order.push((from, b, false));
+            }
         }
+        let digit = match text.contains('\t') {
+            true => self.fonts.measure(self.font, "0"),
+            false => 0.0,
+        };
         let mut x = 0.0;
         for &(lo, hi, rtl) in order.iter() {
             let first = self.runs.partition_point(|r| r.text.1 <= lo);
@@ -225,7 +270,10 @@ impl Line<'_> {
                 let (left, right) = if rtl { (ends, starts) } else { (starts, ends) };
                 let pads = (if left { pad } else { 0.0 }, if right { pad } else { 0.0 });
                 let s = &self.strings[from as usize..to as usize];
-                let w = self.fonts.measure(run.look.font, s);
+                let w = match tab(from) {
+                    true => tab_stop(x + pads.0, digit) - (x + pads.0),
+                    false => self.fonts.measure(run.look.font, s),
+                };
                 pieces.push(Piece {
                     text: (from, to),
                     run: self.first_run + i as u32,
@@ -300,7 +348,10 @@ impl Laid<'_> {
             return a as usize - self.start;
         };
         let s = &self.strings[piece.range()];
-        let at = fonts.index_at(self.font(piece), s, piece.dir(), x - piece.x);
+        let at = match s {
+            "\t" => usize::from((x - piece.x > piece.w / 2.0) != piece.rtl),
+            _ => fonts.index_at(self.font(piece), s, piece.dir(), x - piece.x),
+        };
         piece.text.0 as usize + at - self.start
     }
 
@@ -319,7 +370,10 @@ impl Laid<'_> {
             Some(p) => {
                 let s = &self.strings[p.range()];
                 let index = (at - p.text.0) as usize;
-                p.x + fonts.caret_x(self.font(p), s, p.dir(), index)
+                p.x + match s {
+                    "\t" => p.tab_x(index),
+                    _ => fonts.caret_x(self.font(p), s, p.dir(), index),
+                }
             }
             None => pieces.first().map_or(0.0, |p| p.span().0),
         };
@@ -329,7 +383,7 @@ impl Laid<'_> {
 
 /// The parts of a paragraph [`paint`] draws.
 pub(crate) struct Paint<'c> {
-    pub(crate) theme: &'c Theme,
+    pub(crate) theme: &'c Ink,
     pub(crate) strings: &'c str,
     pub(crate) runs: &'c [Run],
     pub(crate) pieces: &'c [Piece],
@@ -349,7 +403,7 @@ pub(crate) fn paint(
         color,
         lines,
         selection,
-        metrics: (line, advance),
+        metrics: lb,
         ellipsis,
         ..
     } = content
@@ -358,13 +412,15 @@ pub(crate) fn paint(
     };
     let m = frame.metrics(*font);
     let selected = (text.start + selection.start, text.start + selection.end);
-    let top = first_top(inner, lines.len(), *line);
-    let row_top = |row: u32| top + row as f32 * advance;
+    let top = first_top(inner, lines.len(), lb.line);
+    let row_top = |row: u32| top + row as f32 * lb.advance;
     let baseline =
-        |frame: &Frame<'_>, row: u32| crate::paint::baseline_of(frame, row_top(row), &m, *line);
+        |frame: &Frame<'_>, row: u32| crate::paint::baseline_of(frame, row_top(row), &m, lb.line);
+    // Backgrounds and rings of runs cover the glyphs, not the room around them.
     let box_of = |piece: &Piece| {
         let (x0, x1) = piece.span();
-        Rect::new(inner.x + x0, row_top(piece.row), x1 - x0, *line)
+        let top = row_top(piece.row) + lb.glyph_top();
+        Rect::new(inner.x + x0, top, x1 - x0, lb.glyphs)
     };
     for piece in p.pieces {
         let look = &p.runs[piece.run as usize].look;
@@ -374,16 +430,19 @@ pub(crate) fn paint(
             // A run broken across lines is square where it breaks.
             let (left, right) = (piece.pads.0 > 0.0, piece.pads.1 > 0.0);
             let (l, rr) = (if left { r } else { 0.0 }, if right { r } else { 0.0 });
-            frame.rect_corners(rect, [l, rr, rr, l], bg, clip);
+            frame.rect_clipped(rect, [l, rr, rr, l], bg, clip);
         }
         let lo = selected.0.max(piece.text.0);
         let hi = selected.1.min(piece.text.1);
         if lo < hi {
             let s = &p.strings[piece.range()];
             let range = (lo - piece.text.0) as usize..(hi - piece.text.0) as usize;
-            let (bands, n) = crate::paint::spans(frame, look.font, s, piece.dir(), range);
+            let (bands, n) = match s {
+                "\t" => ([(0.0, piece.w); crate::paint::SPANS], 1),
+                _ => crate::paint::spans(frame, look.font, s, piece.dir(), range),
+            };
             for &(x1, x2) in &bands[..n] {
-                let band = Rect::new(inner.x + piece.x + x1, row_top(piece.row), x2 - x1, *line);
+                let band = Rect::new(inner.x + piece.x + x1, row_top(piece.row), x2 - x1, lb.line);
                 frame.rect_clipped(band, 0.0, p.theme.selection, clip);
             }
         }
@@ -396,10 +455,11 @@ pub(crate) fn paint(
         frame.text_line(look.font, (x, y), s, piece.dir(), look.color, clip);
         let rm = frame.metrics(look.font);
         let thickness = (look.font.size / 14.0).max(1.0);
+        let scale = frame.scale();
         if look.underline > 0.0 {
             let under = Rect::new(x, y + (rm.descent * 0.4).max(1.0), piece.w, thickness);
             frame.rect_clipped(
-                under,
+                rule(under, scale),
                 0.0,
                 look.color.alpha(look.color.a * look.underline),
                 clip,
@@ -407,7 +467,8 @@ pub(crate) fn paint(
         }
         if look.line_through {
             let mid = y - rm.x_height / 2.0 - thickness / 2.0;
-            frame.rect_clipped(Rect::new(x, mid, piece.w, thickness), 0.0, look.color, clip);
+            let through = rule(Rect::new(x, mid, piece.w, thickness), scale);
+            frame.rect_clipped(through, 0.0, look.color, clip);
         }
     }
     for piece in p.pieces {
@@ -424,7 +485,7 @@ pub(crate) fn paint(
         }
     }
     if let Some(x) = *ellipsis {
-        let y = baseline(frame, 0);
+        let y = baseline(frame, lines.len().saturating_sub(1) as u32);
         frame.text(*font, (inner.x + x, y), crate::wrap::ELLIPSIS, *color, clip);
     }
 }

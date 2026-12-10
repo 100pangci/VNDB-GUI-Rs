@@ -1,92 +1,16 @@
-//! The painter of [`Ui::canvas`](crate::Ui::canvas), and the options of the deprecated
-//! [`Ui::custom`](crate::Ui::custom).
+//! The painter of [`Ui::canvas`](crate::Ui::canvas).
 
 use std::fmt::{Display, Write as _};
 
-use cpui_render::{Color, Font, Rect, Renderer};
+use cpui_render::{
+    Color, ColorStop, Corners, FillRule, Font, GradientShape, Path, PathList, Rect, Renderer,
+    StrokeStyle,
+};
 
 use super::{IconName, Ime, Response};
-use crate::element::Cmd;
+use crate::element::{Cmd, ReplayPath};
 use crate::input::Input;
 use crate::theme::Theme;
-
-/// Use [`Ui::custom_area`](crate::Ui::custom_area) instead, whose
-/// [`opaque`](crate::Element::opaque) and [`revision`](crate::Element::revision) take these
-/// settings.
-///
-/// Options for [`Ui::custom`](crate::Ui::custom).
-///
-/// # Examples
-///
-/// ```
-/// # #![allow(deprecated)]
-/// # use cpui::CustomOptions;
-/// # let version = 1;
-/// # cpui::doctest::show(move |ui| {
-/// ui.custom(0, 200, 120, CustomOptions::new().opaque().revision(version));
-/// # });
-/// ```
-#[deprecated(since = "0.1.3", note = "use `Ui::custom_area` instead")]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CustomOptions {
-    /// Whether painting fills the whole area opaquely, so the background fill is skipped.
-    pub opaque: bool,
-    /// The content revision; redraw is skipped while unchanged. `None` redraws every frame.
-    pub revision: Option<u64>,
-}
-
-#[allow(deprecated)]
-impl CustomOptions {
-    /// Not opaque, redrawn every frame.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #![allow(deprecated)]
-    /// # use cpui::CustomOptions;
-    /// # cpui::doctest::show(move |ui| {
-    /// ui.custom(0, 200, 100, CustomOptions::new());
-    /// # });
-    /// ```
-    pub fn new() -> CustomOptions {
-        CustomOptions::default()
-    }
-
-    /// Declares that painting fills the whole area opaquely.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #![allow(deprecated)]
-    /// # use cpui::CustomOptions;
-    /// # cpui::doctest::show(move |ui| {
-    /// // The painted area is fully opaque, which saves a background fill.
-    /// ui.custom(0, 200, 100, CustomOptions::new().opaque());
-    /// # });
-    /// ```
-    pub fn opaque(mut self) -> CustomOptions {
-        self.opaque = true;
-        self
-    }
-
-    /// The content's revision.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #![allow(deprecated)]
-    /// # use cpui::CustomOptions;
-    /// # let data_version = 7;
-    /// # cpui::doctest::show(move |ui| {
-    /// // Not redrawn while the data stays the same.
-    /// ui.custom(0, 200, 100, CustomOptions::new().revision(data_version));
-    /// # });
-    /// ```
-    pub fn revision(mut self, revision: u64) -> CustomOptions {
-        self.revision = Some(revision);
-        self
-    }
-}
 
 /// The painter of [`Ui::canvas`](crate::Ui::canvas).
 ///
@@ -110,6 +34,8 @@ impl CustomOptions {
 pub struct Painter<'p> {
     pub(super) cmds: &'p mut Vec<Cmd>,
     pub(super) strings: &'p mut String,
+    pub(super) paths: &'p mut PathList,
+    pub(super) replay_path: &'p mut Option<ReplayPath>,
     pub(super) renderer: &'p Renderer,
     pub(super) theme: &'p Theme,
     pub(super) size: (f32, f32),
@@ -199,25 +125,61 @@ impl<'p> Painter<'p> {
         });
     }
 
-    /// Fills a rounded rectangle.
+    /// Fills a rectangle rounded by `radius`, one or per corner ([`Corners`]).
     ///
     /// # Examples
     ///
     /// ```
     /// # use cpui::Rect;
     /// # cpui::doctest::show(move |ui| {
-    /// ui.canvas(60, 24).paint(|p| {
+    /// ui.canvas(140, 24).paint(|p| {
     ///     let accent = p.theme().accent;
     ///     p.rounded(Rect::new(0.0, 0.0, 60.0, 24.0), 12.0, accent);
+    ///     // Only the top corners rounded.
+    ///     p.rounded(Rect::new(80.0, 0.0, 60.0, 24.0), [8.0, 8.0, 0.0, 0.0], accent);
     /// });
     /// # });
     /// ```
-    pub fn rounded(&mut self, rect: Rect, radius: f32, color: Color) {
-        self.cmds.push(Cmd::Rect {
-            rect,
-            color,
-            radius,
-        });
+    pub fn rounded(&mut self, rect: Rect, radius: impl Into<Corners>, color: Color) {
+        let radius = radius.into();
+        let [first, rest @ ..] = radius.to_array();
+        if rest.iter().all(|&r| r == first) {
+            self.cmds.push(Cmd::Rect {
+                rect,
+                color,
+                radius: first,
+            });
+        } else {
+            let drawn = self.paths.fill_rounded(rect, radius, color);
+            self.push_path(drawn);
+        }
+    }
+
+    /// Fills a rectangle rounded by `radius`, one or per corner, with a gradient of `stops` laid
+    /// out over it as `shape`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{ColorStop, GradientShape, Rect};
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.canvas(160, 40).paint(|p| {
+    ///     let accent = p.theme().accent;
+    ///     let fade = [ColorStop::new(accent, 0.0), ColorStop::new(accent.alpha(0.0), 1.0)];
+    ///     let bar = Rect::new(0.0, 0.0, 160.0, 40.0);
+    ///     p.fill_gradient(bar, 8.0, GradientShape::Linear(90.0), &fade);
+    /// });
+    /// # });
+    /// ```
+    pub fn fill_gradient(
+        &mut self,
+        rect: Rect,
+        radius: impl Into<Corners>,
+        shape: GradientShape,
+        stops: &[ColorStop],
+    ) {
+        let drawn = (self.paths).fill_rounded_gradient(rect, radius.into(), (shape, stops));
+        self.push_path(drawn);
     }
 
     /// Draws a line `width` wide with round ends.
@@ -260,6 +222,86 @@ impl<'p> Painter<'p> {
             width,
             color,
         });
+    }
+
+    /// Fills `path` with `color`, inside by `rule`. Its coordinates are from the canvas's top
+    /// left.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{FillRule, Path};
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.canvas(120, 60).paint(|p| {
+    ///     let mut path = Path::new();
+    ///     path.move_to(10.0, 50.0).quad_to(60.0, 5.0, 110.0, 50.0).close();
+    ///     let accent = p.theme().accent;
+    ///     p.fill_path(&path, FillRule::NonZero, accent);
+    /// });
+    /// # });
+    /// ```
+    pub fn fill_path(&mut self, path: &Path, rule: FillRule, color: Color) {
+        let drawn = self.paths.fill(path, rule, color);
+        self.push_path(drawn);
+    }
+
+    /// Fills `path` using `rule` with a gradient of `stops` laid out over `area` as `shape`.
+    /// Coordinates are from the canvas's top left.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{ColorStop, FillRule, GradientShape, Path, Rect};
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.canvas(120, 60).paint(|p| {
+    ///     // The area under a curve, fading downward.
+    ///     let mut area = Path::new();
+    ///     area.move_to(0.0, 60.0).quad_to(60.0, 0.0, 120.0, 40.0).line_to(120.0, 60.0).close();
+    ///     let accent = p.theme().accent;
+    ///     let fade = [ColorStop::new(accent.alpha(0.4), 0.0), ColorStop::new(accent.alpha(0.0), 1.0)];
+    ///     let (down, bounds) = (GradientShape::Linear(180.0), Rect::new(0.0, 0.0, 120.0, 60.0));
+    ///     p.fill_path_gradient(&area, FillRule::NonZero, down, &fade, bounds);
+    /// });
+    /// # });
+    /// ```
+    pub fn fill_path_gradient(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        shape: GradientShape,
+        stops: &[ColorStop],
+        area: Rect,
+    ) {
+        let drawn = self.paths.fill_gradient(path, rule, (shape, stops), area);
+        self.push_path(drawn);
+    }
+
+    /// Strokes `path` with `style` and `color`. Its coordinates are from the canvas's top left.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{LineCap, Path, StrokeStyle};
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.canvas(120, 60).paint(|p| {
+    ///     let mut path = Path::new();
+    ///     path.move_to(10.0, 30.0).cubic_to(40.0, 5.0, 80.0, 55.0, 110.0, 30.0);
+    ///     let dashes = [8.0, 4.0];
+    ///     let style = StrokeStyle::new(2.0).cap(LineCap::Round).dash(&dashes, 0.0);
+    ///     let accent = p.theme().accent;
+    ///     p.stroke_path(&path, style, accent);
+    /// });
+    /// # });
+    /// ```
+    pub fn stroke_path(&mut self, path: &Path, style: StrokeStyle<'_>, color: Color) {
+        let drawn = self.paths.stroke(path, style, color);
+        self.push_path(drawn);
+    }
+
+    fn push_path(&mut self, (index, hash): (u32, u64)) {
+        *self.replay_path = Some(PathList::draw);
+        let hash = [hash as u32, (hash >> 32) as u32];
+        self.cmds.push(Cmd::Path { index, hash });
     }
 
     /// Draws the icon `name` in a square at `rect` with the side `rect.w`.

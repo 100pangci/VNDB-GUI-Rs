@@ -1,5 +1,6 @@
 //! The accessibility tree and actions from assistive technology.
 
+use crate::common::Driver;
 use cpui::accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Role, Toggled, TreeId};
 use cpui::{App, Bitmap, Context, Key, Offscreen, Response, Style, Theme, Ui, Widget};
 
@@ -42,13 +43,13 @@ impl App for Form {
 
 #[test]
 fn a_modal_blocks_background_typing_and_accessibility_and_restores_focus() {
-    let mut d = Driver::new(Form {
+    let mut d = form(Form {
         name: "original".into(),
         ..Form::default()
     });
-    d.act(Role::TextInput, Action::Focus, None);
-    let (field, _) = d.find(Role::TextInput);
-    let (target_node, _) = d.find(Role::Button);
+    act(&mut d, Role::TextInput, Action::Focus, None);
+    let (field, _) = d.first_of(Role::TextInput);
+    let (target_node, _) = d.first_of(Role::Button);
     d.app.dialog = true;
     d.frame();
     assert!(d.nodes().iter().all(|(id, _)| *id != field && *id != target_node));
@@ -71,56 +72,29 @@ fn a_modal_blocks_background_typing_and_accessibility_and_restores_focus() {
     assert_eq!(d.ctx.accessibility().focus, field);
 }
 
-struct Driver {
-    r: Offscreen,
-    ctx: Context,
-    app: Form,
+/// The form on a screen at twice the scale, with its second frame built.
+fn form(app: Form) -> Driver<Form> {
+    let mut d = Driver::with_scale(app, 400.0, 500.0, 2.0);
+    d.frame();
+    d
 }
 
-impl Driver {
-    fn new(app: Form) -> Driver {
-        let mut d = Driver {
-            r: Offscreen::new(400.0, 500.0, 2.0).unwrap(),
-            ctx: Context::new(Theme::light()),
-            app,
-        };
-        d.frame();
-        d.frame();
-        d
-    }
-
-    fn frame(&mut self) {
-        self.ctx.frame(&mut self.r, &mut self.app);
-    }
-
-    fn nodes(&self) -> Vec<(NodeId, Node)> {
-        self.ctx.accessibility().nodes
-    }
-
-    fn find(&self, role: Role) -> (NodeId, Node) {
-        self.nodes()
-            .into_iter()
-            .find(|(_, n)| n.role() == role)
-            .unwrap_or_else(|| panic!("no {role:?}"))
-    }
-
-    fn act(&mut self, role: Role, action: Action, data: Option<ActionData>) {
-        let (target_node, _) = self.find(role);
-        let request = ActionRequest {
-            action,
-            target_tree: TreeId::ROOT,
-            target_node,
-            data,
-        };
-        assert!(self.ctx.accessibility_action(request));
-        self.frame();
-        self.frame();
-    }
+/// Sends `action` to the first node of `role`, then draws an idle frame.
+fn act(d: &mut Driver<Form>, role: Role, action: Action, data: Option<ActionData>) {
+    let request = ActionRequest {
+        action,
+        target_tree: TreeId::ROOT,
+        target_node: d.first_of(role).0,
+        data,
+    };
+    assert!(d.ctx.accessibility_action(request));
+    d.frame();
+    d.frame();
 }
 
 #[test]
 fn widgets_describe_their_role_name_and_state() {
-    let d = Driver::new(Form {
+    let d = form(Form {
         name: "张三".into(),
         agree: true,
         volume: 4.0,
@@ -132,39 +106,36 @@ fn widgets_describe_their_role_name_and_state() {
     assert_eq!(window.role(), Role::Window);
     assert!(!window.children().is_empty());
 
-    assert_eq!(d.find(Role::Heading).1.label(), Some("设置"));
-    assert_eq!(d.find(Role::Label).1.value(), Some("说明文字"));
-    assert_eq!(d.find(Role::TextInput).1.value(), Some("张三"));
-    assert_eq!(d.find(Role::Button).1.label(), Some("提交"));
-    let check = d.find(Role::CheckBox).1;
+    assert_eq!(d.first(Role::Heading).label(), Some("设置"));
+    assert_eq!(d.first(Role::Label).value(), Some("说明文字"));
+    assert_eq!(d.first(Role::TextInput).value(), Some("张三"));
+    assert_eq!(d.first(Role::Button).label(), Some("提交"));
+    let check = d.first(Role::CheckBox);
     assert_eq!(
         (check.label(), check.toggled()),
         (Some("同意条款"), Some(Toggled::True))
     );
-    let slider = d.find(Role::Slider).1;
+    let slider = d.first(Role::Slider);
     let range = (slider.min_numeric_value(), slider.max_numeric_value());
     assert_eq!(
         (slider.numeric_value(), range),
         (Some(4.0), (Some(0.0), Some(10.0)))
     );
-    let combo = d.find(Role::ComboBox).1;
+    let combo = d.first(Role::ComboBox);
     assert_eq!(
         (combo.value(), combo.is_expanded()),
         (Some("苹果"), Some(false))
     );
-    let tabs = d.find(Role::TabList).1;
+    let tabs = d.first(Role::TabList);
     assert_eq!(tabs.children().len(), 2);
-    assert_eq!(d.find(Role::Tab).1.is_selected(), Some(true));
-    assert_eq!(
-        d.find(Role::ProgressIndicator).1.numeric_value(),
-        Some(0.25)
-    );
-    assert!(d.find(Role::Button).1.bounds().is_some_and(|b| b.x1 > b.x0));
+    assert_eq!(d.first(Role::Tab).is_selected(), Some(true));
+    assert_eq!(d.first(Role::ProgressIndicator).numeric_value(), Some(0.25));
+    assert!(d.first(Role::Button).bounds().is_some_and(|b| b.x1 > b.x0));
 }
 
 #[test]
 fn text_inside_a_widget_is_not_listed_twice() {
-    let d = Driver::new(Form::default());
+    let d = form(Form::default());
     let labels: Vec<_> = (d.nodes().into_iter())
         .filter(|(_, n)| n.role() == Role::Label)
         .map(|(_, n)| n.value().unwrap_or_default().to_owned())
@@ -202,6 +173,53 @@ fn keys_and_alerts_are_read_once() {
             (Role::Alert, Some("完成"), Some("已保存")),
         ]
     );
+}
+
+#[test]
+fn a_closable_alert_reports_its_button_apart_from_a_press_on_it() {
+    /// Wider than the window, with nowhere to wrap.
+    const LONG: &str =
+        "averyveryveryveryveryveryveryveryveryveryveryverylongfilenamewithnowheretowrap";
+
+    #[derive(Default)]
+    struct Page {
+        pressed: bool,
+        closed: bool,
+    }
+
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.alert("Plain");
+            ui.alert("Short").closable();
+            if !self.closed {
+                let alert = ui.alert(LONG).closable().response();
+                self.pressed |= alert.clicked();
+                self.closed = alert.closed();
+            }
+        }
+    }
+
+    let mut d = Driver::new(Page::default());
+    let alert = |text: &str| {
+        let nodes = d.nodes().into_iter().map(|(_, node)| node);
+        let found = |node: &Node| node.role() == Role::Alert && node.value() == Some(text);
+        nodes.into_iter().find(found).unwrap()
+    };
+    let (plain, short, saved) = (alert("Plain"), alert("Short"), alert(LONG));
+    let tall = |node: &Node| node.bounds().unwrap().height();
+    assert_eq!(tall(&short), tall(&plain), "the button adds no height");
+    assert!(
+        tall(&saved) > tall(&plain),
+        "the long word breaks onto more lines"
+    );
+    d.click_node(&saved);
+    assert!(d.app.pressed && !d.app.closed);
+    // The button is listed by its name, and takes the keyboard; the first Tab is the short one's.
+    d.node(Role::Button, "Close");
+    d.key(Key::Tab);
+    d.key(Key::Tab);
+    d.key(Key::Enter);
+    assert!(d.app.closed);
 }
 
 /// A widget in a field is named by it unless it has its own name.
@@ -259,11 +277,11 @@ fn images_are_named_by_their_alt_text() {
 
 #[test]
 fn dialogs_are_modal_and_named_by_their_title() {
-    let d = Driver::new(Form {
+    let d = form(Form {
         dialog: true,
         ..Form::default()
     });
-    let dialog = d.find(Role::Dialog).1;
+    let dialog = d.first(Role::Dialog);
     assert_eq!(
         (dialog.label(), dialog.is_modal()),
         (Some("确认删除"), true)
@@ -273,41 +291,42 @@ fn dialogs_are_modal_and_named_by_their_title() {
 
 #[test]
 fn focus_follows_the_keyboard() {
-    let mut d = Driver::new(Form::default());
+    let mut d = form(Form::default());
     d.ctx.input.keys.push(Key::Tab);
     d.frame();
     d.frame();
-    let (input, _) = d.find(Role::TextInput);
+    let (input, _) = d.first_of(Role::TextInput);
     assert_eq!(d.ctx.accessibility().focus, input);
 }
 
 #[test]
 fn assistive_actions_click_set_values_and_step_sliders() {
-    let mut d = Driver::new(Form::default());
-    d.act(Role::Button, Action::Click, None);
+    let mut d = form(Form::default());
+    act(&mut d, Role::Button, Action::Click, None);
     assert_eq!(d.app.clicks, 1);
-    d.act(Role::CheckBox, Action::Click, None);
+    act(&mut d, Role::CheckBox, Action::Click, None);
     assert!(d.app.agree);
-    d.act(
+    act(
+        &mut d,
         Role::TextInput,
         Action::SetValue,
         Some(ActionData::Value("李四".into())),
     );
     assert_eq!(d.app.name, "李四");
-    d.act(Role::Slider, Action::Increment, None);
-    d.act(Role::Slider, Action::Increment, None);
+    act(&mut d, Role::Slider, Action::Increment, None);
+    act(&mut d, Role::Slider, Action::Increment, None);
     assert_eq!(d.app.volume, 2.0);
-    d.act(Role::Slider, Action::Decrement, None);
+    act(&mut d, Role::Slider, Action::Decrement, None);
     assert_eq!(d.app.volume, 1.0);
-    d.act(Role::Button, Action::Focus, None);
-    let (button, _) = d.find(Role::Button);
+    act(&mut d, Role::Button, Action::Focus, None);
+    let (button, _) = d.first_of(Role::Button);
     assert_eq!(d.ctx.accessibility().focus, button);
 }
 
 #[test]
 fn trees_are_valid_for_the_platform_adapters() {
     // `accesskit_consumer`, used by platform adapters, fails on incomplete trees.
-    let mut d = Driver::new(Form {
+    let mut d = form(Form {
         dialog: true,
         ..Form::default()
     });
@@ -316,9 +335,9 @@ fn trees_are_valid_for_the_platform_adapters() {
     d.app.dialog = false;
     d.ctx.input.keys.push(Key::Escape);
     d.frame();
-    d.act(Role::ComboBox, Action::Click, None);
-    assert_eq!(d.find(Role::ComboBox).1.is_expanded(), Some(true));
-    assert_eq!(d.find(Role::ListBox).1.children().len(), 2);
+    act(&mut d, Role::ComboBox, Action::Click, None);
+    assert_eq!(d.first(Role::ComboBox).is_expanded(), Some(true));
+    assert_eq!(d.first(Role::ListBox).children().len(), 2);
     let tree = accesskit_consumer::Tree::new(d.ctx.accessibility(), true);
     assert!(tree.state().root().children().count() > 0);
 }
@@ -382,12 +401,12 @@ fn focus_on_a_control_the_tree_leaves_out_falls_on_the_window() {
 
 #[test]
 fn read_only_inputs_only_advertise_and_accept_focus() {
-    let mut d = Driver::new(Form {
+    let mut d = form(Form {
         name: "original".into(),
         read_only: true,
         ..Form::default()
     });
-    let (target_node, node) = d.find(Role::TextInput);
+    let (target_node, node) = d.first_of(Role::TextInput);
     assert!(node.supports_action(Action::Focus));
     assert!(!node.supports_action(Action::SetValue));
     let accepted = d.ctx.accessibility_action(ActionRequest {
@@ -561,4 +580,43 @@ fn a_request_behind_a_dialog_an_earlier_one_opened_is_dropped() {
     let nodes = ctx.accessibility().nodes;
     assert!(nodes.iter().any(|(_, n)| n.role() == Role::Dialog), "open");
     assert_eq!(app.behind, 0);
+}
+
+#[test]
+fn controls_are_described_by_the_app_else_by_their_tooltip() {
+    #[derive(Default)]
+    struct Settings {
+        sync: bool,
+        name: String,
+        fruit: usize,
+    }
+
+    impl App for Settings {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.switch(&mut self.sync, "Sync")
+                .tooltip("Syncs now")
+                .aria_description("Every hour");
+            ui.button("Save").tooltip("Writes the file");
+            ui.button("Close").tooltip("Close");
+            ui.combobox(&mut self.fruit, &[(0, "Pear")])
+                .aria_label("Fruit")
+                .aria_description("One a day");
+            ui.field("Name").description("As on the passport").children(|ui| {
+                ui.text_input(&mut self.name).tooltip("Your name");
+            });
+        }
+    }
+
+    let d = Driver::new(Settings::default());
+    for (role, name, description) in [
+        (Role::Switch, "Sync", Some("Every hour")),
+        (Role::Button, "Save", Some("Writes the file")),
+        // The tooltip only repeats the name.
+        (Role::Button, "Close", None),
+        (Role::TextInput, "Name", Some("As on the passport")),
+        // The input inside a combobox is what is named and described.
+        (Role::ComboBox, "Fruit", Some("One a day")),
+    ] {
+        assert_eq!(d.node(role, name).description(), description, "{name}");
+    }
 }

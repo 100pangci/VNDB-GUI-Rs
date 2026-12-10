@@ -13,13 +13,13 @@ use crate::input::{CursorIcon, KeySet};
 use crate::rich::{Look, Run, RunKind, RunWidths};
 use crate::style::{Align, Length, Sizing, Style};
 use crate::theme::Theme;
-use crate::wrap::Measure;
+use crate::wrap::{LineBox, Measure};
 
 /// A paragraph of runs in different styles, made by [`Ui::rich_text`] and set up through
 /// [`Element`].
 ///
 /// The runs wrap together as one text, select together and copy as plain text. Links and tags
-/// report the key they were given when clicked.
+/// report the key they were given when clicked, also with the middle button.
 ///
 /// # Examples
 ///
@@ -50,11 +50,17 @@ pub struct RichText<K> {
     /// The key of the link or tag clicked this frame, until taken by `clicked_key`.
     clicked: Option<K>,
     any_clicked: bool,
+    /// The key of the link or tag middle-clicked this frame, until taken.
+    middle_clicked: Option<K>,
+    any_middle_clicked: bool,
     hovered: bool,
     size: f32,
     color: Color,
+    line_height: Option<f32>,
+    tabular_nums: bool,
     align: Align,
     wrap: bool,
+    line_clamp: Option<u32>,
     width: Sizing,
     selectable: bool,
 }
@@ -82,6 +88,8 @@ pub struct RichTextUi<'u, 'a, K> {
     links: usize,
     clicked: Option<K>,
     any_clicked: bool,
+    middle_clicked: Option<K>,
+    any_middle_clicked: bool,
     hovered: bool,
 }
 
@@ -124,7 +132,9 @@ impl<'a> Ui<'a> {
     ///
     /// Links and tags take a key of any type `K`. They are reached with Tab and activated with
     /// Enter or Space, like buttons; [`clicked_key`](Element::clicked_key) returns the key of the
-    /// one clicked. A paragraph without them still names `K`, such as `rich_text::<()>`.
+    /// one clicked, and [`middle_clicked_key`](Element::middle_clicked_key) that of one clicked
+    /// with the middle button. A paragraph without them still names `K`, such as
+    /// `rich_text::<()>`.
     ///
     /// All runs share the paragraph's size, so every line is as tall as the others.
     ///
@@ -169,10 +179,13 @@ impl<'a> Ui<'a> {
             links,
             clicked: None,
             any_clicked: false,
+            middle_clicked: None,
+            any_middle_clicked: false,
             hovered: false,
         };
         build(&mut t);
         let (clicked, any_clicked, hovered) = (t.clicked, t.any_clicked, t.hovered);
+        let (middle_clicked, any_middle_clicked) = (t.middle_clicked, t.any_middle_clicked);
         let rich = RichText {
             id,
             text: text..self.ctx.strings.len() as u32,
@@ -180,11 +193,16 @@ impl<'a> Ui<'a> {
             links: links as u32..self.ctx.links.len() as u32,
             clicked,
             any_clicked,
+            middle_clicked,
+            any_middle_clicked,
             hovered,
             size,
             color,
+            line_height: self.line_height,
+            tabular_nums: self.tabular_nums,
             align: Align::Start,
             wrap,
+            line_clamp: None,
             width: Sizing::Fit,
             selectable: false,
         };
@@ -207,7 +225,7 @@ impl<K> RichTextUi<'_, '_, K> {
         TextRun { run, muted }
     }
 
-    /// A link or tag: it takes focus, and reports `key` when clicked.
+    /// A link or tag: it takes focus, and reports `key` when clicked or middle-clicked.
     fn interactive(&mut self, text: impl Display, key: K, kind: RunKind) -> TextRun<'_> {
         let ui = &mut *self.ui;
         let index = ui.ctx.links.len() - self.links;
@@ -219,6 +237,9 @@ impl<K> RichTextUi<'_, '_, K> {
         if response.clicked || ui.activated(focused) {
             self.any_clicked = true;
             self.clicked.get_or_insert(key);
+        } else if response.middle_clicked {
+            self.any_middle_clicked = true;
+            self.middle_clicked.get_or_insert(key);
         }
         self.hovered |= response.hovered;
         let hover = ui.ctx.animate(id, 0, if response.hovered { 1.0 } else { 0.0 });
@@ -503,6 +524,25 @@ impl TextRun<'_> {
         self.run.background = Some(color);
         self
     }
+
+    /// Whether digits have one width, so that numbers line up in columns and keep their place as
+    /// they change, as in a timer or a table. Fonts without tabular figures keep their digits.
+    /// `false` keeps the font's own digits, also where the paragraph gives them one width.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.rich_text::<()>(|t| {
+    ///     t.text("Elapsed ");
+    ///     t.text("01:59").tabular_nums(true);
+    /// });
+    /// # });
+    /// ```
+    pub fn tabular_nums(self, tabular: bool) -> Self {
+        self.run.tabular_nums = Some(tabular);
+        self
+    }
 }
 
 impl<K> Element<'_, '_, RichText<K>> {
@@ -520,7 +560,8 @@ impl<K> Element<'_, '_, RichText<K>> {
     /// # });
     /// ```
     pub fn text_size(self, size: impl Length) -> Self {
-        self.with(|r| r.size = size.px())
+        let size = self.ui.ctx.theme.text_size(size);
+        self.with(|r| r.size = size)
     }
 
     /// The theme's small font size.
@@ -539,7 +580,49 @@ impl<K> Element<'_, '_, RichText<K>> {
     /// ```
     pub fn text_sm(self) -> Self {
         let small = self.ui.ctx.theme.font_size_sm;
-        self.text_size(small)
+        self.with(|r| r.size = small)
+    }
+
+    /// The height of each line in logical pixels, with the glyphs centered in it. One line is
+    /// this tall, and wrapped text this many times its number of lines.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.rich_text::<()>(|t| {
+    ///     t.text("Run ");
+    ///     t.code("cargo test");
+    ///     t.text(" before sending the change.");
+    /// })
+    /// .line_height(22);
+    /// # });
+    /// ```
+    pub fn line_height(self, height: impl Length) -> Self {
+        // Grows with the text, so that lines do not overlap.
+        let height = height.px() * self.ui.ctx.theme.text_scale;
+        self.with(|r| r.line_height = Some(height))
+    }
+
+    /// Whether the digits of runs without a setting of their own have one width, so that numbers
+    /// line up in columns and keep their place as they change. Fonts without tabular figures
+    /// keep their digits.
+    /// `false` keeps the font's own digits, also where a container around it gives them one
+    /// width.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.rich_text::<()>(|t| {
+    ///     t.bold("3 ");
+    ///     t.text("of 12 uploaded");
+    /// })
+    /// .tabular_nums(true);
+    /// # });
+    /// ```
+    pub fn tabular_nums(self, tabular: bool) -> Self {
+        self.with(|r| r.tabular_nums = tabular)
     }
 
     /// The color of runs without their own.
@@ -639,6 +722,26 @@ impl<K> Element<'_, '_, RichText<K>> {
         self.with(|r| r.wrap = false)
     }
 
+    /// Wraps to at most `lines` lines, the last ending with an ellipsis when the paragraph goes on.
+    /// For one line that may shrink to its ellipsis, use [`truncate`](Self::truncate).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().w(200).children(|ui| {
+    ///     ui.rich_text::<()>(|t| {
+    ///         t.bold("Ada: ");
+    ///         t.text("the build is green again, the flaky test is fixed, and I am merging now");
+    ///     })
+    ///     .line_clamp(2);
+    /// });
+    /// # });
+    /// ```
+    pub fn line_clamp(self, lines: u32) -> Self {
+        self.with(|r| (r.wrap, r.line_clamp) = (true, Some(lines.max(1))))
+    }
+
     /// The width; a plain length is a fixed width.
     ///
     /// # Examples
@@ -706,6 +809,66 @@ impl<K> Element<'_, '_, RichText<K>> {
         let response = self.response();
         key.filter(|_| response.clicked)
     }
+
+    /// Places the paragraph and returns the key of the link or tag clicked with the middle
+    /// button this frame, such as one to open in a new tab. A middle click does not take focus.
+    /// A trackpad has no middle button: as browsers do, also open in a new tab on a click while
+    /// [`Input::command`](crate::Input::command) is held, with [`Self::key_with_response`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let opened = ui
+    ///     .rich_text(|t| {
+    ///         t.text("See ");
+    ///         t.link("the plan", "plan.md");
+    ///     })
+    ///     .middle_clicked_key();
+    /// if let Some(path) = opened {
+    ///     // Open `path` in a new tab.
+    /// #   let _ = path;
+    /// }
+    /// # });
+    /// ```
+    pub fn middle_clicked_key(mut self) -> Option<K> {
+        let key = self.spec().middle_clicked.take();
+        let response = self.response();
+        key.filter(|_| response.middle_clicked)
+    }
+
+    /// Places the paragraph and returns the key of the link or tag clicked, activated or
+    /// middle-clicked this frame, with the paragraph's response. Its
+    /// [`clicked`](Response::clicked) tells a click or activation, which comes first, from a
+    /// [middle click](Response::middle_clicked).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let (key, response) = ui
+    ///     .rich_text(|t| {
+    ///         t.text("See ");
+    ///         t.link("the plan", "plan.md");
+    ///     })
+    ///     .key_with_response();
+    /// if let Some(path) = key {
+    ///     if response.clicked() {
+    ///         // Open `path` here.
+    ///     } else {
+    ///         // Open `path` in a new tab.
+    ///     }
+    /// #   let _ = path;
+    /// }
+    /// # });
+    /// ```
+    pub fn key_with_response(mut self) -> (Option<K>, Response) {
+        let spec = self.spec();
+        let (clicked, middle) = (spec.clicked.take(), spec.middle_clicked.take());
+        let response = self.response();
+        let middle = middle.filter(|_| response.middle_clicked);
+        (clicked.filter(|_| response.clicked).or(middle), response)
+    }
 }
 
 impl<K> Widget for RichText<K> {
@@ -729,6 +892,7 @@ impl<K> Widget for RichText<K> {
                 (run.hover, run.pressed, run.ring) = (0.0, false, 0.0);
             }
             run.look = look(run, &theme, self.size, self.color);
+            run.look.font.tabular_nums = run.tabular_nums.unwrap_or(self.tabular_nums);
         }
         let fonts = ui.renderer.font_system();
         let face = Font::ui(self.size);
@@ -737,9 +901,10 @@ impl<K> Widget for RichText<K> {
             fonts,
             runs: &ctx.runs[runs],
             base: self.text.start,
+            font: face,
         };
         let m = fonts.metrics(face);
-        let line = (m.ascent + m.descent).ceil();
+        let metrics = LineBox::new(&m, self.size, self.line_height);
         // Minimum width: the widest unbreakable part when wrapping, the ellipsis when truncating.
         let (content, min) = if self.wrap {
             let (w, min) = crate::wrap::measure(s, widths);
@@ -749,18 +914,19 @@ impl<K> Widget for RichText<K> {
             (w.ceil(), fonts.measure(face, crate::wrap::ELLIPSIS))
         };
         let style = Style::default().w(self.width);
-        let node = ctx.tree.wrap_leaf(style, (content, line), min);
-        ctx.tree.set_baseline(node, crate::paint::baseline_in(&m, line));
+        let node = ctx.tree.wrap_leaf(style, (content, metrics.line), min);
+        ctx.tree.set_baseline(node, crate::paint::baseline_in(&m, metrics.line));
         ctx.elements.push(Content::Rich {
             text: self.text.clone(),
             font: face,
             color: self.color,
             wrap: self.wrap,
+            line_clamp: self.line_clamp,
             runs: self.runs.clone(),
             links: self.links.clone(),
             lines: 0..0,
             pieces: 0..0,
-            metrics: (line, line),
+            metrics,
             ellipsis: None,
             align: self.align,
             selection: 0..0,
@@ -798,6 +964,7 @@ impl<K> Widget for RichText<K> {
             (access.label, access.own_rect, access.disabled) = (start..end, true, disabled);
         }
         response.clicked = self.any_clicked && !disabled;
+        response.middle_clicked = self.any_middle_clicked && !disabled;
         response.hovered |= self.hovered && !disabled;
         response
     }

@@ -1,9 +1,9 @@
 //! The integrated title bar of a macOS window: where its buttons are, and what a double click on
-//! it does.
+//! it does; and whether a window is zoomed.
 
 use std::ffi::CString;
 
-use objc2::encode::Encode;
+use objc2::encode::{Encode, Encoding};
 use objc2::ffi;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{class, msg_send, sel};
@@ -13,6 +13,10 @@ use super::clipboard::ns_string;
 use super::{CGRect, ns_view, rust_string};
 use crate::window::TitleBarInsets;
 
+/// `NSWindowStyleMaskTitled`.
+const TITLED: usize = 1 << 0;
+/// `NSWindowStyleMaskResizable`.
+const RESIZABLE: usize = 1 << 3;
 /// `NSWindowStyleMaskFullScreen`.
 const FULL_SCREEN: usize = 1 << 14;
 /// `NSWindowStyleMaskFullSizeContentView`.
@@ -118,5 +122,49 @@ pub(crate) fn double_click() -> DoubleClick {
         "None" => DoubleClick::Nothing,
         // Zoom, the default, also stands in for settings that cannot be performed here.
         _ => DoubleClick::Zoom,
+    }
+}
+
+/// In logical pixels; `CGFloat` is 64-bit. `NSSize` is the same type on 64-bit macOS.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    w: f64,
+    h: f64,
+}
+
+// SAFETY: matches CoreGraphics' 64-bit `CGSize`: two `double`s, `#[repr(C)]`, same order.
+unsafe impl Encode for CGSize {
+    const ENCODING: Encoding = Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]);
+}
+
+/// Whether `window` is zoomed. The system tells only for a window with a title bar that may be
+/// resized; winit gives any other window those for a moment, which replaces its views and can end
+/// a text composition. Such a window is compared with the size zooming gives it instead: the
+/// screen's visible frame, within the window's largest size.
+pub(crate) fn is_zoomed(window: &Window) -> bool {
+    let Some(view) = ns_view(window) else {
+        return false;
+    };
+    // SAFETY: public AppKit methods on a live view's window, on the main thread; each object
+    // returned is null-checked before it is messaged.
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        let Some(ns_window) = ns_window.as_ref() else {
+            return false;
+        };
+        let mask: usize = msg_send![ns_window, styleMask];
+        if mask & (TITLED | RESIZABLE) == TITLED | RESIZABLE {
+            return msg_send![ns_window, isZoomed];
+        }
+        let screen: *mut AnyObject = msg_send![ns_window, screen];
+        let Some(screen) = screen.as_ref() else {
+            return false;
+        };
+        let frame: CGRect = msg_send![ns_window, frame];
+        let visible: CGRect = msg_send![screen, visibleFrame];
+        let max: CGSize = msg_send![ns_window, maxSize];
+        let same = |a: f64, b: f64| (a - b).abs() < 0.5;
+        same(frame.w, visible.w.min(max.w)) && same(frame.h, visible.h.min(max.h))
     }
 }

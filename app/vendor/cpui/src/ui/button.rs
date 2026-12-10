@@ -3,7 +3,7 @@
 use std::fmt::Display;
 use std::ops::Range;
 
-use super::{Element, IconName, Kind, Response, Size, Ui, Widget};
+use super::{Element, IconSource, Kind, Response, Size, Ui, Widget};
 use crate::action::{Action, ActionKey};
 use crate::element::Content;
 use crate::input::{KeySet, Shortcut};
@@ -60,8 +60,8 @@ pub struct Button {
     width: Sizing,
     variant: ButtonVariant,
     size: Size,
-    icon: Option<IconName>,
-    icon_end: Option<IconName>,
+    icon: Option<IconSource>,
+    icon_end: Option<IconSource>,
     icon_only: bool,
     loading: bool,
     /// The action triggered on click and its first key.
@@ -258,8 +258,8 @@ impl Element<'_, '_, Button> {
     /// ui.button("Delete").icon(IconName::Trash).danger();
     /// # });
     /// ```
-    pub fn icon(self, icon: IconName) -> Self {
-        self.with(|b| b.icon = Some(icon))
+    pub fn icon(self, icon: impl Into<IconSource>) -> Self {
+        self.with(|b| b.icon = Some(icon.into()))
     }
 
     /// Shows the icon `icon` after the text.
@@ -272,8 +272,8 @@ impl Element<'_, '_, Button> {
     /// ui.button("Next").icon_end(IconName::ChevronRight);
     /// # });
     /// ```
-    pub fn icon_end(self, icon: IconName) -> Self {
-        self.with(|b| b.icon_end = Some(icon))
+    pub fn icon_end(self, icon: impl Into<IconSource>) -> Self {
+        self.with(|b| b.icon_end = Some(icon.into()))
     }
 
     /// Shows only the icon; the text stays the accessible name. Without an icon the text shows.
@@ -448,12 +448,12 @@ impl Widget for Button {
         if self.loading {
             ui.spinner_leaf(icon_size, text);
         } else if let Some(icon) = icon {
-            ui.icon_leaf(icon, icon_size, text);
+            ui.icon_slot(&icon, icon_size, text);
         }
         if !icon_only {
             ui.text_leaf_range(self.text.clone(), size, text, false);
             if let Some(icon) = self.icon_end {
-                ui.icon_leaf(icon, icon_size, text);
+                ui.icon_slot(&icon, icon_size, text);
             }
         }
         ui.ctx.tree.close();

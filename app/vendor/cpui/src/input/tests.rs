@@ -61,3 +61,25 @@ fn text_after_a_space_still_follows_the_key_before_it() {
         ("", &[Key::Backspace][..])
     );
 }
+
+#[test]
+fn insert_and_delete_copy_paste_and_cut_outside_apple_platforms() {
+    let with = |key, ctrl, shift| Shortcut {
+        mods: Mods {
+            ctrl,
+            shift,
+            ..Mods::default()
+        },
+        key: KeyCode::Named(key),
+    };
+    let (copy, paste, cut) = (
+        with(Key::Insert, true, false),
+        with(Key::Insert, false, true),
+        with(Key::Delete, false, true),
+    );
+    let expected = match apple() {
+        true => (Some(Key::Insert), false, Some(Key::Delete)),
+        false => (Some(Key::Copy), true, Some(Key::Cut)),
+    };
+    assert_eq!((copy.editing(), paste.pastes(), cut.editing()), expected);
+}

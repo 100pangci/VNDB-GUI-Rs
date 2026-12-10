@@ -1,10 +1,10 @@
-//! Calendar and date picker.
+//! Calendar, date picker and time input.
 
 use crate::common;
 
 use common::Driver;
 use cpui::accesskit::Role;
-use cpui::{App, Date, Key, Locale, Ui};
+use cpui::{App, Date, Key, Locale, Time, Ui};
 
 fn date(year: i32, month: u8, day: u8) -> Option<Date> {
     Some(Date::new(year, month, day).unwrap())
@@ -14,6 +14,8 @@ struct Month {
     day: Option<Date>,
     min: Option<Date>,
     max: Option<Date>,
+    /// Disables weekends and the 10th of March.
+    closed: bool,
     changes: u32,
 }
 
@@ -23,6 +25,7 @@ impl Month {
             day,
             min: None,
             max: None,
+            closed: false,
             changes: 0,
         }
     }
@@ -33,6 +36,10 @@ impl App for Month {
         let calendar = ui.calendar(&mut self.day);
         let calendar = calendar.when_some(self.min, |c, min| c.min(min));
         let calendar = calendar.when_some(self.max, |c, max| c.max(max));
+        let calendar = calendar.when(self.closed, |c| {
+            let holiday = date(2026, 3, 10).unwrap();
+            c.disabled_weekdays(&[5, 6]).disabled_dates(&[holiday])
+        });
         self.changes += u32::from(calendar.changed());
     }
 }
@@ -170,6 +177,25 @@ fn days_outside_the_limits_cannot_be_chosen() {
     assert_eq!(d.app.day, date(2026, 3, 20));
     d.key(Key::PageUp);
     assert_eq!(d.app.day, date(2026, 3, 5));
+}
+
+#[test]
+fn disabled_dates_and_weekdays_are_passed_over() {
+    let mut d = Driver::new(Month {
+        closed: true,
+        ..Month::on(date(2026, 3, 9))
+    });
+    // The 7th is a Saturday.
+    assert!(d.node(Role::Button, "2026-03-07").is_disabled());
+    d.click(Role::Button, "2026-03-07");
+    assert_eq!(d.app.changes, 0);
+    d.click(Role::Button, "2026-03-06");
+    d.key(Key::Right);
+    d.key(Key::Right);
+    assert_eq!(d.app.day, date(2026, 3, 11));
+    d.key(Key::Left);
+    d.key(Key::Left);
+    assert_eq!(d.app.day, date(2026, 3, 6));
 }
 
 #[test]
@@ -448,4 +474,76 @@ fn dragging_from_one_day_to_another_chooses_the_range() {
     d.frame();
     d.frame();
     assert_eq!((d.app.range, d.app.changes), (range(10, 13), 1));
+}
+
+/// A time between 9 and 18, in a field.
+#[derive(Default)]
+struct Opening {
+    time: Option<Time>,
+    lost: u32,
+}
+
+impl App for Opening {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.field("开门").children(|ui| {
+            let time = ui.time_input(&mut self.time).step(15);
+            let time = time.min(Time::new(9, 0).unwrap());
+            let time = time.max(Time::new(18, 0).unwrap()).response();
+            self.lost += u32::from(time.lost_focus());
+        });
+    }
+}
+
+fn typed<A: App>(d: &mut Driver<A>, text: &str) {
+    for c in text.chars() {
+        d.type_text(c.encode_utf8(&mut [0; 4]));
+    }
+}
+
+#[test]
+fn a_time_is_typed_or_stepped_in_its_segments() {
+    let mut d = Driver::new(Opening::default());
+    d.ctx.set_locale(Locale::zh_cn());
+    d.frame();
+    // The field's label names the whole, and each segment has its own name.
+    d.node(Role::Group, "开门");
+    d.key(Key::Tab);
+    // A digit that no other can follow moves on; an input method's full width counts too.
+    typed(&mut d, "９");
+    assert_eq!(d.app.time, None, "the minute is still to come");
+    typed(&mut d, "30");
+    assert_eq!(d.app.time, Time::new(9, 30));
+    d.key(Key::Up);
+    assert_eq!(d.app.time, Time::new(9, 45));
+    d.key(Key::Left);
+    typed(&mut d, "20");
+    assert_eq!(d.app.time, Time::new(18, 0), "kept within the limits");
+    assert_eq!(d.app.lost, 0, "moving between segments stays in the field");
+    d.key(Key::Backspace);
+    assert_eq!(d.app.time, None);
+    // Without the keyboard, the buttons step the segment last focused, the minute here.
+    d.click(Role::Button, Locale::zh_cn().decrease);
+    d.frame();
+    assert_eq!(d.app.time, Time::new(18, 0), "45, kept within");
+}
+
+#[test]
+fn a_locale_that_counts_to_12_adds_the_morning_or_afternoon() {
+    // Written after the time in English, and before it in Traditional Chinese.
+    for (locale, keys) in [(Locale::en(), "930p"), (Locale::zh_tw(), "下930")] {
+        let mut d = Driver::new(Opening::default());
+        d.ctx.set_locale(locale);
+        d.frame();
+        d.key(Key::Tab);
+        for (n, c) in keys.chars().enumerate() {
+            typed(&mut d, c.encode_utf8(&mut [0; 4]));
+            if n == 0 && locale.day_period_first {
+                d.key(Key::Right);
+            }
+        }
+        // 21:30, kept to the latest.
+        assert_eq!(d.app.time, Time::new(18, 0), "{keys}");
+        let period = d.node(Role::SpinButton, locale.day_period);
+        assert_eq!(period.value(), Some(locale.pm), "{keys}");
+    }
 }

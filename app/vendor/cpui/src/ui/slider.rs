@@ -3,8 +3,9 @@ use std::ops::RangeInclusive;
 use cpui_render::{Color, Rect};
 
 use super::{Element, Kind, Num, Painter, Response, Ui, Widget};
+use crate::element::Content;
 use crate::input::{Key, KeySet};
-use crate::style::Sizing;
+use crate::style::{Sizing, Style};
 
 const THUMB: f32 = 16.0;
 /// Thickness of slider tracks and progress bars.
@@ -70,7 +71,8 @@ impl<'a> Ui<'a> {
         Element::new(self, slider)
     }
 
-    /// A progress bar filled to `fraction` (0–1), taking the remaining width by default.
+    /// A progress bar filled to `fraction` (0–1), taking the remaining width by default. It eases
+    /// to a new value, and a press on it goes to what it is in, such as a clickable row.
     ///
     /// # Examples
     ///
@@ -190,12 +192,13 @@ impl Element<'_, '_, Progress> {
 impl Widget for Progress {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let fraction = self.fraction;
-        let filled = fraction as f32;
-        let response = ui.canvas(self.width, TRACK).paint(|p| {
+        // Eases to a new value.
+        let filled = ui.ctx.animate(ui.peek_id(Kind::Canvas), 0, fraction as f32);
+        let response = ui.canvas(self.width, TRACK).decoration().paint(|p| {
             let (w, h) = p.size();
             let theme = *p.theme();
             p.rounded(Rect::new(0.0, 0.0, w, h), h / 2.0, theme.muted);
-            if fraction > 0.0 {
+            if filled > 0.0 {
                 let fill = (w * filled).max(h);
                 p.rounded(Rect::new(0.0, 0.0, fill, h), h / 2.0, theme.accent);
             }
@@ -238,7 +241,7 @@ impl<N: Num> Widget for Slider<'_, N> {
             value = value_at(x, before.last_rect, (lo, hi), step);
         }
         let t = fraction_of(value, lo, hi);
-        let hover = before.hovered || before.pressed;
+        let hover = ui.ctx.fade(id, 0, before.hovered || before.pressed, 1.0);
         let mut response = ui.canvas(width, THUMB).paint(|p| {
             let (w, h) = p.size();
             let theme = *p.theme();
@@ -254,9 +257,7 @@ impl<N: Num> Widget for Slider<'_, N> {
             thumb(p, x, accent, ring, hover);
         });
         if let Some(&(_, node)) = ui.ctx.widgets.last() {
-            if !disabled {
-                ui.focus_order(id, node);
-            }
+            ui.focus_order(id, node);
             let access = ui.describe(id, node, accesskit::Role::Slider);
             let numeric = (value.to_f64(), start, hi.to_f64(), step.map(Num::to_f64));
             access.numeric = Some(numeric);
@@ -376,6 +377,7 @@ impl<N: Num> Element<'_, '_, RangeSlider<'_, N>> {
 
 impl<N: Num> Widget for RangeSlider<'_, N> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
+        ui.ctx.composite = true;
         let RangeSlider {
             low: low_target,
             high: high_target,
@@ -395,6 +397,8 @@ impl<N: Num> Widget for RangeSlider<'_, N> {
         // The low thumb uses the canvas id and the high one its own, so each takes focus.
         let id = ui.peek_id(Kind::Canvas);
         let upper = id.with("high");
+        // For assistive technology, the two as one: the low thumb has the widget's own id.
+        let whole = id.with("whole");
         let before = ui.respond(id);
         // Grab the nearer thumb; if they coincide, choose by the pointer's side.
         let pressing = !disabled && ui.ctx.input.pressed && ui.ctx.hot == Some(id);
@@ -435,8 +439,13 @@ impl<N: Num> Widget for RangeSlider<'_, N> {
             }
         }
         let (t_low, t_high) = (fraction_of(low, lo, hi), fraction_of(high, lo, hi));
-        let hover = before.hovered || before.pressed;
+        let held = before.hovered || before.pressed;
+        let hovers = (
+            ui.ctx.fade(id, 0, held && !grab_high, 1.0),
+            ui.ctx.fade(upper, 0, held && grab_high, 1.0),
+        );
         let rings = (ring_low, ring_high);
+        let around = ui.open(Style::column().w(width).h(THUMB), Content::Box);
         let mut response = ui.canvas(width, THUMB).paint(|p| {
             let (w, h) = p.size();
             let theme = *p.theme();
@@ -450,31 +459,47 @@ impl<N: Num> Widget for RangeSlider<'_, N> {
             let (x_low, x_high) = (x(t_low), x(t_high));
             p.rounded(Rect::new(0.0, y, w, TRACK), TRACK / 2.0, theme.muted);
             p.rect(Rect::new(x_low, y, x_high - x_low, TRACK), accent);
-            let thumbs = [(x_low, rings.0, !grab_high), (x_high, rings.1, grab_high)];
+            let thumbs = [
+                (x_low, rings.0, hovers.0, !grab_high),
+                (x_high, rings.1, hovers.1, grab_high),
+            ];
             for top in [false, true] {
-                for &(x, ring, grabbed) in &thumbs {
+                for &(x, ring, hover, grabbed) in &thumbs {
                     if grabbed == top {
-                        thumb(p, x, accent, ring, hover && grabbed);
+                        thumb(p, x, accent, ring, hover);
                     }
                 }
             }
         });
         if let Some(&(_, node)) = ui.ctx.widgets.last() {
-            if !disabled {
-                ui.focus_order(id, node);
-                ui.focus_order(upper, node);
-            }
+            ui.focus_order(id, node);
+            ui.focus_order(upper, node);
             let step = step.map(Num::to_f64);
+            let locale = ui.ctx.locale;
             let ends = [
-                (id, (low.to_f64(), lo.to_f64(), high.to_f64(), step)),
-                (upper, (high.to_f64(), low.to_f64(), hi.to_f64(), step)),
+                (
+                    id,
+                    locale.minimum,
+                    (low.to_f64(), lo.to_f64(), high.to_f64(), step),
+                ),
+                (
+                    upper,
+                    locale.maximum,
+                    (high.to_f64(), low.to_f64(), hi.to_f64(), step),
+                ),
             ];
-            for (id, numeric) in ends {
-                let access = ui.describe(id, node, accesskit::Role::Slider);
+            for (thumb, name, numeric) in ends {
+                let name = ui.push_text(name);
+                let access = ui.describe(thumb, node, accesskit::Role::Slider);
+                (access.label, access.owner) = (name, Some(whole));
                 access.numeric = Some(numeric);
                 access.disabled = disabled;
             }
         }
+        ui.ctx.tree.close();
+        // After its thumbs, so that what is said of the widget goes to the whole.
+        let group = ui.describe(whole, around, accesskit::Role::Group);
+        (group.owner, group.disabled) = (Some(id), disabled);
         response.changed = !low.same(previous.0) || !high.same(previous.1);
         if response.changed {
             (*low_target, *high_target) = (low, high);
@@ -538,7 +563,8 @@ fn fraction_of<N: Num>(value: N, lo: N, hi: N) -> f32 {
     }
 }
 
-fn thumb(p: &mut Painter<'_>, x: f32, accent: Color, ring: f32, hover: bool) {
+/// A thumb at `x`, its rim thinner as `hover` goes from 0 to 1.
+fn thumb(p: &mut Painter<'_>, x: f32, accent: Color, ring: f32, hover: f32) {
     let (_, h) = p.size();
     let theme = *p.theme();
     let thumb = Rect::new(x - THUMB / 2.0, (h - THUMB) / 2.0, THUMB, THUMB);
@@ -547,7 +573,7 @@ fn thumb(p: &mut Painter<'_>, x: f32, accent: Color, ring: f32, hover: bool) {
         p.rounded(halo, halo.w / 2.0, theme.ring.alpha(theme.ring.a * ring));
     }
     p.rounded(thumb, THUMB / 2.0, accent);
-    let inner = 2.0 + f32::from(u8::from(!hover));
+    let inner = 3.0 - hover;
     let core = Rect::new(
         thumb.x + inner,
         thumb.y + inner,

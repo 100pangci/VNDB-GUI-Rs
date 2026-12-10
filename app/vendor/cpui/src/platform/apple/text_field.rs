@@ -15,6 +15,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use super::{CGRect, rust_string};
+use crate::input::Key;
 use crate::platform::TextEvent;
 
 const EDITING_CHANGED: usize = 1 << 17;
@@ -74,7 +75,7 @@ extern "C-unwind" fn should_return(
     _cmd: Sel,
     _field: *mut AnyObject,
 ) -> Bool {
-    push(TextEvent::Enter);
+    push(TextEvent::Key(Key::Enter));
     Bool::NO
 }
 
@@ -85,7 +86,7 @@ extern "C-unwind" fn delete_backward(this: *mut AnyObject, _cmd: Sel) {
     unsafe {
         let text = rust_string(msg_send![this, text]);
         if text.is_empty() {
-            push(TextEvent::Backspace);
+            push(TextEvent::Key(Key::Backspace));
         }
         let this = &*this;
         let _: () = msg_send![super(this, class!(UITextField)), deleteBackward];
