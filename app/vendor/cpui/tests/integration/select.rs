@@ -1,6 +1,6 @@
 //! Selects with many options: only the options near view are built.
 
-use crate::common::{Driver, rect_center};
+use crate::common::{Driver, center, rect_center};
 use cpui::accesskit::Role;
 use cpui::{App, Key, Rect, Style, Ui};
 
@@ -63,6 +63,18 @@ fn scrolling_a_long_select_builds_the_options_it_reaches() {
     let listed = listed(&d);
     assert!(listed.len() < 60, "built {} options", listed.len());
     assert!(listed.iter().any(|l| l == "Option 210"), "{listed:?}");
+}
+
+#[test]
+fn a_press_opens_the_select_and_letting_go_on_an_option_chooses_it() {
+    let mut d = Driver::new(Thousand::new(0));
+    d.press_at(rect_center(d.app.field));
+    assert!(!listed(&d).is_empty(), "open while the button is held");
+    let option = center(&d.node(Role::ListBoxOption, "Option 3"));
+    d.move_to(option);
+    d.release_at(option);
+    assert_eq!(d.app.selected, 3);
+    assert!(listed(&d).is_empty());
 }
 
 /// A select as wide as its options, whose labels the test changes.

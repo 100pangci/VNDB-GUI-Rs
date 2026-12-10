@@ -3,7 +3,7 @@
 use crate::common::rect_center;
 use std::time::{Duration, Instant};
 
-use cpui::{App, Context, Key, Offscreen, Rect, Response, Style, Theme, Ui};
+use cpui::{Align, App, Context, Key, Offscreen, Rect, Response, Side, Style, Theme, Ui};
 
 struct Driver<A> {
     r: Offscreen,
@@ -72,6 +72,68 @@ impl App for Tip {
     }
 }
 
+struct Configured {
+    side: Side,
+    align: Align,
+    pad: f32,
+    button: Rect,
+}
+
+impl Default for Configured {
+    fn default() -> Self {
+        Configured {
+            side: Side::Bottom,
+            align: Align::Start,
+            pad: 20.0,
+            button: Rect::default(),
+        }
+    }
+}
+
+impl App for Configured {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.container(Style::column().p(self.pad)).children(|ui| {
+            let r = ui.button("保存").response();
+            self.button = r.rect();
+            ui.tooltip_with(&r, "保存到磁盘").side(self.side).align(self.align);
+        });
+    }
+}
+
+#[derive(Default)]
+struct Pair {
+    first: Rect,
+    second: Rect,
+}
+
+impl App for Pair {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.container(Style::column().p(20)).children(|ui| {
+            ui.row().gap(8).children(|ui| {
+                let first = ui.button("保存").response();
+                self.first = first.rect();
+                ui.tooltip(&first, "保存到磁盘");
+                let second = ui.button("关闭").response();
+                self.second = second.rect();
+                ui.tooltip_with(&second, "关闭窗口").delay(Duration::from_millis(600));
+            });
+        });
+    }
+}
+
+/// The bounds of the tooltip, when one is shown.
+fn tip_rect<A>(d: &Driver<A>) -> Option<Rect> {
+    let nodes = d.ctx.accessibility().nodes;
+    let (_, tip) = nodes.iter().find(|(_, n)| n.role() == cpui::accesskit::Role::Tooltip)?;
+    let b = tip.bounds()?;
+    Some(Rect::new(
+        b.x0 as f32,
+        b.y0 as f32,
+        (b.x1 - b.x0) as f32,
+        (b.y1 - b.y0) as f32,
+    ))
+}
+
 #[test]
 fn tooltips_wait_before_appearing() {
     let mut d = Driver::new(Tip::default());
@@ -91,6 +153,67 @@ fn tooltips_wait_before_appearing() {
     d.wait(400);
     d.frame();
     assert!(shown(&d), "after the delay");
+    let button = d.app.button;
+    let tip = tip_rect(&d).expect("shown after the delay");
+    assert!(
+        tip.y > button.bottom(),
+        "below the button: {tip:?}, {button:?}"
+    );
+    assert!(
+        (tip.x - button.x).abs() < 0.5,
+        "starts where the button starts: {tip:?}, {button:?}"
+    );
+}
+
+#[test]
+fn a_tooltip_goes_on_the_side_and_alignment_asked_for() {
+    let mut d = Driver::new(Configured {
+        side: Side::Top,
+        align: Align::End,
+        pad: 160.0,
+        ..Configured::default()
+    });
+    d.hover(rect_center(d.app.button));
+    d.wait(400);
+    d.frame();
+    let button = d.app.button;
+    let tip = tip_rect(&d).expect("shown after the delay");
+    assert!(
+        tip.bottom() < button.y,
+        "above the button: {tip:?}, {button:?}"
+    );
+    assert!(
+        (tip.right() - button.right()).abs() < 0.5,
+        "ends where the button ends: {tip:?}, {button:?}"
+    );
+}
+
+#[test]
+fn a_tooltip_waits_for_its_own_delay_even_after_another_tooltip() {
+    let mut d = Driver::new(Pair::default());
+    d.hover(rect_center(d.app.first));
+    d.wait(400);
+    d.frame();
+    assert!(
+        tip_rect(&d).is_some(),
+        "the default one shows after its wait"
+    );
+    d.hover(rect_center(d.app.second));
+    let hover_at = d.start + Duration::from_millis(d.ms);
+    d.wait(300);
+    let out = d.frame();
+    assert!(
+        tip_rect(&d).is_none(),
+        "not at the default delay, nor quickly after another"
+    );
+    assert_eq!(
+        out.wake,
+        Some(hover_at + Duration::from_millis(600)),
+        "wakes when due"
+    );
+    d.wait(350);
+    d.frame();
+    assert!(tip_rect(&d).is_some(), "shown once its delay has passed");
 }
 
 #[test]
@@ -335,6 +458,8 @@ struct Modal {
     base: Rect,
     inside: Rect,
     inside_clicks: u32,
+    close: bool,
+    dismissed: u32,
 }
 
 impl App for Modal {
@@ -351,6 +476,10 @@ impl App for Modal {
                 self.inside = r.rect();
                 self.inside_clicks += u32::from(r.clicked());
             });
+            if std::mem::take(&mut self.close) {
+                ui.close_dialog("modal");
+            }
+            self.dismissed += u32::from(ui.dialog_dismissed("modal"));
             self.open = ui.is_dialog_open("modal");
         });
     }
@@ -364,14 +493,24 @@ fn dialogs_block_the_window_and_close_on_escape_or_scrim() {
     });
     d.frame();
     d.click(rect_center(d.app.base));
-    assert_eq!((d.app.base_clicks, d.app.open), (0, false));
+    assert_eq!(
+        (d.app.base_clicks, d.app.open, d.app.dismissed),
+        (0, false, 1)
+    );
     d.app.open = true;
     d.frame();
     d.frame();
     d.click(rect_center(d.app.inside));
     assert_eq!((d.app.inside_clicks, d.app.open), (1, true));
     d.key(Key::Escape);
-    assert!(!d.app.open);
+    assert_eq!((d.app.open, d.app.dismissed), (false, 2));
+    // The app's own close is not a dismissal.
+    d.app.open = true;
+    d.frame();
+    d.app.close = true;
+    d.frame();
+    d.frame();
+    assert_eq!((d.app.open, d.app.dismissed), (false, 2));
     d.click(rect_center(d.app.base));
     assert_eq!(d.app.base_clicks, 1);
 }

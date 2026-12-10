@@ -342,7 +342,7 @@ impl<'a> Ui<'a> {
             };
             ui.ctx.claim_keys(keys);
         }
-        if ui.activated(focused) {
+        if ui.activated(focused) || ui.menu_released_on(&response) {
             response.activate();
         }
         // Resting on another row closes an open submenu.

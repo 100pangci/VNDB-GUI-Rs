@@ -7,6 +7,7 @@ use cpui::{App, Key, Ui};
 #[derive(Default)]
 struct Drawn {
     shown: bool,
+    dismissed: u32,
 }
 
 impl App for Drawn {
@@ -16,6 +17,7 @@ impl App for Drawn {
         }
         let drawer = ui.drawer("drawer").title("Move goal");
         self.shown = drawer.children(|ui| drop(ui.button("Submit"))).is_some();
+        self.dismissed += u32::from(ui.dialog_dismissed("drawer"));
     }
 }
 
@@ -51,6 +53,7 @@ fn a_drawer_closes_when_dragged_far_enough_down() {
     assert!(d.app.shown);
     release(&mut d, false);
     assert!(!d.app.shown);
+    assert_eq!(d.app.dismissed, 1);
     // A cancelled drag keeps it open, and Escape closes it.
     d.click(Role::Button, "Open");
     d.frame();
@@ -60,4 +63,5 @@ fn a_drawer_closes_when_dragged_far_enough_down() {
     d.key(Key::Escape);
     d.frame();
     assert!(!d.app.shown);
+    assert_eq!(d.app.dismissed, 2);
 }

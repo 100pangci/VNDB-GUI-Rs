@@ -7,6 +7,7 @@ use cpui::{App, Key, Style, TableColumn, Ui};
 #[derive(Default)]
 struct Alert {
     confirmed: u32,
+    dismissed: u32,
 }
 
 impl App for Alert {
@@ -16,6 +17,7 @@ impl App for Alert {
         }
         let alert = ui.alert_dialog("alert", "Question").cancel("Cancel").confirm("Confirm");
         self.confirmed += u32::from(alert.confirmed());
+        self.dismissed += u32::from(ui.dialog_dismissed("alert"));
     }
 }
 
@@ -44,7 +46,16 @@ fn presses_on_an_alert_dialogs_blank_space_keep_its_button_focused() {
     d.key(Key::Enter);
     d.frame();
     assert!(d.nodes().iter().all(|(_, n)| n.role() != Role::Dialog));
-    assert_eq!(d.app.confirmed, 0, "Enter chose Cancel");
+    assert_eq!(
+        (d.app.confirmed, d.app.dismissed),
+        (0, 1),
+        "Enter chose Cancel"
+    );
+    // Confirming is the app's answer, not a dismissal.
+    d.click(Role::Button, "Open alert");
+    d.frame();
+    d.key(Key::Enter);
+    assert_eq!((d.app.confirmed, d.app.dismissed), (1, 1));
 }
 
 #[derive(Default)]

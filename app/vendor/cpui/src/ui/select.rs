@@ -36,8 +36,10 @@ pub struct Select<'v, V, T> {
 impl<'a> Ui<'a> {
     /// A select showing the option whose value equals `value`.
     ///
-    /// Options are value and text pairs; clicking lists them to choose from. While focused, up and
-    /// down change the choice. The default width fits the longest option.
+    /// Options are value and text pairs; pressing the select lists them to choose from, and
+    /// letting go on one, with the button held down since the press, chooses it, while a click
+    /// leaves the list open. While focused, up and down change the choice. The default width fits
+    /// the longest option.
     ///
     /// # Examples
     ///
@@ -162,7 +164,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Select<'_, V, T> {
             off,
         } = self;
         let arrows = KeySet::of(&[Key::Up, Key::Down]);
-        let mut button = ui.popup_button(KeySet::ACTIVATE.union(arrows));
+        let mut button = ui.popup_button(KeySet::ACTIVATE.union(arrows), true);
         let t = ui.ctx.theme;
         let mut current = options.iter().position(|(v, _)| v == value);
         // Closed, the arrows step through the options.

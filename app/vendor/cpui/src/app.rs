@@ -885,7 +885,7 @@ impl Options {
     /// costs about as much as an opaque one; a frame without a change is not drawn. On Windows
     /// the window has no [decorations](Self::decorations), and the pointer goes through fully
     /// transparent pixels to what is behind. X11 needs a compositing manager. Without one, and
-    /// on Wayland, the web and mobile, the window stays opaque, with the theme's background.
+    /// on the web and mobile, the window stays opaque, with the theme's background.
     ///
     /// # Examples
     ///

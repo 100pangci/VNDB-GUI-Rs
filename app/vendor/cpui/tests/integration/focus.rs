@@ -289,6 +289,40 @@ fn a_focus_ring_the_window_edge_would_cut_goes_inside() {
     );
 }
 
+#[test]
+fn a_focus_ring_a_scroll_area_would_cut_goes_inside() {
+    // A button drawn on a canvas, in a scroll area as tall as it is, plus `pad` around it.
+    struct Strip(f32, cpui::Rect);
+    impl App for Strip {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.container(Style::column().p(20)).children(|ui| {
+                ui.scroll().w(120).h(32.0 + 2.0 * self.0).p(self.0).children(|ui| {
+                    let button = ui.canvas(46, 32).focusable().paint(|p| {
+                        let (w, h) = p.size();
+                        p.rect(cpui::Rect::new(0.0, 0.0, w, h), p.theme().muted);
+                    });
+                    self.1 = button.rect();
+                });
+            });
+        }
+    }
+
+    // Whether focusing the button changes the first row of its fill, where an inside ring draws.
+    let ring_inside = |pad: f32| {
+        let mut d = Driver::with_size(Strip(pad, cpui::Rect::default()), 200.0, 100.0);
+        let at = |d: &Driver<Strip>| {
+            let image = d.r.snapshot();
+            let (x, y) = ((d.app.1.x + d.app.1.w / 2.0) as u32, d.app.1.y as u32);
+            image.pixels[(y * image.width + x) as usize]
+        };
+        let before = at(&d);
+        d.key(Key::Tab);
+        at(&d) != before
+    };
+    assert!(ring_inside(0.0), "the area's edge would cut it");
+    assert!(!ring_inside(4.0), "room around the button keeps it outside");
+}
+
 /// A field and a button as one widget of the app's own, returning the button's response.
 struct Search<'a>(&'a mut String, &'a mut Vec<&'static str>);
 

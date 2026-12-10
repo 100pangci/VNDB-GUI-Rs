@@ -127,6 +127,8 @@ pub(crate) struct Node {
     pub(crate) float: Option<Place>,
     /// Pinned: takes no space and does not scroll.
     pub(crate) pin: Option<Pin>,
+    /// Ends the line before it in a row that wraps. It is also absolute, so takes no space.
+    pub(crate) breaks: bool,
     line: u32,
     /// Content top to first baseline; negative without text.
     baseline: f32,
@@ -211,6 +213,7 @@ impl Tree {
             min_w: 0.0,
             float: None,
             pin: None,
+            breaks: false,
             line: 0,
             baseline: -1.0,
         });
@@ -693,6 +696,13 @@ impl Tree {
         while child != NONE {
             let c = &mut self.nodes[child as usize];
             let next = c.next;
+            if c.breaks {
+                // The line so far is complete; where none has begun, there is nothing to end.
+                self.share_line(start, child, inner - used, weight);
+                (start, used, weight, line) = (NONE, 0.0, 0.0, line + 1);
+                child = next;
+                continue;
+            }
             if c.detached() {
                 child = next;
                 continue;

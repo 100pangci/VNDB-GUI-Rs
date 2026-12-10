@@ -6,6 +6,7 @@
 
 mod accordion;
 mod avatar;
+mod breadcrumb;
 mod button;
 mod calendar;
 mod canvas;
@@ -23,6 +24,7 @@ pub(crate) mod list;
 mod menu;
 mod menu_bar;
 mod number;
+mod pagination;
 mod painter;
 mod popup;
 mod popup_button;
@@ -51,6 +53,7 @@ mod widget;
 
 pub use accordion::{Accordion, AccordionItem, AccordionUi};
 pub use avatar::{Avatar, AvatarGroup};
+pub use breadcrumb::{Breadcrumb, BreadcrumbItem, BreadcrumbUi};
 pub use button::{Button, ButtonVariant};
 pub use calendar::{Calendar, CalendarRange, DatePicker, DateRangePicker};
 pub use canvas::{Canvas, CustomArea, Ime};
@@ -72,11 +75,12 @@ pub use list::{KeyedList, List};
 pub use menu::{MenuItem, Submenu};
 pub use menu_bar::{Menu, MenuBar};
 pub use number::{Num, NumberInput};
+pub use pagination::Pagination;
 pub use painter::Painter;
 pub use popup::{
-    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popover, Sheet,
+    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popover, Sheet, Tooltip,
 };
-pub use radio::Radio;
+pub use radio::{Radio, RadioGroup, RadioGroupUi, RadioItem};
 pub use reorderable::Reorderable;
 pub use resizable::{Resizable, ResizableSecond};
 pub use rich_text::{RichText, RichTextUi, TextRun};
@@ -115,7 +119,7 @@ use crate::context::{Context, ThemeScope};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeyCode, KeySet, Shortcut};
-use crate::layout::{NONE, Place};
+use crate::layout::{NONE, Place, Side};
 use crate::motion::Motion;
 use crate::paint::Ink;
 use crate::style::{Align, Sizing, Style};
@@ -151,9 +155,10 @@ enum Kind {
     Field,
     Widget,
     Accordion,
+    Pagination,
 }
 
-const KINDS: usize = 26;
+const KINDS: usize = 27;
 
 /// The animation slot of the focus ring, apart from those widgets use for themselves.
 const RING_SLOT: u8 = u8::MAX;
@@ -1186,6 +1191,29 @@ impl<'a> Ui<'a> {
         self.leaf(Style::default().fill(), (0.0, 0.0), Content::Box);
     }
 
+    /// Starts a new line in a wrapping row, such as [`flow`](Self::flow): what follows goes to the
+    /// next line, which the row's gap sets apart from the one above, as a line break does in text.
+    /// A break where a line begins adds no empty line, and in a [`grid`](Self::grid) or a container
+    /// that does not wrap it does nothing. A child that fills with `w_fill` takes only the rest of
+    /// its own line.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.flow().w_fill().gap(8).children(|ui| {
+    ///     ui.text("First line");
+    ///     ui.line_break();
+    ///     ui.text("Second line");
+    /// });
+    /// # });
+    /// ```
+    pub fn line_break(&mut self) {
+        self.next_id(Kind::Spacer);
+        let node = self.leaf(Style::default().absolute(), (0.0, 0.0), Content::Box);
+        self.ctx.tree.nodes[node as usize].breaks = true;
+    }
+
     /// Adds a full-width horizontal divider.
     ///
     /// # Examples
@@ -1678,7 +1706,8 @@ impl<'a> Ui<'a> {
 
     /// Shows the tooltip `text` once the pointer rests on the widget of `response`, as
     /// [`Element::tooltip`] does. Use it when the text depends on where the pointer is, such as
-    /// the value under it in a chart.
+    /// the value under it in a chart. For another side, alignment or delay, use
+    /// [`tooltip_with`](Ui::tooltip_with).
     ///
     /// # Examples
     ///
@@ -1693,7 +1722,28 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn tooltip(&mut self, response: &Response, text: impl Display) {
         let text = self.push_text(text);
-        self.tooltip_range(response, text, None);
+        self.tooltip_range(response, text, None, Side::Bottom, Align::Start, None);
+    }
+
+    /// Shows the tooltip `text` as [`tooltip`](Ui::tooltip) does, on the side of the widget, with
+    /// the alignment and after the delay that the returned [`Tooltip`] is given.
+    ///
+    /// The tooltip shows when the returned value is dropped, so chain the settings in one
+    /// statement: [`side`](Tooltip::side), [`align`](Tooltip::align) and
+    /// [`delay`](Tooltip::delay).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Side;
+    /// # cpui::doctest::show(move |ui| {
+    /// let save = ui.button("Save").response();
+    /// ui.tooltip_with(&save, "Writes the file").side(Side::Top);
+    /// # });
+    /// ```
+    pub fn tooltip_with(&mut self, response: &Response, text: impl Display) -> Tooltip<'_, 'a> {
+        let text = self.push_text(text);
+        Tooltip::new(self, *response, text)
     }
 
     /// Returns whether `key` was pressed and not handled by the focused widget or an open popup.
@@ -1783,6 +1833,7 @@ impl<'a> Ui<'a> {
             hovered: live && (ctx.hovered() == Some(id) || ctx.hovered_decoration() == Some(id)),
             pressed: live && (ctx.active == Some(id) || ctx.touched == Some(id)),
             clicked,
+            press_started: live && ctx.press_started == Some(id),
             clicks: if clicked { ctx.clicks.max(1) } else { 0 },
             secondary_clicked: live && ctx.secondary == Some(id),
             middle_clicked: live && ctx.middle_clicked == Some(id),

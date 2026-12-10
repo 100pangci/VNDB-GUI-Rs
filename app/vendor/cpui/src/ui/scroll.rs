@@ -163,6 +163,24 @@ impl<'a> Ui<'a> {
     /// }
     /// # });
     /// ```
+    ///
+    /// To load more as the user reaches the end, ask this every frame rather than waiting for an
+    /// event: while the end shows and nothing is on its way, start loading. A page too short to
+    /// fill the area leaves the end in view, and is followed by another.
+    ///
+    /// ```
+    /// # let mut posts = vec!["First"];
+    /// # let mut loading = false;
+    /// # cpui::doctest::show(move |ui| {
+    /// let feed = ui.list(posts.len()).h(240).show(|ui, row| {
+    ///     ui.text(posts[row]);
+    /// });
+    /// if ui.is_scrolled_to_end(&feed) && !loading {
+    ///     loading = true;
+    ///     // Fetch the next page; set `loading` to false when it arrives.
+    /// }
+    /// # });
+    /// ```
     pub fn is_scrolled_to_end(&self, area: &Response) -> bool {
         self.ctx.scroll.get(&area.id).is_none_or(ScrollState::at_end)
     }

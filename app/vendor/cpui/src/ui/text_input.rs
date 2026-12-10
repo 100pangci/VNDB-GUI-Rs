@@ -34,6 +34,7 @@ pub struct TextInput<'v> {
     value: &'v mut String,
     placeholder: Range<u32>,
     width: Sizing,
+    height: Option<Sizing>,
     rows: Option<u32>,
     max_rows: Option<u32>,
     mono: bool,
@@ -207,6 +208,7 @@ impl<'a> Ui<'a> {
             value,
             placeholder: 0..0,
             width: Sizing::FILL,
+            height: None,
             rows: None,
             max_rows: None,
             mono: false,
@@ -280,6 +282,41 @@ impl Element<'_, '_, TextInput<'_>> {
         self.w(Sizing::FILL)
     }
 
+    /// The height of a [multiline](Self::multiline) input, instead of its rows; a plain length is
+    /// a fixed height. [`max_rows`](Self::max_rows) no longer applies. A single-line input
+    /// ignores it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut notes = String::new();
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.textarea(&mut notes).h(200);
+    /// # });
+    /// ```
+    pub fn h(self, height: impl Into<Sizing>) -> Self {
+        let height = height.into();
+        self.with(|i| i.height = Some(height))
+    }
+
+    /// Makes a [multiline](Self::multiline) input take the remaining height, as an editor does in a
+    /// window. The text scrolls when it is longer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut body = String::new();
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().fill().children(|ui| {
+    ///     ui.textarea(&mut body).h_fill();
+    ///     ui.text(format_args!("{} characters", body.chars().count())).text_sm().muted();
+    /// });
+    /// # });
+    /// ```
+    pub fn h_fill(self) -> Self {
+        self.h(Sizing::FILL)
+    }
+
     /// The theme's small control height and note font size.
     ///
     /// # Examples
@@ -333,7 +370,8 @@ impl Element<'_, '_, TextInput<'_>> {
     }
 
     /// Lets a [multiline](Self::multiline) input grow with its text, up to `rows` rows, before it
-    /// scrolls, as the box for a message does. A single-line input ignores it.
+    /// scrolls, as the box for a message does. A single-line input ignores it, and so does one
+    /// with a [height](Self::h).
     ///
     /// # Examples
     ///
@@ -565,6 +603,7 @@ impl Widget for TextInput<'_> {
             value,
             placeholder,
             width,
+            height: tall,
             rows,
             max_rows,
             mono,
@@ -605,6 +644,9 @@ impl Widget for TextInput<'_> {
         );
         let pad = if unframed { (0.0, 0.0) } else { pad };
         let multiline = rows.is_some();
+        // A height set by the app replaces the growing; a single line has none to set.
+        let tall = tall.filter(|_| multiline);
+        let max_rows = max_rows.filter(|_| tall.is_none());
         // Icons or a clear button move the border to the outer row and drop the side padding.
         let revealable = password && revealable;
         let grouped =
@@ -869,7 +911,8 @@ impl Widget for TextInput<'_> {
             false => 0.0,
         };
         let framed = |base: Style| {
-            let base = base.w(width).min_w(min_width).h(height + 2.0 * pad.1).px(pad.0);
+            let base = base.w(width).min_w(min_width).px(pad.0);
+            let base = base.h(tall.unwrap_or(Sizing::Fixed(height + 2.0 * pad.1)));
             let base = match unframed {
                 true => base,
                 false => (base.rounded(theme.radius).bg(theme.surface)).field_frame(

@@ -14,6 +14,7 @@ use crate::context::{across, scroll_px};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeySet};
+use crate::layout::Side;
 use crate::style::{Align, Length, Sizing, Style};
 
 /// A table column's sort direction.
@@ -1415,7 +1416,7 @@ impl<'a> TableRow<'_, 'a> {
         if self.hit.hovered {
             let range = self.ui.push_text(text);
             let hit = self.hit;
-            self.ui.tooltip_range(&hit, range, None);
+            self.ui.tooltip_range(&hit, range, None, Side::Bottom, Align::Start, None);
         }
     }
 

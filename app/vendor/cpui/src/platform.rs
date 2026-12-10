@@ -337,8 +337,9 @@ pub(crate) fn focus_window(window: &Window) {
     }
 }
 
-/// Whether a window created transparent shows what is behind it: not on Wayland, whose window
-/// buffers have no alpha here, nor on X11 without a compositing manager, nor on the web or mobile.
+/// Whether a window created transparent shows what is behind it: on macOS, Windows, Wayland on
+/// Linux, and X11 with a compositing manager; not on X11 without one, on Wayland elsewhere, on
+/// the web or on mobile.
 #[cfg_attr(
     not(all(unix, not(any(target_vendor = "apple", target_os = "android")))),
     allow(unused_variables)
@@ -347,7 +348,11 @@ pub(crate) fn shows_alpha(event_loop: &winit::event_loop::ActiveEventLoop) -> bo
     #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
     {
         use winit::platform::wayland::ActiveEventLoopExtWayland;
-        !event_loop.is_wayland() && linux::composited()
+        if event_loop.is_wayland() {
+            cfg!(target_os = "linux")
+        } else {
+            linux::composited()
+        }
     }
     #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
     {

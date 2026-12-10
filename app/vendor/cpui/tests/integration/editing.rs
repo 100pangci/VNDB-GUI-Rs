@@ -949,6 +949,56 @@ fn a_multiline_input_grows_with_its_text_up_to_its_limit() {
     assert!(height(&d) > one && bounds(&d).y1 <= 300.0);
 }
 
+/// A notepad: a text area between a header and a status line, with a limit on its growing that
+/// its height overrides.
+#[derive(Default)]
+struct Notepad {
+    text: String,
+    metrics: Option<ScrollMetrics>,
+}
+
+impl App for Notepad {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().children(|ui| {
+            ui.text("Header");
+            let area = ui.textarea(&mut self.text).h_fill().max_rows(200).aria_label("正文");
+            let area = area.response();
+            self.metrics = ui.scroll_metrics(&area);
+            ui.text("Status");
+        });
+    }
+}
+
+#[test]
+fn a_multiline_input_takes_the_remaining_height() {
+    use cpui::accesskit::Role;
+    type Pad = crate::common::Driver<Notepad>;
+    let area = |d: &Pad| d.node(Role::MultilineTextInput, "正文").bounds().unwrap();
+    let status = |d: &Pad| d.last(Role::Label).bounds().unwrap();
+    let mut d = Pad::new(Notepad::default());
+    let empty = area(&d);
+    assert_eq!(
+        status(&d).y1,
+        300.0,
+        "the status line is at the bottom of the window"
+    );
+    // Long text scrolls inside it and does not push the status line out.
+    d.app.text = "line\n".repeat(100);
+    d.frame();
+    d.ctx.input.pointer = Some((empty.x0 as f32 + 20.0, empty.y0 as f32 + 20.0));
+    d.ctx.input.scroll = 40.0;
+    d.frame();
+    d.frame();
+    assert_eq!(area(&d).y1, empty.y1);
+    assert_eq!(d.app.metrics.unwrap().offset, 40.0);
+    // A press in the space below shorter text puts the caret at its end.
+    d.app.text = "one\ntwo".to_owned();
+    d.frame();
+    d.click_at((empty.x1 as f32 - 40.0, empty.y1 as f32 - 10.0));
+    d.type_text("!");
+    assert_eq!(d.app.text, "one\ntwo!");
+}
+
 /// Code in an input whose lines are not wrapped.
 #[derive(Default)]
 struct Source {

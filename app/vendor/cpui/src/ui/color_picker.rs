@@ -355,7 +355,7 @@ impl Widget for ColorPicker<'_> {
         let mut color = before;
         // What the user did this frame, if anything.
         let mut chosen = None;
-        let mut button = ui.popup_button(KeySet::ACTIVATE);
+        let mut button = ui.popup_button(KeySet::ACTIVATE, false);
         let code = match alpha {
             true => ui.push_text(format_args!("#{:06X}{:02X}", key(color), byte(color.a))),
             false => ui.push_text(format_args!("#{:06X}", key(color))),

@@ -198,16 +198,17 @@ pub use theme::{BaseColor, Theme};
 pub use ui::ImageError;
 pub use ui::{
     Accordion, AccordionItem, AccordionUi, Alert, AlertDialog, Avatar, AvatarGroup, Badge, Bitmap,
-    Button, ButtonVariant, Calendar, CalendarRange, Canvas, Checkbox, Collapsible, ColorPicker,
-    Combobox, Container, ContextMenu, CustomArea, DatePicker, DateRangePicker, Dialog, Drawer,
-    DropTarget, DropdownMenu, Element, Empty, Field, Form, HoverCard, Icon, IconCategory, IconName,
-    IconSource, Image, Ime, Kbd, KeyedList, List, Menu, MenuBar, MenuItem, Num, NumberInput,
-    Painter, Popover, Progress, Radio, RangeSlider, Reorderable, Resizable, ResizableSecond,
+    Breadcrumb, BreadcrumbItem, BreadcrumbUi, Button, ButtonVariant, Calendar, CalendarRange,
+    Canvas, Checkbox, Collapsible, ColorPicker, Combobox, Container, ContextMenu, CustomArea,
+    DatePicker, DateRangePicker, Dialog, Drawer, DropTarget, DropdownMenu, Element, Empty, Field,
+    Form, HoverCard, Icon, IconCategory, IconName, IconSource, Image, Ime, Kbd, KeyedList, List,
+    Menu, MenuBar, MenuItem, Num, NumberInput, Pagination, Painter, Popover, Progress, Radio,
+    RadioGroup, RadioGroupUi, RadioItem, RangeSlider, Reorderable, Resizable, ResizableSecond,
     Response, RichText, RichTextUi, ScrollMetrics, Scrollbar, Segmented, SegmentedItem,
     SegmentedUi, Select, Sheet, SidebarItem, Slider, Sort, SortDirection, Spinner, Submenu, Switch,
     Table, TableColumn, TableResponse, TableRow, Tabs, Text, TextInput, TextRun, TextSelection,
-    TimeInput, Toast, ToastPosition, Toggle, ToggleGroup, ToggleGroupUi, ToggleItem, Tone, Tree,
-    TreeItem, TreeUi, Ui, Widget,
+    TimeInput, Toast, ToastPosition, Toggle, ToggleGroup, ToggleGroupUi, ToggleItem, Tone, Tooltip,
+    Tree, TreeItem, TreeUi, Ui, Widget,
 };
 pub use window::{Attention, Monitor, TitleBarInsets, Window};
 pub use winit::raw_window_handle;

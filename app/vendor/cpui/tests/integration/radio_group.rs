@@ -238,3 +238,54 @@ fn a_segmented_control_chooses_like_a_radio_group() {
     d.key(Key::End);
     assert_eq!(d.app.mode, 4);
 }
+
+#[derive(Default)]
+struct Plans {
+    plan: u8,
+    changes: u32,
+    billing: u8,
+}
+
+impl App for Plans {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.field("Plan").children(|ui| {
+            let changed = ui.radio_group(&mut self.plan).children(|group| {
+                group.item(0, "Free");
+                group.item(1, "Pro");
+                group.item(2, "Team").disabled(true);
+            });
+            self.changes += u32::from(changed);
+        });
+        let group = ui.radio_group(&mut self.billing).horizontal();
+        group
+            .aria_label("Billing")
+            .aria_description("Charged at the start")
+            .children(|group| {
+                group.item(0, "Monthly");
+                group.item(1, "Yearly");
+            });
+    }
+}
+
+#[test]
+fn a_radio_group_is_one_named_group_of_radios_that_reports_a_choice() {
+    let mut d = Driver::new(Plans::default());
+    let group = d.node(Role::RadioGroup, "Plan");
+    assert_eq!(group.children().len(), 3);
+    let billing = d.node(Role::RadioGroup, "Billing");
+    let top =
+        |d: &Driver<Plans>, label: &str| d.node(Role::RadioButton, label).bounds().unwrap().y0;
+    assert_eq!(top(&d, "Monthly"), top(&d, "Yearly"), "a row");
+    assert_ne!(top(&d, "Free"), top(&d, "Pro"), "a column");
+    assert_eq!(billing.description(), Some("Charged at the start"));
+    d.click(Role::RadioButton, "Pro");
+    assert_eq!((d.app.plan, d.app.changes), (1, 1));
+    d.click(Role::RadioButton, "Team");
+    assert_eq!(
+        (d.app.plan, d.app.changes),
+        (1, 1),
+        "a disabled radio is not chosen"
+    );
+    d.click(Role::RadioButton, "Pro");
+    assert_eq!(d.app.changes, 1, "choosing the chosen one is no change");
+}

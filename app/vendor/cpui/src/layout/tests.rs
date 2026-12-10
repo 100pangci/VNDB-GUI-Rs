@@ -678,6 +678,28 @@ fn horizontal_and_vertical_gaps_can_differ() {
 }
 
 #[test]
+fn a_line_break_ends_the_line_and_what_grows_takes_only_its_rest() {
+    let mut t = Tree::default();
+    t.open(Style::row().flex_wrap().w(100.0).gap(8.0).justify_start().items_start());
+    t.leaf(fixed(40.0, 10.0), (0.0, 0.0));
+    let grow = t.leaf(
+        Style::default().w(Sizing::Grow(1.0)).h(Sizing::Fixed(10.0)),
+        (0.0, 0.0),
+    );
+    let line_break = t.leaf(Style::default().absolute(), (0.0, 0.0));
+    t.nodes[line_break as usize].breaks = true;
+    let next = t.leaf(
+        Style::default().w(Sizing::Grow(1.0)).h(Sizing::Fixed(10.0)),
+        (0.0, 0.0),
+    );
+    t.close();
+    t.layout();
+    assert_eq!(rect(&t, grow).2, 52.0);
+    // The next line is a height and a gap down, as when a line wraps by itself, and has its own room.
+    assert_eq!(rect(&t, next), (0.0, 18.0, 100.0, 10.0));
+}
+
+#[test]
 fn lower_priorities_give_way_first_when_a_row_does_not_fit() {
     // Three texts of width 100 and minimum 20 in 200: 100 to give up.
     let build = |priorities: [f32; 3]| {

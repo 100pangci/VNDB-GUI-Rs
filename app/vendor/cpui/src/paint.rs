@@ -9,6 +9,7 @@ use cpui_render::{
 use crate::app::App;
 use crate::context::Context;
 use crate::element::{Cmd, Content, ReplayPath};
+use crate::layout::NONE;
 use crate::style::{Align, BorderStyle, Style};
 use crate::theme::Theme;
 use crate::ui::Shapes;
@@ -470,20 +471,29 @@ fn paint_node<A: App>(
     }
 }
 
-/// Whether node `i` draws its ring inside: where the window's edge would cut it, as around a
-/// window button in its corner, and there is room for it, which a thin line has not.
+/// Whether node `i` draws its ring inside: where the edge of what it is shown in would cut it, the
+/// window's, as around a window button in its corner, or a scroll area's, and there is room for
+/// it, which a thin line has not.
 fn ring_inside(ctx: &Context, i: usize) -> bool {
+    let node = &ctx.tree.nodes[i];
+    let Some((w, _)) = node.style.ring else {
+        return false;
+    };
+    let window = ctx.tree.nodes[0].rect;
+    // What clips its parent's children; a floating node escapes that.
+    let shown = match node.parent {
+        parent if parent == NONE || node.float.is_some() => window,
+        parent => window.intersect(ctx.clips[parent as usize]),
+    };
     // Where it is laid out, which drawing may shift while scrolling.
-    let (window, laid) = (ctx.tree.nodes[0].rect, ctx.tree.nodes[i].rect);
-    ctx.tree.nodes[i].style.ring.is_some_and(|(w, _)| {
-        let outer = laid.inset(-w, -w);
-        let room = laid.w >= 4.0 * w && laid.h >= 4.0 * w;
-        let cut = outer.x < window.x
-            || outer.y < window.y
-            || outer.right() > window.right()
-            || outer.bottom() > window.bottom();
-        room && cut
-    })
+    let laid = node.rect;
+    let outer = laid.inset(-w, -w);
+    let room = laid.w >= 4.0 * w && laid.h >= 4.0 * w;
+    let cut = outer.x < shown.x
+        || outer.y < shown.y
+        || outer.right() > shown.right()
+        || outer.bottom() > shown.bottom();
+    room && cut
 }
 
 /// Paints the shadow and, unless it goes `inside`, the ring around the box.

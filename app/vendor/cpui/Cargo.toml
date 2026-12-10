@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "cpui"
-version = "0.2.0"
+version = "0.2.1"
 authors = [
     "Chenyme",
     "DEEIX AI",
@@ -119,11 +119,11 @@ version = "0.25"
 version = "0.34"
 
 [dependencies.cpui-icons]
-version = "0.2.0"
+version = "0.2.1"
 default-features = false
 
 [dependencies.cpui-render]
-version = "0.2.0"
+version = "0.2.1"
 
 [dependencies.fluent-bundle]
 version = "0.16"

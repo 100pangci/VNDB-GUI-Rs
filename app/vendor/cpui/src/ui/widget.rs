@@ -8,6 +8,7 @@ use cpui_render::Rect;
 use super::{Kind, Ui};
 use crate::id::Id;
 use crate::input::Shortcut;
+use crate::layout::Side;
 use crate::style::{Align, Edges, Inset, Length, Style};
 
 /// A widget's interaction result.
@@ -33,6 +34,8 @@ pub struct Response {
     pub(crate) hovered: bool,
     pub(crate) pressed: bool,
     pub(crate) clicked: bool,
+    /// A mouse press began on the widget in this pass.
+    pub(crate) press_started: bool,
     pub(crate) clicks: u32,
     pub(crate) secondary_clicked: bool,
     pub(crate) middle_clicked: bool,
@@ -228,7 +231,8 @@ impl Response {
         self.clicks
     }
 
-    /// Counts an activation by keyboard as a single click, unless the pointer clicked.
+    /// Counts an activation as a single click, unless the pointer clicked: by keyboard, or by
+    /// letting go on a menu row after the press that opened the menu.
     pub(crate) fn activate(&mut self) {
         self.clicked = true;
         self.clicks = self.clicks.max(1);
@@ -616,7 +620,8 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
 
     /// Shows `text` in a tooltip when the pointer rests on the widget, or while it has the
     /// keyboard focus. Escape closes it, before an open dialog, and so does activating the widget,
-    /// until both the pointer and the focus have left it.
+    /// until both the pointer and the focus have left it. For another side, alignment or delay,
+    /// use [`Ui::tooltip_with`].
     ///
     /// # Examples
     ///
@@ -1190,7 +1195,14 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
         }
         self.describe(response.id, described, first);
         if let Some(text) = self.tooltip.take() {
-            self.ui.tooltip_range(&response, text, self.tooltip_key);
+            self.ui.tooltip_range(
+                &response,
+                text,
+                self.tooltip_key,
+                Side::Bottom,
+                Align::Start,
+                None,
+            );
         }
         response
     }

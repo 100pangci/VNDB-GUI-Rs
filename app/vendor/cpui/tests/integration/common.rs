@@ -83,6 +83,26 @@ impl<A: App> Driver<A> {
         self.frame()
     }
 
+    /// Presses at `at` and keeps the button down.
+    pub fn press_at(&mut self, at: (f32, f32)) {
+        self.ctx.input.pointer = Some(at);
+        (self.ctx.input.pressed, self.ctx.input.down) = (true, true);
+        self.frame();
+    }
+
+    /// Moves the pointer to `at`, the button still down.
+    pub fn move_to(&mut self, at: (f32, f32)) {
+        self.ctx.input.pointer = Some(at);
+        self.frame();
+    }
+
+    /// Lets go of the button at `at`.
+    pub fn release_at(&mut self, at: (f32, f32)) {
+        self.ctx.input.pointer = Some(at);
+        (self.ctx.input.released, self.ctx.input.down) = (true, false);
+        self.frame();
+    }
+
     pub fn click_node(&mut self, node: &Node) {
         self.click_at(center(node));
     }
