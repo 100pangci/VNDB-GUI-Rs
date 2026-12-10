@@ -1,10 +1,10 @@
 //! Widget local state: per instance, kept across frames, dropped when no longer declared.
 
-use crate::common::rect_center;
+use crate::common::{Driver, rect_center};
 use std::cell::Cell;
 use std::rc::Rc;
 
-use cpui::{App, Context, Offscreen, Rect, Response, Theme, Ui, Widget};
+use cpui::{App, Rect, Response, Ui, Widget};
 
 struct Counter<'a> {
     count: &'a mut u32,
@@ -54,47 +54,27 @@ impl App for Page {
     }
 }
 
-struct Driver {
-    target: Offscreen,
-    ctx: Context,
-    app: Page,
+/// The page with its second frame built.
+fn page() -> Driver<Page> {
+    let mut d = Driver::with_size(Page::default(), 300.0, 200.0);
+    d.frame();
+    d
 }
 
-impl Driver {
-    fn new() -> Driver {
-        let mut d = Driver {
-            target: Offscreen::new(300.0, 200.0, 1.0).unwrap(),
-            ctx: Context::new(Theme::light()),
-            app: Page::default(),
-        };
-        d.frame();
-        d.frame();
-        d
-    }
-
-    fn frame(&mut self) {
-        self.ctx.frame(&mut self.target, &mut self.app);
-    }
-
-    fn click(&mut self, r: Rect) {
-        self.ctx.input.pointer = Some(rect_center(r));
-        self.ctx.input.pressed = true;
-        self.frame();
-        self.ctx.input.released = true;
-        self.frame();
-        self.frame();
-    }
+fn click(d: &mut Driver<Page>, r: Rect) {
+    d.click_at(rect_center(r));
+    d.frame();
 }
 
 #[test]
 fn each_instance_keeps_its_own_state_across_frames() {
-    let mut d = Driver::new();
+    let mut d = page();
     let first = d.app.rects[0];
-    d.click(first);
-    d.click(first);
+    click(&mut d, first);
+    click(&mut d, first);
     assert_eq!(d.app.counts, [2, 0]);
     let second = d.app.rects[1];
-    d.click(second);
+    click(&mut d, second);
     for _ in 0..5 {
         d.frame();
     }
@@ -103,7 +83,7 @@ fn each_instance_keeps_its_own_state_across_frames() {
 
 #[test]
 fn state_is_dropped_once_it_is_no_longer_declared() {
-    let mut d = Driver::new();
+    let mut d = page();
     d.app.guard_shown = true;
     d.frame();
     d.frame();

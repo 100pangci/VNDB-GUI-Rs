@@ -4,22 +4,24 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use cpui_render::{Direction, Font, Rect, Renderer};
+use cpui_render::{Color, Direction, Font, Rect, Renderer};
 use unicode_bidi::BidiClass;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::context::Context;
-use crate::context::touch::{EditCommand, move_end};
-use crate::edit::{self, Affinity, Cursor};
+use crate::context::EditCommand;
+use crate::context::touch::move_end;
+use crate::edit::{self, Affinity, Cursor, History, Join};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::Key;
 use crate::ui::{Response, Ui};
 use crate::wrap::Wrapped;
 
-use super::TextEditCommand;
-
 pub(super) const DOT: &str = "•";
+
+/// The room the caret takes after its position.
+pub(super) const CARET: f32 = 2.0;
 
 /// One dot per character. Does not allocate up to the length of the built-in dot string.
 pub(super) fn masked(value: &str) -> Cow<'static, str> {
@@ -51,11 +53,13 @@ pub(super) struct Layout<'r> {
     pub(super) advance: f32,
     /// Measured as dots; positions remain byte positions in the real text.
     pub(super) password: bool,
+    /// In the monospace font.
+    pub(super) mono: bool,
 }
 
 impl Layout<'_> {
     pub(super) fn width(&self, s: &str) -> f32 {
-        self.renderer.font_system().measure(Font::ui(self.size), s)
+        self.renderer.font_system().measure(self.face(), s)
     }
 
     /// The line `pos` is on: the last one starting at or before it.
@@ -64,7 +68,10 @@ impl Layout<'_> {
     }
 
     pub(super) fn face(&self) -> Font {
-        Font::ui(self.size)
+        match self.mono {
+            true => Font::mono(self.size),
+            false => Font::ui(self.size),
+        }
     }
 
     pub(super) fn shown_width(&self, text: &str) -> f32 {
@@ -353,6 +360,13 @@ fn flatten(text: &str, multiline: bool) -> Cow<'_, str> {
 }
 
 /// The text of an input being edited this frame: its caret, its lines and its limits.
+/// An input method's composition in the text laid out with it, in bytes of that text.
+pub(super) struct Composition {
+    pub(super) range: Range<usize>,
+    /// The segment being converted, empty where there is none; the caret is at its end.
+    pub(super) converting: Range<usize>,
+}
+
 pub(super) struct Editor<'v, 'r> {
     pub(super) id: Id,
     pub(super) value: &'v mut String,
@@ -365,11 +379,50 @@ pub(super) struct Editor<'v, 'r> {
     /// The width lines wrap at, for a multiline input.
     pub(super) wrap: Option<f32>,
     pub(super) multiline: bool,
+    /// Scrolls across: a single line, or lines that are not wrapped.
+    pub(super) across: bool,
     pub(super) read_only: bool,
     pub(super) max_length: Option<usize>,
 }
 
-impl Editor<'_, '_> {
+impl<'v> Editor<'v, '_> {
+    /// Lays out the composition `preedit`, with the input method's cursor in it, in the text as
+    /// committing it would leave it, so that it wraps and scrolls with the rest. That text goes
+    /// in `shown`, which the editor shows from here on instead of its value.
+    pub(super) fn compose(
+        &mut self,
+        shown: &'v mut String,
+        (preedit, cursor): (&str, Option<(usize, usize)>),
+        highlights: &mut [(Range<u32>, Color)],
+    ) -> Composition {
+        let replaced = self.cursor.selection();
+        shown.clear();
+        shown.push_str(&self.value[..replaced.start]);
+        shown.push_str(preedit);
+        shown.push_str(&self.value[replaced.end..]);
+        // Without a valid cursor of its own, the caret follows the composition.
+        let (from, to) = cursor
+            .filter(|&(a, b)| a <= b && preedit.is_char_boundary(a) && preedit.is_char_boundary(b))
+            .unwrap_or((preedit.len(), preedit.len()));
+        let (start, end) = (replaced.start, replaced.end);
+        // Highlights after the composition move with the text they mark.
+        let moved = |pos: u32| match pos as usize {
+            at if at <= start => pos,
+            at if at >= end => (at - end + start + preedit.len()) as u32,
+            _ => start as u32,
+        };
+        for (range, _) in highlights {
+            *range = moved(range.start)..moved(range.end);
+        }
+        self.value = shown;
+        self.cursor = Cursor::at(start + to);
+        self.relayout();
+        Composition {
+            range: start..start + preedit.len(),
+            converting: start + from..start + to,
+        }
+    }
+
     /// Splits the text into lines again, after it changed. A multiline input wraps again only
     /// the paragraphs that changed since its last frame.
     pub(super) fn relayout(&mut self) {
@@ -379,17 +432,17 @@ impl Editor<'_, '_> {
             return;
         };
         let layout = &self.layout;
-        let measure = (
-            layout.size.to_bits(),
-            layout.renderer.font_system().revision(),
-        );
+        // The size, which is positive, with the font in its sign.
+        let face = layout.size.to_bits() | u32::from(layout.mono) << 31;
+        let measure = (face, layout.renderer.font_system().revision());
         let width_of = |s: &str| layout.width(s);
+        self.wrapped.measured = self.across;
         (self.wrapped).rewrap(self.value, width, measure, width_of, &mut self.lines);
     }
 
     /// The position of `pos` from the text area's top left, before scrolling.
     pub(super) fn point(&self, pos: usize) -> (f32, f32) {
-        self.layout.point(self.value, &self.lines, (pos, Affinity::Before))
+        self.inside(self.layout.point(self.value, &self.lines, (pos, Affinity::Before)))
     }
 
     /// The position of the caret, drawn against its side, from the text area's top left.
@@ -397,7 +450,14 @@ impl Editor<'_, '_> {
         let Cursor {
             caret, affinity, ..
         } = self.cursor;
-        self.layout.point(self.value, &self.lines, (caret, affinity))
+        self.inside(self.layout.point(self.value, &self.lines, (caret, affinity)))
+    }
+
+    /// Keeps a position of a wrapped input at its right edge, which spaces at the end of a line
+    /// hang past.
+    fn inside(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let edge = self.wrap.map_or(f32::INFINITY, |width| (width - CARET).max(0.0));
+        (x.min(edge), y)
     }
 
     /// The byte position nearest `at`, from the text area's top left, before scrolling, and the
@@ -406,25 +466,51 @@ impl Editor<'_, '_> {
         self.layout.offset(self.value, &self.lines, at)
     }
 
+    /// Replaces `range` of the text with `insert`, puts the caret after it and records the change
+    /// in the input's undo history.
+    pub(super) fn replace(
+        &mut self,
+        ctx: &mut Context,
+        range: Range<usize>,
+        insert: &str,
+        join: Join,
+    ) {
+        let (now, frame) = (ctx.now(), ctx.frames);
+        let (history, _) =
+            (ctx.histories.entry(self.id)).or_insert_with(|| (History::default(), frame));
+        history.replace(self.value, &mut self.cursor, range, insert, join, now);
+    }
+
     /// Replaces the selection with what of `text` fits the length limit. Returns whether the
     /// text changed; pasting nothing keeps the selection.
-    fn insert(&mut self, text: &str) -> bool {
+    fn insert(&mut self, ctx: &mut Context, text: &str, join: Join) -> bool {
         if text.is_empty() {
             return false;
         }
-        let (value, cursor) = (&mut *self.value, &mut self.cursor);
-        let Some(limit) = self.max_length else {
-            edit::replace(value, cursor, text);
-            return true;
+        let selection = self.cursor.selection();
+        let end = match self.max_length {
+            Some(limit) => {
+                let kept =
+                    self.value.chars().count() - self.value[selection.clone()].chars().count();
+                let room = limit.saturating_sub(kept);
+                text.char_indices().nth(room).map_or(text.len(), |(i, _)| i)
+            }
+            None => text.len(),
         };
-        let kept = value.chars().count() - value[cursor.selection()].chars().count();
-        let room = limit.saturating_sub(kept);
-        let end = text.char_indices().nth(room).map_or(text.len(), |(i, _)| i);
-        let fits = end > 0 || cursor.has_selection();
+        let fits = end > 0 || !selection.is_empty();
         if fits {
-            edit::replace(value, cursor, &text[..end]);
+            self.replace(ctx, selection, &text[..end], join);
         }
         fits
+    }
+
+    /// Deletes `range`. Returns whether it held any text.
+    fn delete(&mut self, ctx: &mut Context, range: Range<usize>, join: Join) -> bool {
+        let deletes = !range.is_empty();
+        if deletes {
+            self.replace(ctx, range, "", join);
+        }
+        deletes
     }
 
     /// Selects the word at `pos`. A password is one word, so word boundaries stay hidden.
@@ -438,7 +524,7 @@ impl Editor<'_, '_> {
 
     /// Replaces the text with one set by assistive technology, within the limits of typing and
     /// pasting. Returns whether the text changed.
-    pub(super) fn set(&mut self, mut text: String) -> bool {
+    pub(super) fn set(&mut self, ctx: &mut Context, mut text: String) -> bool {
         if text.contains('\r') {
             text = text.replace("\r\n", "\n").replace('\r', "\n");
         }
@@ -449,7 +535,9 @@ impl Editor<'_, '_> {
             text.truncate(end);
         }
         let changed = *self.value != text;
-        *self.value = text;
+        if changed {
+            self.replace(ctx, 0..self.value.len(), &text, Join::Never);
+        }
         changed
     }
 
@@ -479,78 +567,74 @@ impl Editor<'_, '_> {
         (ctx.focus, ctx.touch.owner) = (Some(id), Some(id));
     }
 
-    /// Follows a dragged selection handle and runs a command of the touch edit menu. `to_text`
-    /// maps a window position into the text area. Returns whether the text changed.
-    pub(super) fn touch(
-        &mut self,
-        ctx: &mut Context,
-        to_text: impl Fn((f32, f32)) -> (f32, f32),
-    ) -> bool {
+    /// A right click outside the selection selects the word there on Apple platforms, as their
+    /// text fields do, and puts the caret there elsewhere, for the edit menu it opens.
+    pub(super) fn secondary(&mut self, ctx: &mut Context, id: Id, at: (f32, f32)) {
+        (ctx.focus, ctx.focus_claimed, ctx.focus_visible) = (Some(id), true, false);
+        let (pos, side) = self.offset(at);
+        let selection = self.cursor.selection();
+        if self.cursor.has_selection() && (selection.start..=selection.end).contains(&pos) {
+            return;
+        }
+        match crate::platform::apple_keys() {
+            true => self.select_word(pos),
+            false => self.cursor.move_to_side(pos, side, false),
+        }
+    }
+
+    /// Follows a dragged selection handle. `to_text` maps a window position into the text area.
+    pub(super) fn touch(&mut self, ctx: &Context, to_text: impl Fn((f32, f32)) -> (f32, f32)) {
         if let Some((end, at)) = ctx.touch.drag {
             self.cursor = move_end(self.cursor, end, self.offset(to_text(at)).0);
         }
+    }
+
+    /// Which commands of the edit menu apply, in its order: cut, copy, paste and select all.
+    pub(super) fn commands(&self) -> [bool; 4] {
         let (password, read_only) = (self.layout.password, self.read_only);
-        let command = ctx.touch.command.take();
-        let command = command
-            .filter(|c| !(password && matches!(c, EditCommand::Copy | EditCommand::Cut)))
-            .filter(|c| !(read_only && matches!(c, EditCommand::Cut | EditCommand::Paste)));
-        if matches!(command, Some(EditCommand::Copy | EditCommand::Cut)) {
+        let selected = self.cursor.has_selection();
+        let all = self.cursor.selection() == (0..self.value.len());
+        [
+            selected && !password && !read_only,
+            selected && !password,
+            !read_only,
+            !all,
+        ]
+    }
+
+    /// Runs a command of the edit menu, which only does what [`Self::commands`] allows.
+    pub(super) fn command(
+        &mut self,
+        ctx: &mut Context,
+        command: EditCommand,
+        response: &mut Response,
+    ) {
+        if !self.commands()[command as usize] {
+            return;
+        }
+        if matches!(command, EditCommand::Copy | EditCommand::Cut) {
             ctx.clipboard = Some(self.value[self.cursor.selection()].to_owned());
         }
         let edited = match command {
-            Some(EditCommand::Cut) => edit::delete(self.value, &mut self.cursor),
-            Some(EditCommand::Paste) => {
+            EditCommand::Cut => self.delete(ctx, self.cursor.selection(), Join::Never),
+            EditCommand::Paste => {
                 let text = crate::platform::clipboard_text().unwrap_or_default();
-                self.insert(&flatten(&text, self.multiline))
+                self.insert(ctx, &flatten(&text, self.multiline), Join::Never)
             }
-            Some(EditCommand::SelectAll) => {
+            EditCommand::SelectAll => {
                 self.cursor = Cursor::all(self.value);
                 false
             }
-            Some(EditCommand::Copy) | None => false,
+            EditCommand::Copy => false,
         };
-        if matches!(
-            command,
-            Some(EditCommand::Copy | EditCommand::Cut | EditCommand::Paste)
-        ) {
+        if command != EditCommand::SelectAll {
             ctx.touch.owner = None;
         }
         if edited {
             self.relayout();
         }
-        edited
-    }
-
-    /// Runs a command from a context menu, such as Cut or Paste. Returns whether the text
-    /// changed.
-    pub(super) fn external(&mut self, ctx: &mut Context, command: TextEditCommand) -> bool {
-        let selected = self.cursor.has_selection();
-        let command = match command {
-            TextEditCommand::Copy | TextEditCommand::Cut if self.layout.password || !selected => {
-                return false;
-            }
-            TextEditCommand::Cut | TextEditCommand::Paste if self.read_only => return false,
-            command => command,
-        };
-        if matches!(command, TextEditCommand::Copy | TextEditCommand::Cut) {
-            ctx.clipboard = Some(self.value[self.cursor.selection()].to_owned());
-        }
-        let edited = match command {
-            TextEditCommand::Cut => edit::delete(self.value, &mut self.cursor),
-            TextEditCommand::Paste => {
-                let text = crate::platform::clipboard_text().unwrap_or_default();
-                self.insert(&flatten(&text, self.multiline))
-            }
-            TextEditCommand::SelectAll => {
-                self.cursor = Cursor::all(self.value);
-                false
-            }
-            TextEditCommand::Copy => false,
-        };
-        if edited {
-            self.relayout();
-        }
-        edited
+        response.changed |= edited;
+        response.pasted |= command == EditCommand::Paste;
     }
 
     /// Applies what was typed and the keys pressed this frame, and records a change or a
@@ -559,23 +643,47 @@ impl Editor<'_, '_> {
         let (multiline, read_only, password) =
             (self.multiline, self.read_only, self.layout.password);
         let mut changed = false;
-        if !read_only && self.insert(&flatten(&ctx.input.text, multiline)) {
-            changed = true;
-            self.relayout();
+        // Reported apart from the text, which an image on the clipboard leaves empty.
+        let pasted = ctx.input.shortcuts.iter().any(|s| s.pastes());
+        response.pasted |= !read_only && pasted;
+        if !read_only {
+            // A paste is an undo step of its own; typed text joins the typing before it.
+            let join = if pasted { Join::Never } else { Join::Typing };
+            let text = std::mem::take(&mut ctx.input.text);
+            if self.insert(ctx, &flatten(&text, multiline), join) {
+                changed = true;
+                self.relayout();
+            }
+            ctx.input.text = text;
         }
         let shift = ctx.input.shift;
         for i in 0..ctx.input.keys.len() {
             let key = ctx.input.keys[i];
             let edited = match key {
-                Key::Backspace | Key::Delete | Key::Cut if read_only => false,
+                Key::Backspace | Key::Delete | Key::Cut | Key::Undo | Key::Redo if read_only => {
+                    false
+                }
                 Key::Enter if multiline && read_only => false,
-                Key::Backspace => edit::backspace(self.value, &mut self.cursor),
-                Key::Delete => edit::delete(self.value, &mut self.cursor),
+                Key::Backspace => {
+                    let range = edit::backward(self.value, self.cursor);
+                    self.delete(ctx, range, Join::Deleting)
+                }
+                Key::Delete => {
+                    let range = edit::forward(self.value, self.cursor);
+                    self.delete(ctx, range, Join::Deleting)
+                }
                 Key::Cut if self.cursor.has_selection() && !password => {
                     ctx.clipboard = Some(self.value[self.cursor.selection()].to_owned());
-                    edit::delete(self.value, &mut self.cursor)
+                    self.delete(ctx, self.cursor.selection(), Join::Never)
                 }
-                Key::Enter if multiline => self.insert("\n"),
+                Key::Enter if multiline => self.insert(ctx, "\n", Join::Typing),
+                Key::Undo | Key::Redo => {
+                    let (value, cursor) = (&mut *self.value, &mut self.cursor);
+                    ctx.histories.get_mut(&self.id).is_some_and(|(history, _)| match key {
+                        Key::Undo => history.undo(value, cursor),
+                        _ => history.redo(value, cursor),
+                    })
+                }
                 _ => false,
             };
             if edited {
@@ -643,8 +751,28 @@ impl Editor<'_, '_> {
             }
             // A multiline Enter that could not insert a newline submits nothing.
             Key::Enter => response.submitted |= !self.multiline,
-            Key::Escape => ctx.focus = None,
+            // With something open to close, such as a list under the text, Escape is for that.
+            Key::Escape if !ctx.has_closer() => ctx.focus = None,
             _ => {}
+        }
+    }
+
+    /// How far the text scrolls, across and down, with room for the caret at the end of a line. A
+    /// wrapped input scrolls only down, so a long text is not measured across.
+    pub(super) fn extent(&self) -> (f32, f32) {
+        match self.multiline {
+            true => {
+                let across = if self.across {
+                    self.wrapped.widest() + CARET
+                } else {
+                    0.0
+                };
+                (across, self.lines.len() as f32 * self.layout.advance)
+            }
+            false => (
+                self.layout.shown_width(self.value) + CARET,
+                self.layout.advance,
+            ),
         }
     }
 
@@ -664,13 +792,19 @@ impl Editor<'_, '_> {
             let scroll = scroll.min(pos).max(pos + len - view);
             scroll.min((extent - view).max(0.0)).max(0.0)
         };
-        if self.multiline {
-            let extent = self.lines.len() as f32 * self.layout.advance;
-            (0.0, fit(caret.1, line, scroll.1, extent, view.1))
-        } else {
-            let extent = self.layout.shown_width(self.value) + 2.0;
-            (fit(caret.0, 2.0, scroll.0, extent, view.0), 0.0)
-        }
+        let extent = self.extent();
+        let x = match self.across {
+            // Moved to the left out of view, among lines, to where the start of the line shows
+            // it: from the start, rather than with the line scrolled away before it.
+            true if self.multiline && caret.0 < scroll.0 && caret.0 + CARET <= view.0 => 0.0,
+            true => fit(caret.0, CARET, scroll.0, extent.0, view.0),
+            false => 0.0,
+        };
+        let y = match self.multiline {
+            true => fit(caret.1, line, scroll.1, extent.1, view.1),
+            false => 0.0,
+        };
+        (x, y)
     }
 
     /// Returns what the input draws: its text or `placeholder`, the composition of an input
@@ -680,17 +814,14 @@ impl Editor<'_, '_> {
     pub(super) fn element(
         &mut self,
         ui: &mut Ui<'_>,
-        placeholder: Range<u32>,
-        focused: bool,
+        (placeholder, highlights): (Range<u32>, Range<u32>),
+        (focused, composition): (bool, Option<&Composition>),
         caret_point: (f32, f32),
         scroll: (f32, f32),
     ) -> (Content, Range<u32>, bool, Rect) {
         let (value, password) = (self.value.as_str(), self.layout.password);
         let lines = std::mem::take(&mut self.lines);
-        // Preedit left over from an editable input must not show in a read-only one.
-        let composing = focused && !self.read_only;
-        let preedit_shown = composing && !ui.ctx.input.preedit.is_empty();
-        let placeholder_shown = value.is_empty() && !preedit_shown;
+        let placeholder_shown = value.is_empty();
         // A password shows a dot per character: positions count dots.
         let shown = |pos: usize| match password {
             true => value[..pos].chars().count() * DOT.len(),
@@ -703,23 +834,9 @@ impl Editor<'_, '_> {
         } else {
             ui.push_text(value)
         };
-        let preedit = if composing {
-            let start = ui.ctx.strings.len() as u32;
-            let ctx = &mut *ui.ctx;
-            ctx.strings.push_str(&ctx.input.preedit);
-            start..ui.ctx.strings.len() as u32
-        } else {
-            0..0
-        };
-        // Without a valid IME caret, put the caret after the preedit.
-        let composed = &ui.ctx.input.preedit;
-        let end = preedit.len() as u32;
-        let preedit_cursor = (ui.ctx.input.preedit_cursor)
-            .filter(|&(a, b)| {
-                a <= b && composed.is_char_boundary(a) && composed.is_char_boundary(b)
-            })
-            .filter(|_| composing)
-            .map_or((end, end), |(a, b)| (a as u32, b as u32));
+        let within = |r: &Range<usize>| shown(r.start) as u32..shown(r.end) as u32;
+        let (preedit, converting) =
+            composition.map_or((0..0, 0..0), |c| (within(&c.range), within(&c.converting)));
         let ctx = &mut *ui.ctx;
         let first = ctx.input_lines.len() as u32;
         if placeholder_shown {
@@ -738,14 +855,10 @@ impl Editor<'_, '_> {
             }
             None => ctx.scratch_lines = lines,
         }
-        let (caret, selection) = if placeholder_shown {
-            (0, 0..0)
+        let selection = if placeholder_shown {
+            0..0
         } else {
-            let range = self.cursor.selection();
-            (
-                shown(self.cursor.caret) as u32,
-                shown(range.start) as u32..shown(range.end) as u32,
-            )
+            within(&self.cursor.selection())
         };
         let caret_at = if placeholder_shown {
             (0.0, 0.0)
@@ -756,16 +869,21 @@ impl Editor<'_, '_> {
         let element = Content::Input {
             text: text.clone(),
             preedit,
-            preedit_cursor,
-            caret,
+            converting,
             selection,
             lines: line_range,
+            // Over a password's dots, they would tell where its characters are.
+            highlights: match placeholder_shown || password {
+                true => 0..0,
+                false => highlights,
+            },
             caret_at,
             scroll,
             advance: self.layout.advance,
             placeholder: placeholder_shown,
             focused,
             size: self.layout.size,
+            mono: self.layout.mono,
         };
         (element, text, placeholder_shown, caret_rect)
     }

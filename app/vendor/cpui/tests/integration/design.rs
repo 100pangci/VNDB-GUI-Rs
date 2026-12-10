@@ -1,9 +1,10 @@
 //! The size every row shares: in a menu, list, table, tree, sidebar or accordion, a row is the
-//! theme's row height. Control heights are checked in `theme`.
+//! theme's row height. Control heights are checked in `theme`. Lines of one width are as thick
+//! wherever they are.
 
 use crate::common::Driver;
 use cpui::accesskit::Role;
-use cpui::{App, Style, TableColumn, Ui};
+use cpui::{App, Color, Context, Offscreen, Style, TableColumn, Theme, Ui};
 
 #[derive(Default)]
 struct Page {
@@ -56,4 +57,35 @@ fn rows_take_the_row_height() {
     // The options of an open select.
     d.click(Role::ComboBox, "Fruit");
     assert_eq!(height(&d, Role::ListBoxOption, "Pear"), row);
+}
+
+#[test]
+fn lines_of_one_width_are_as_thick_wherever_they_are() {
+    struct Lines;
+    impl App for Lines {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let black = Color::hex(0x000000);
+            ui.column().gap(3).children(|ui| {
+                // Square and rounded borders and separators, each at another height.
+                for _ in 0..3 {
+                    ui.row().size(60, 9).border(1, black);
+                    ui.row().size(60, 12).rounded(4).border(1, black);
+                    ui.separator();
+                }
+            });
+        }
+    }
+    let mut theme = Theme::light();
+    theme.border = Color::hex(0x000000);
+    for (scale, thick) in [(1.0, 1), (1.25, 1), (1.5, 1), (1.75, 1), (2.0, 2)] {
+        let mut target = Offscreen::new(100.0, 120.0, scale).unwrap();
+        Context::new(theme).frame(&mut target, &mut Lines);
+        let image = target.snapshot();
+        let x = (30.0 * scale) as u32;
+        let column = (0..image.height).map(|y| image.pixels[(y * image.width + x) as usize]);
+        let dark: Vec<bool> = column.map(|p| p & 0xff < 0x80).collect();
+        let lines: Vec<usize> =
+            (dark.split(|&d| !d)).map(<[bool]>::len).filter(|&n| n > 0).collect();
+        assert_eq!(lines, [thick; 15], "×{scale}");
+    }
 }

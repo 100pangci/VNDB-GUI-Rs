@@ -2,10 +2,12 @@
 
 use cpui_render::Color;
 
+use super::scroll::{ScrollSetup, Scrollbar};
 use super::{Kind, Response, Ui};
 use crate::element::Content;
 use crate::layout::Place;
-use crate::style::{Edges, Length, Look, Sizing, Style};
+use crate::style::{Align, Edges, Gradient, Length, Look, Sizing, Style};
+use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy)]
 enum Mode {
@@ -36,12 +38,16 @@ pub struct Container<'u, 'a> {
     disabled: bool,
     text_color: Option<Color>,
     text_size: Option<f32>,
+    line_height: Option<f32>,
+    tabular_nums: Option<bool>,
     /// Looks for hover, press and focus within.
     hover: Look,
     active: Look,
     focus: Look,
     /// A scroll area keeps to its end while there.
     stick_to_end: bool,
+    both_axes: bool,
+    setup: ScrollSetup,
     drag_window: bool,
     placed: bool,
 }
@@ -65,6 +71,26 @@ macro_rules! styled {
     };
 }
 
+/// Rounds some corners with a theme radius, as the `rounded_sm` family does all of them.
+macro_rules! themed_corners {
+    ($($name:ident => $side:ident($radius:expr), $size:literal, $which:literal;)*) => {
+        $(
+            #[doc = concat!("Rounds ", $which, " with ", $size, ".")]
+            ///
+            /// # Examples
+            ///
+            /// ```
+            #[doc = concat!("# cpui::doctest::show(move |ui| {\nui.row().p(8).bg_muted().", stringify!($name), "().children(|ui| {\n    ui.text(\"Content\");\n});\n# });")]
+            /// ```
+            pub fn $name(self) -> Self {
+                let radius: fn(&Theme) -> f32 = $radius;
+                let radius = radius(&self.ui.ctx.theme);
+                self.$side(radius)
+            }
+        )*
+    };
+}
+
 impl<'u, 'a> Container<'u, 'a> {
     fn new(ui: &'u mut Ui<'a>, style: Style, mode: Mode) -> Container<'u, 'a> {
         Container {
@@ -74,10 +100,14 @@ impl<'u, 'a> Container<'u, 'a> {
             disabled: false,
             text_color: None,
             text_size: None,
+            line_height: None,
+            tabular_nums: None,
             hover: Look::default(),
             active: Look::default(),
             focus: Look::default(),
             stick_to_end: false,
+            both_axes: false,
+            setup: ScrollSetup::default(),
             drag_window: false,
             placed: false,
         }
@@ -123,6 +153,22 @@ impl<'u, 'a> Container<'u, 'a> {
         layout_priority(priority: f32) => ".layout_priority(1.0)";
         col_span(columns: u32) => ".col_span(2)";
         offset(x: impl Length, y: impl Length) => ".offset(4, -4)";
+        m(margin: impl Length) => ".m(8)";
+        mx(margin: impl Length) => ".mx(8)";
+        my(margin: impl Length) => ".my(8)";
+        mt(margin: impl Length) => ".mt(8)";
+        mr(margin: impl Length) => ".mr(8)";
+        mb(margin: impl Length) => ".mb(8)";
+        ml(margin: impl Length) => ".ml(8)";
+        margin(margin: Edges) => ".margin(cpui::Edges::xy(16, 8))";
+        absolute() => ".absolute().top(0).right(0)";
+        top(distance: impl Length) => ".absolute().top(8)";
+        right(distance: impl Length) => ".absolute().right(8)";
+        bottom(distance: impl Length) => ".absolute().bottom(8)";
+        left(distance: impl Length) => ".absolute().left(8)";
+        inset(distance: impl Length) => ".absolute().inset(0)";
+        inset_x(distance: impl Length) => ".absolute().inset_x(0).bottom(0)";
+        inset_y(distance: impl Length) => ".absolute().inset_y(0).left(0)";
         items_start() => ".items_start()";
         items_center() => ".items_center()";
         items_end() => ".items_end()";
@@ -132,8 +178,20 @@ impl<'u, 'a> Container<'u, 'a> {
         flex_col() => ".flex_col()";
         flex_wrap() => ".flex_wrap().gap(4)";
         bg(color: Color) => ".bg(cpui::Color::hex(0xf4f4f5))";
+        bg_gradient(gradient: Gradient) => ".bg_gradient(cpui::Gradient::linear(90.0, cpui::Color::hex(0xf4f4f5), cpui::Color::hex(0xe4e4e7)))";
         rounded(radius: impl Length) => ".rounded(6)";
+        rounded_t(radius: impl Length) => ".rounded(6).rounded_t(0)";
+        rounded_r(radius: impl Length) => ".rounded(6).rounded_r(0)";
+        rounded_b(radius: impl Length) => ".rounded(6).rounded_b(0)";
+        rounded_l(radius: impl Length) => ".rounded(6).rounded_l(0)";
+        rounded_tl(radius: impl Length) => ".rounded(6).rounded_tl(0)";
+        rounded_tr(radius: impl Length) => ".rounded(6).rounded_tr(0)";
+        rounded_br(radius: impl Length) => ".rounded(6).rounded_br(0)";
+        rounded_bl(radius: impl Length) => ".rounded(6).rounded_bl(0)";
         border(width: impl Length, color: Color) => ".border(1, cpui::Color::hex(0xe4e4e7))";
+        border_dashed() => ".border(1, cpui::Color::hex(0xa1a1aa)).border_dashed()";
+        border_dotted() => ".border(2, cpui::Color::hex(0xa1a1aa)).border_dotted()";
+        border_solid() => ".border(1, cpui::Color::hex(0xe4e4e7)).border_dashed().border_solid()";
         overflow_hidden() => ".w(80).overflow_hidden()";
         shadow(blur: impl Length, offset: impl Length, color: Color) => ".shadow(12, 2, cpui::Color::hex(0x000000).alpha(0.1))";
         ring(width: impl Length, color: Color) => ".ring(3, cpui::Color::hex(0x2563eb).alpha(0.3))";
@@ -222,6 +280,41 @@ impl<'u, 'a> Container<'u, 'a> {
     /// ```
     pub fn rounded_full(self) -> Self {
         self.rounded(9999)
+    }
+
+    themed_corners! {
+        rounded_t_sm => rounded_t(|t| t.radius_sm), "the theme's [`radius_sm`](crate::Theme::radius_sm)", "the top corners";
+        rounded_t_md => rounded_t(|t| t.radius), "the theme's control [`radius`](crate::Theme::radius)", "the top corners";
+        rounded_t_lg => rounded_t(|t| t.radius_lg), "the theme's [`radius_lg`](crate::Theme::radius_lg)", "the top corners";
+        rounded_t_full => rounded_t(|_| 9999.0), "a radius large enough to round them fully", "the top corners";
+        rounded_r_sm => rounded_r(|t| t.radius_sm), "the theme's [`radius_sm`](crate::Theme::radius_sm)", "the right corners";
+        rounded_r_md => rounded_r(|t| t.radius), "the theme's control [`radius`](crate::Theme::radius)", "the right corners";
+        rounded_r_lg => rounded_r(|t| t.radius_lg), "the theme's [`radius_lg`](crate::Theme::radius_lg)", "the right corners";
+        rounded_r_full => rounded_r(|_| 9999.0), "a radius large enough to round them fully", "the right corners";
+        rounded_b_sm => rounded_b(|t| t.radius_sm), "the theme's [`radius_sm`](crate::Theme::radius_sm)", "the bottom corners";
+        rounded_b_md => rounded_b(|t| t.radius), "the theme's control [`radius`](crate::Theme::radius)", "the bottom corners";
+        rounded_b_lg => rounded_b(|t| t.radius_lg), "the theme's [`radius_lg`](crate::Theme::radius_lg)", "the bottom corners";
+        rounded_b_full => rounded_b(|_| 9999.0), "a radius large enough to round them fully", "the bottom corners";
+        rounded_l_sm => rounded_l(|t| t.radius_sm), "the theme's [`radius_sm`](crate::Theme::radius_sm)", "the left corners";
+        rounded_l_md => rounded_l(|t| t.radius), "the theme's control [`radius`](crate::Theme::radius)", "the left corners";
+        rounded_l_lg => rounded_l(|t| t.radius_lg), "the theme's [`radius_lg`](crate::Theme::radius_lg)", "the left corners";
+        rounded_l_full => rounded_l(|_| 9999.0), "a radius large enough to round them fully", "the left corners";
+        rounded_tl_sm => rounded_tl(|t| t.radius_sm), "the theme's [`radius_sm`](crate::Theme::radius_sm)", "the top left corner";
+        rounded_tl_md => rounded_tl(|t| t.radius), "the theme's control [`radius`](crate::Theme::radius)", "the top left corner";
+        rounded_tl_lg => rounded_tl(|t| t.radius_lg), "the theme's [`radius_lg`](crate::Theme::radius_lg)", "the top left corner";
+        rounded_tl_full => rounded_tl(|_| 9999.0), "a radius large enough to round them fully", "the top left corner";
+        rounded_tr_sm => rounded_tr(|t| t.radius_sm), "the theme's [`radius_sm`](crate::Theme::radius_sm)", "the top right corner";
+        rounded_tr_md => rounded_tr(|t| t.radius), "the theme's control [`radius`](crate::Theme::radius)", "the top right corner";
+        rounded_tr_lg => rounded_tr(|t| t.radius_lg), "the theme's [`radius_lg`](crate::Theme::radius_lg)", "the top right corner";
+        rounded_tr_full => rounded_tr(|_| 9999.0), "a radius large enough to round them fully", "the top right corner";
+        rounded_br_sm => rounded_br(|t| t.radius_sm), "the theme's [`radius_sm`](crate::Theme::radius_sm)", "the bottom right corner";
+        rounded_br_md => rounded_br(|t| t.radius), "the theme's control [`radius`](crate::Theme::radius)", "the bottom right corner";
+        rounded_br_lg => rounded_br(|t| t.radius_lg), "the theme's [`radius_lg`](crate::Theme::radius_lg)", "the bottom right corner";
+        rounded_br_full => rounded_br(|_| 9999.0), "a radius large enough to round them fully", "the bottom right corner";
+        rounded_bl_sm => rounded_bl(|t| t.radius_sm), "the theme's [`radius_sm`](crate::Theme::radius_sm)", "the bottom left corner";
+        rounded_bl_md => rounded_bl(|t| t.radius), "the theme's control [`radius`](crate::Theme::radius)", "the bottom left corner";
+        rounded_bl_lg => rounded_bl(|t| t.radius_lg), "the theme's [`radius_lg`](crate::Theme::radius_lg)", "the bottom left corner";
+        rounded_bl_full => rounded_bl(|_| 9999.0), "a radius large enough to round them fully", "the bottom left corner";
     }
 
     /// A 1 logical pixel border in the theme's [`border`](crate::Theme::border) color.
@@ -366,9 +459,9 @@ impl<'u, 'a> Container<'u, 'a> {
     /// });
     /// # });
     /// ```
-    pub fn text_sm(self) -> Self {
-        let size = self.ui.ctx.theme.font_size_sm;
-        self.text_size(size)
+    pub fn text_sm(mut self) -> Self {
+        self.text_size = Some(self.ui.ctx.theme.font_size_sm);
+        self
     }
 
     /// The font size of text inside, in logical pixels.
@@ -383,7 +476,47 @@ impl<'u, 'a> Container<'u, 'a> {
     /// # });
     /// ```
     pub fn text_size(mut self, size: impl Length) -> Self {
-        self.text_size = Some(size.px());
+        self.text_size = Some(self.ui.ctx.theme.text_size(size));
+        self
+    }
+
+    /// Whether the digits of text and rich text inside have one width, so that numbers line up in
+    /// columns and keep their place as they change, as in a table. Fonts without tabular figures
+    /// keep their digits. `false` keeps the font's own digits inside, where a container around
+    /// gives them one width.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().tabular_nums(true).children(|ui| {
+    ///     ui.text("1,111.00");
+    ///     ui.text("8,888.00");
+    /// });
+    /// # });
+    /// ```
+    pub fn tabular_nums(mut self, tabular: bool) -> Self {
+        self.tabular_nums = Some(tabular);
+        self
+    }
+
+    /// The height of each line of the text and rich text inside, in logical pixels. Headings,
+    /// titles and the text of built-in widgets keep their own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().line_height(22).children(|ui| {
+    ///     ui.heading("Release notes");
+    ///     ui.text("Each line of this paragraph and the next is 22 pixels tall.");
+    ///     ui.text("The heading keeps its own.");
+    /// });
+    /// # });
+    /// ```
+    pub fn line_height(mut self, height: impl Length) -> Self {
+        // Grows with the text, so that lines do not overlap.
+        self.line_height = Some(height.px() * self.ui.ctx.theme.text_scale);
         self
     }
 
@@ -429,8 +562,148 @@ impl<'u, 'a> Container<'u, 'a> {
         self
     }
 
-    /// Makes the container work as a title bar: dragging its empty space moves the window, and a
-    /// double click there does what it does on the title bar, such as zoom or maximize. The
+    /// Makes a scroll area scroll down and across at once, for content larger than it both ways,
+    /// such as a sheet or a diagram. Its content sizes it neither way, and a trackpad or finger
+    /// moves it diagonally. [`Ui::scroll_offset_x`](crate::Ui::scroll_offset_x) reads how far it
+    /// is scrolled across. Other containers ignore it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.scroll().both_axes().w_fill().h(200).children(|ui| {
+    ///     for row in 1..=40 {
+    ///         ui.row().gap(8).children(|ui| {
+    ///             for column in 1..=12 {
+    ///                 ui.text(format_args!("R{row}C{column}")).w(64);
+    ///             }
+    ///         });
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn both_axes(mut self) -> Self {
+        self.both_axes = true;
+        self
+    }
+
+    /// Sets when the scrollbar of a scroll area shows: by default while the pointer is over the
+    /// area and while it scrolls. Other containers ignore it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Scrollbar;
+    /// # cpui::doctest::show(move |ui| {
+    /// // Shown while scrolling, or when the pointer reaches the edge to grab it.
+    /// ui.scroll().w_fill().h(160).scrollbar(Scrollbar::Scroll).children(|ui| {
+    ///     for n in 1..=50 {
+    ///         ui.text(format_args!("Line {n}"));
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn scrollbar(mut self, show: Scrollbar) -> Self {
+        self.setup.show = show;
+        self
+    }
+
+    /// Keeps a strip of a scroll area for its scrollbar, so that the bar covers no content, and
+    /// showing or hiding it moves nothing: for rows with buttons at their far edge. Other
+    /// containers, and a [never shown](Scrollbar::Never) scrollbar, ignore it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::IconName;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.scroll().w_fill().h(160).scrollbar_gutter().children(|ui| {
+    ///     for n in 1..=20 {
+    ///         ui.row().w_fill().justify_between().children(|ui| {
+    ///             ui.text(format_args!("Process {n}"));
+    ///             ui.button("Remove").icon(IconName::Close).icon_only().tooltip("Remove");
+    ///         });
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn scrollbar_gutter(mut self) -> Self {
+        self.setup.gutter = true;
+        self
+    }
+
+    /// Brings a scroll area to rest with a child's start at its start: once the user stops
+    /// scrolling it, it glides to the nearest, as a carousel or a paged list does. Scrolling from
+    /// code leaves it where it puts it. Other containers, and an area
+    /// scrolling both ways, ignore it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.scroll().flex_row().w(320).gap(8).snap_start().children(|ui| {
+    ///     for n in 1..=6 {
+    ///         ui.column().size(240, 120).p(16).bg_muted().rounded_lg().children(|ui| {
+    ///             ui.text(format_args!("Slide {n}"));
+    ///         });
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn snap_start(mut self) -> Self {
+        self.setup.snap = Some(Align::Start);
+        self
+    }
+
+    /// Brings a scroll area to rest with a child's center at its center: once the user stops
+    /// scrolling it, it glides to the nearest, as a carousel or a paged list does. Scrolling from
+    /// code leaves it where it puts it. Other containers, and an area
+    /// scrolling both ways, ignore it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.scroll().flex_row().w(320).gap(8).snap_center().children(|ui| {
+    ///     for n in 1..=6 {
+    ///         ui.column().size(240, 120).p(16).bg_muted().rounded_lg().children(|ui| {
+    ///             ui.text(format_args!("Slide {n}"));
+    ///         });
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn snap_center(mut self) -> Self {
+        self.setup.snap = Some(Align::Center);
+        self
+    }
+
+    /// Brings a scroll area to rest with a child's end at its end: once the user stops
+    /// scrolling it, it glides to the nearest, as a carousel or a paged list does. Scrolling from
+    /// code leaves it where it puts it. Other containers, and an area
+    /// scrolling both ways, ignore it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.scroll().flex_row().w(320).gap(8).snap_end().children(|ui| {
+    ///     for n in 1..=6 {
+    ///         ui.column().size(240, 120).p(16).bg_muted().rounded_lg().children(|ui| {
+    ///             ui.text(format_args!("Slide {n}"));
+    ///         });
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn snap_end(mut self) -> Self {
+        self.setup.snap = Some(Align::End);
+        self
+    }
+
+    /// Makes the container work as a title bar: dragging its empty space moves the window, a
+    /// double click there does what it does on the title bar, such as zoom or maximize, and a
+    /// right click shows the [window menu](Ui::show_window_menu). The
     /// widgets inside keep their clicks. Disabled, it does neither; a scroll area or an overlay
     /// ignores it.
     ///
@@ -484,9 +757,10 @@ impl<'u, 'a> Container<'u, 'a> {
         }
     }
 
-    /// The look while the pointer is over the container or a widget inside. `f` may change the
-    /// background, border, radius, shadow, ring or opacity, eased over the theme's motion duration.
-    /// Call it after the other style methods. Scroll areas and overlays ignore it.
+    /// The look while the mouse pointer is over the container or a widget inside; a touch does
+    /// not hover. `f` may change the background, border, radius, shadow, ring or opacity, eased
+    /// over the theme's motion duration. Call it after the other style methods. Scroll areas and
+    /// overlays ignore it.
     ///
     /// # Examples
     ///
@@ -531,10 +805,10 @@ impl<'u, 'a> Container<'u, 'a> {
     /// # let mut query = String::new();
     /// # cpui::doctest::show(move |ui| {
     /// let t = ui.theme();
-    /// let group = ui.row().w_fill().gap(6).pl(8).bordered().rounded_md();
+    /// let group = ui.row().w_fill().h(32).px(8).gap(6).items_center().bordered().rounded_md();
     /// group.focus_within(|s| s.ring(3, t.ring)).children(|ui| {
     ///     ui.icon(IconName::Search).text_color(t.muted_foreground);
-    ///     ui.text_input(&mut query).placeholder("Search");
+    ///     ui.text_input(&mut query).placeholder("Search").w_fill().unframed();
     /// });
     /// # });
     /// ```
@@ -565,7 +839,8 @@ impl<'u, 'a> Container<'u, 'a> {
 
     /// Like [`children`](Container::children), also returning the container's interaction result.
     /// It is hovered and pressed while the pointer is over it or a widget inside. A click on a
-    /// widget inside belongs to that widget.
+    /// control inside, such as a button, belongs to that control; one on an image, icon, avatar,
+    /// badge, key, progress bar or spinner inside belongs to the container.
     ///
     /// # Examples
     ///
@@ -595,10 +870,13 @@ impl<'u, 'a> Container<'u, 'a> {
     fn place<R>(&mut self, f: impl FnOnce(&mut Ui<'a>) -> R, respond: bool) -> (R, Response) {
         self.placed = true;
         let ui = &mut *self.ui;
-        let outer = (ui.disabled, ui.text_color, ui.text_size);
+        let disabled = ui.disabled;
+        let outer = (ui.text_color, ui.text_size, ui.line_height, ui.tabular_nums);
         ui.disabled |= self.disabled;
+        ui.tabular_nums = self.tabular_nums.unwrap_or(ui.tabular_nums);
         ui.text_color = self.text_color.or(ui.text_color);
         ui.text_size = self.text_size.or(ui.text_size);
+        ui.line_height = self.line_height.or(ui.line_height);
         let states = !(self.hover.is_empty() && self.active.is_empty() && self.focus.is_empty());
         let (result, response) = match self.mode {
             Mode::Plain => {
@@ -614,17 +892,23 @@ impl<'u, 'a> Container<'u, 'a> {
                 let result = ui.nested(id, f);
                 ui.ctx.tree.close();
                 if self.drag_window && !disabled {
+                    let ctx = &mut *ui.ctx;
+                    let inside = ctx.widgets[widgets + 1..].iter().map(|&(w, _)| w);
+                    ctx.title_bar_widgets.extend(inside);
                     if ui.ctx.active == Some(id) && ui.ctx.dragged() {
                         ui.drag_window();
                         ui.ctx.active = None;
                     } else if response.double_clicked() {
                         ui.ctx.title_bar_double_click = true;
+                    } else if ui.ctx.secondary == Some(id) {
+                        ui.ctx.window_menu = ui.ctx.input.pointer;
                     }
                 }
                 if respond || states {
                     let live = !disabled;
-                    response.hovered = live && ui.within(id, widgets, ui.ctx.hot);
-                    response.pressed = live && ui.within(id, widgets, ui.ctx.active);
+                    response.hovered = live && ui.within(id, widgets, ui.ctx.hovered());
+                    let pressed = ui.ctx.active.or(ui.ctx.touched);
+                    response.pressed = live && ui.within(id, widgets, pressed);
                 }
                 if states {
                     let ctx = &mut *ui.ctx;
@@ -648,14 +932,18 @@ impl<'u, 'a> Container<'u, 'a> {
                     ui.ctx.sticky.push(id);
                 }
                 let response = ui.respond(id);
-                (ui.scroll_area(self.style, f), response)
+                (
+                    ui.scroll_area(self.style, self.both_axes, self.setup, f),
+                    response,
+                )
             }
             Mode::Overlay(place) => {
                 let (result, id, _) = ui.float_layer(place, self.style, true, f);
                 (result, ui.respond(id))
             }
         };
-        (ui.disabled, ui.text_color, ui.text_size) = outer;
+        ui.disabled = disabled;
+        (ui.text_color, ui.text_size, ui.line_height, ui.tabular_nums) = outer;
         (result, response)
     }
 }
@@ -873,7 +1161,7 @@ impl<'a> Ui<'a> {
             1.0
         };
         let color = t.secondary.alpha(t.secondary.a * strength);
-        let line = self.line_height(t.font_size);
+        let line = self.glyph_height(t.font_size);
         let style = Style::default().w_fill().h(line).rounded(t.radius).bg(color);
         Container::new(self, style, Mode::Plain)
     }

@@ -2,7 +2,7 @@
 //! returns focus to the trigger, and the arrow keys move between items.
 
 use crate::common::Driver;
-use cpui::accesskit::Role;
+use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
 use cpui::{App, Key, Style, Ui};
 
 #[derive(Default)]
@@ -102,6 +102,18 @@ fn a_checked_item_switches_and_leaves_the_menu_open() {
     assert!(d.app.bold && is_open(&d));
     let bold = d.node(Role::MenuItemCheckBox, "Bold");
     assert_eq!(bold.toggled(), Some(cpui::accesskit::Toggled::True));
+    // A screen reader reads its text once, and switches and focuses it as a button.
+    assert!(bold.children().is_empty() && bold.supports_action(Action::Focus));
+    let request = ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: d.id(Role::MenuItemCheckBox, "Bold"),
+        data: None,
+    };
+    assert!(d.ctx.accessibility_action(request));
+    d.frame();
+    d.frame();
+    assert!(!d.app.bold && is_open(&d));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Frame flow, cursors, secondary clicks and clicks in a row, scrollbars and wakeups.
+//! Frame flow, cursors, secondary and middle clicks and clicks in a row, scrollbars and wakeups.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -17,6 +17,7 @@ struct Counter {
     button: Option<Response>,
     input: Option<Response>,
     double: u32,
+    middle: u32,
     /// The click count of each click.
     runs: Vec<u32>,
     menu: Vec<&'static str>,
@@ -30,6 +31,7 @@ impl App for Counter {
             let button = ui.button("加一").response();
             self.count += u32::from(button.clicked());
             self.double += u32::from(button.double_clicked());
+            self.middle += u32::from(button.middle_clicked());
             if button.clicked() {
                 self.runs.push(button.clicks());
             }
@@ -152,6 +154,23 @@ fn secondary_click_opens_a_menu_that_closes_on_choice() {
         d.app.count, 0,
         "clicking a menu item does not click the button below"
     );
+}
+
+#[test]
+fn a_middle_click_is_released_on_the_widget_it_was_pressed_on() {
+    let mut d = counter();
+    let on = rect_center(d.app.button.as_ref().unwrap().rect());
+    let mut middle = |to: (f32, f32)| {
+        d.ctx.input.pointer = Some(on);
+        (d.ctx.input.middle_pressed, d.ctx.input.middle_down) = (true, true);
+        d.frame();
+        d.ctx.input.pointer = Some(to);
+        (d.ctx.input.middle_released, d.ctx.input.middle_down) = (true, false);
+        d.frame();
+    };
+    middle(on);
+    middle((on.0, on.1 + 200.0));
+    assert_eq!((d.app.middle, d.app.count), (1, 0));
 }
 
 #[test]

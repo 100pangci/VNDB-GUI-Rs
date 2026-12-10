@@ -19,12 +19,16 @@ impl<A: App> Driver<A> {
     }
 
     pub fn with_size(app: A, width: f32, height: f32) -> Driver<A> {
+        Driver::with_scale(app, width, height, 1.0)
+    }
+
+    pub fn with_scale(app: A, width: f32, height: f32, scale: f32) -> Driver<A> {
         let theme = Theme {
             motion: 0.0,
             ..Theme::light()
         };
         let mut d = Driver {
-            r: Offscreen::new(width, height, 1.0).unwrap(),
+            r: Offscreen::new(width, height, scale).unwrap(),
             ctx: Context::new(theme),
             app,
         };
@@ -55,8 +59,13 @@ impl<A: App> Driver<A> {
     }
 
     pub fn first(&self, role: Role) -> Node {
+        self.first_of(role).1
+    }
+
+    /// The first such node with its id.
+    pub fn first_of(&self, role: Role) -> (NodeId, Node) {
         let found = self.nodes().into_iter().find(|(_, n)| n.role() == role);
-        found.unwrap_or_else(|| panic!("no {role:?}")).1
+        found.unwrap_or_else(|| panic!("no {role:?}"))
     }
 
     /// The last such node: popups are declared later, on top.

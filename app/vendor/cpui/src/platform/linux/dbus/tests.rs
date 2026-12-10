@@ -1,5 +1,11 @@
 use super::*;
 
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PATH: &str = "/org/freedesktop/portal/desktop";
+const SETTINGS: &str = "org.freedesktop.portal.Settings";
+const NAMESPACE: &str = "org.freedesktop.appearance";
+const KEY: &str = "color-scheme";
+
 /// An incoming message.
 fn incoming(kind: u8, reply_to: Option<u32>, body: &[u8], big: bool) -> Vec<u8> {
     let word = |value: u32| {
@@ -53,14 +59,22 @@ fn bus_addresses_give_the_first_unix_socket() {
     assert_eq!(socket_of("tcp:host=localhost"), None);
     assert_eq!(
         unescape("100%"),
-        "100%",
+        b"100%",
         "an incomplete escape is kept as is"
     );
 }
 
 #[test]
 fn calls_are_laid_out_as_the_wire_format_requires() {
-    let message = call(PORTAL, PATH, "Read").finish(3, SETTINGS, "ss", &[NAMESPACE, KEY]);
+    let message = call(
+        3,
+        PORTAL,
+        PATH,
+        SETTINGS,
+        "Read",
+        "ss",
+        strings(&[NAMESPACE, KEY]),
+    );
     // Little endian, method call, version 1, body length, serial, field length.
     assert_eq!(message[..4], [b'l', 1, 0, 1]);
     let word = |at: usize| u32::from_le_bytes(message[at..at + 4].try_into().unwrap());
@@ -93,9 +107,8 @@ fn calls_are_laid_out_as_the_wire_format_requires() {
         (8, "ss"),
     ];
     assert_eq!(seen, expected);
-    // No interface or body means no such fields.
-    let hello =
-        call("org.freedesktop.DBus", "/org/freedesktop/DBus", "Hello").finish(1, "", "", &[]);
+    // No body means no signature field.
+    let hello = call(1, BUS, BUS_PATH, BUS, "Hello", "", Writer::default());
     assert_eq!(u32::from_le_bytes(hello[4..8].try_into().unwrap()), 0);
     assert_eq!(hello.len() % 8, 0);
 }
@@ -113,13 +126,23 @@ fn replies_and_signals_are_read_in_either_byte_order() {
         // A `Read` reply: a variant in a variant holding 1.
         let mut body = vec![1, b'v', 0, 1, b'u', 0, 0, 0];
         body.extend(word(1));
-        let bytes = incoming(2, Some(READ_SERIAL), &body, big);
+        let bytes = incoming(2, Some(7), &body, big);
         let message = Message::read(&mut bytes.as_slice()).unwrap();
-        assert_eq!(
-            (message.kind, message.reply_to),
-            (Kind::Return, Some(READ_SERIAL))
-        );
-        assert_eq!(Body::new(&message.body, message.big).variant(0), Some(1));
+        assert_eq!((message.kind, message.reply_to), (Kind::Return, Some(7)));
+        let value = Body::new(&message.body, message.big).variant(0);
+        assert_eq!(value, Some(Value::Number(1)));
+
+        // The text scaling factor's: a double, 8-aligned.
+        let mut body = vec![1, b'v', 0, 1, b'd', 0, 0, 0];
+        body.extend(if big {
+            1.25f64.to_be_bytes()
+        } else {
+            1.25f64.to_le_bytes()
+        });
+        let bytes = incoming(2, Some(8), &body, big);
+        let message = Message::read(&mut bytes.as_slice()).unwrap();
+        let value = Body::new(&message.body, message.big).variant(0);
+        assert_eq!(value, Some(Value::Real(1.25)));
 
         // `SettingChanged`: two strings and a variant.
         let mut body = Vec::new();
@@ -144,18 +167,20 @@ fn replies_and_signals_are_read_in_either_byte_order() {
             (reader.string(), reader.string()),
             (Some(NAMESPACE), Some(KEY))
         );
-        assert_eq!(reader.variant(0), Some(2));
+        assert_eq!(reader.variant(0), Some(Value::Number(2)));
     }
-    assert!(is_dark(1) && !is_dark(0) && !is_dark(2));
 }
 
 #[test]
 fn malformed_messages_are_rejected_without_panicking() {
-    let good = incoming(2, Some(READ_SERIAL), &[1, b'u', 0, 0, 5, 0, 0, 0], false);
+    let good = incoming(2, Some(7), &[1, b'u', 0, 0, 5, 0, 0, 0], false);
     // Any truncation just fails to parse.
     for length in 0..good.len() {
         assert!(Message::read(&mut &good[..length]).is_none(), "{length}");
     }
+    // The paths of a large selection of files fit.
+    let large = incoming(2, Some(7), &vec![0; 1 << 20], false);
+    assert!(Message::read(&mut large.as_slice()).is_some());
     // Unknown byte order, and a huge claimed body.
     let mut bad = good.clone();
     bad[0] = b'x';
@@ -163,9 +188,9 @@ fn malformed_messages_are_rejected_without_panicking() {
     let mut bad = good.clone();
     bad[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(Message::read(&mut bad.as_slice()).is_none());
-    // Not a u32, or nested too deep.
+    // Neither a number nor a string, or nested too deep.
     assert_eq!(
-        Body::new(&[1, b's', 0, 0, 0, 0, 0, 0], false).variant(0),
+        Body::new(&[1, b'x', 0, 0, 0, 0, 0, 0], false).variant(0),
         None
     );
     let deep: Vec<u8> = [1, b'v', 0].repeat(8);
@@ -173,50 +198,4 @@ fn malformed_messages_are_rejected_without_panicking() {
     assert_eq!(Body::new(&[], false).variant(0), None);
     assert_eq!(Body::new(&[200], false).signature(), None);
     assert_eq!(Body::new(&[255, 255, 255, 255], false).string(), None);
-}
-
-/// Reads from a real session bus and portal, and is notified of changes.
-///
-/// Needs a portal reporting dark, then light: see `scripts/portal-test.sh`.
-#[test]
-#[ignore = "needs a session bus and a desktop portal"]
-fn it_follows_a_running_portal() {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    watch(move || {
-        let _ = sender.send(dark());
-    });
-    assert_eq!(dark(), Some(true), "the portal reports dark");
-    let changed = receiver.recv_timeout(Duration::from_secs(5));
-    assert_eq!(
-        changed,
-        Ok(Some(false)),
-        "notified after the portal switches to light"
-    );
-}
-
-#[test]
-fn a_late_answer_asks_windows_again() {
-    // The first read gives up before the portal replies.
-    let answer = Answer::new();
-    assert_eq!(answer.read(Duration::ZERO), None);
-    assert!(answer.publish(Some(true), true), "dark after unavailable");
-    assert_eq!(answer.read(Duration::ZERO), Some(true));
-    assert!(!answer.publish(Some(true), true), "unchanged");
-    assert!(answer.publish(Some(false), true), "light after dark");
-    // A thread ending keeps the answer.
-    assert!(!answer.publish(None, false));
-    assert_eq!(answer.read(Duration::ZERO), Some(false));
-}
-
-#[test]
-fn a_first_answer_reaches_waiting_readers() {
-    let answer = std::sync::Arc::new(Answer::new());
-    let reader = std::thread::spawn({
-        let answer = std::sync::Arc::clone(&answer);
-        move || answer.read(Duration::from_secs(5))
-    });
-    std::thread::sleep(Duration::from_millis(20));
-    // Nothing was read yet, so windows need no second look.
-    assert!(!answer.publish(Some(true), true));
-    assert_eq!(reader.join().unwrap(), Some(true));
 }

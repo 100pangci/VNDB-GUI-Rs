@@ -139,3 +139,46 @@ fn assistive_technology_hears_how_many_options_there_are() {
     let option = d.node(Role::ListBoxOption, "Option 500");
     assert_eq!(option.position_in_set(), Some(500));
 }
+
+/// A select and tabs with their middle choice disabled, and a combobox of several with that one
+/// chosen already.
+#[derive(Default)]
+struct Locked {
+    pick: u8,
+    tab: u8,
+    roles: Vec<u8>,
+}
+
+impl App for Locked {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let all = [(0, "甲"), (1, "乙"), (2, "丙")];
+        ui.select(&mut self.pick, &all).disabled_options(&[1]);
+        ui.tabs(&mut self.tab, &[(0, "一"), (1, "二"), (2, "三")]).disabled_tabs(&[1]);
+        ui.multi_combobox(&mut self.roles, &all).disabled_options(&[1]);
+    }
+}
+
+#[test]
+fn disabled_choices_are_passed_over_and_kept() {
+    let mut d = Driver::new(Locked {
+        roles: vec![1, 0],
+        ..Locked::default()
+    });
+    d.key(Key::Tab);
+    d.key(Key::Down);
+    d.key(Key::Tab);
+    d.key(Key::Right);
+    assert_eq!((d.app.pick, d.app.tab), (2, 2));
+    assert!(d.node(Role::Tab, "二").is_disabled());
+    d.click(Role::Tab, "二");
+    assert_eq!(d.app.tab, 2);
+    // Backspace takes the choice that can be removed, then nothing.
+    d.key(Key::Tab);
+    d.key(Key::Backspace);
+    d.key(Key::Backspace);
+    assert_eq!(d.app.roles, [1]);
+    // The list opens past the disabled option, which Enter would otherwise choose again.
+    d.key(Key::Down);
+    d.key(Key::Enter);
+    assert_eq!(d.app.roles, [1, 2]);
+}

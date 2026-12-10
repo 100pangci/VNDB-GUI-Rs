@@ -111,6 +111,7 @@ mod guides {
 mod access;
 mod action;
 mod app;
+mod clipboard;
 mod context;
 mod date;
 #[doc(hidden)]
@@ -140,17 +141,21 @@ pub use accesskit;
 pub use action::{Action, Keymap, KeymapProblem};
 #[cfg(target_os = "android")]
 pub use app::AndroidApp;
-pub use app::{App, Appearance, Error, Options, Waker, run};
+#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+pub use app::run_in_background;
+pub use app::{App, AppControl, Appearance, Error, Options, TextScale, Waker, run};
+pub use clipboard::ClipboardImage;
 pub use context::{Context, FrameOutput};
 pub use cpui_render::{
-    Color, Covered, Direction as TextDirection, Font, FontError, FontKind, FontSet, FontSpec,
-    FontStack, FontSystem, FontWeight, FontWeights, Frame, GenericFamily, Metrics, Rect, Snapshot,
-    Stroke, TextCluster,
+    Color, ColorStop, Corners, Covered, Direction as TextDirection, FillRule, Font, FontError,
+    FontKind, FontSet, FontSpec, FontStack, FontSystem, FontWeight, FontWeights, Frame,
+    GenericFamily, GradientShape, LineCap, LineJoin, Metrics, Path, Rect, Snapshot, Stroke,
+    StrokeStyle, SubpixelOrder, TextAntialias, TextCluster,
 };
-pub use date::Date;
-pub use file_dialog::{FileDialog, FileDialogKind, FileFilter};
+pub use date::{Date, Time};
+pub use file_dialog::{FileDialog, FileDialogKind, FileDialogOutcome, FileFilter};
 pub use id::Id;
-pub use input::{CursorIcon, Input, Key, KeyCode, Mods, Shortcut};
+pub use input::{CursorIcon, Input, Key, KeyCode, Mods, Pinch, Shortcut};
 pub use layout::{Place, Side};
 pub use locale::{Locale, preferred_languages};
 pub use motion::{Easing, Motion};
@@ -185,21 +190,24 @@ macro_rules! t {
     };
 }
 pub use offscreen::Offscreen;
-pub use style::{Align, Direction, Edges, Length, Shadow, Sizing, Style};
+pub use style::{
+    Align, BorderStyle, Direction, Edges, Gradient, Inset, Length, Shadow, Sizing, Style,
+};
+pub use context::EditCommand as TextEditCommand;
 pub use theme::{BaseColor, Theme};
-#[allow(deprecated)]
-pub use ui::CustomOptions;
-#[cfg(any(feature = "png", feature = "jpeg"))]
 pub use ui::ImageError;
 pub use ui::{
     Accordion, AccordionItem, AccordionUi, Alert, AlertDialog, Avatar, AvatarGroup, Badge, Bitmap,
     Button, ButtonVariant, Calendar, CalendarRange, Canvas, Checkbox, Collapsible, ColorPicker,
     Combobox, Container, ContextMenu, CustomArea, DatePicker, DateRangePicker, Dialog, Drawer,
-    DropdownMenu, Element, Empty, Field, Form, Icon, IconCategory, IconName, Image, Ime, Kbd, List,
-    Menu, MenuBar, MenuItem, Num, NumberInput, Painter, Popover, Progress, Radio, RangeSlider,
-    Resizable, ResizableSecond, Response, RichText, RichTextUi, Select, Sheet, SidebarItem, Slider,
-    Sort, SortDirection, Spinner, Switch, Table, TableColumn, TableResponse, TableRow, Tabs, Text,
-    TextEditCommand, TextInput, TextRun, Toast, ToastPosition, Toggle, ToggleGroup, ToggleGroupUi,
-    ToggleItem, Tone, Tree, TreeItem, TreeUi, Ui, Widget,
+    DropTarget, DropdownMenu, Element, Empty, Field, Form, HoverCard, Icon, IconCategory, IconName,
+    IconSource, Image, Ime, Kbd, KeyedList, List, Menu, MenuBar, MenuItem, Num, NumberInput,
+    Painter, Popover, Progress, Radio, RangeSlider, Reorderable, Resizable, ResizableSecond,
+    Response, RichText, RichTextUi, ScrollMetrics, Scrollbar, Segmented, SegmentedItem,
+    SegmentedUi, Select, Sheet, SidebarItem, Slider, Sort, SortDirection, Spinner, Submenu, Switch,
+    Table, TableColumn, TableResponse, TableRow, Tabs, Text, TextInput, TextRun, TextSelection,
+    TimeInput, Toast, ToastPosition, Toggle, ToggleGroup, ToggleGroupUi, ToggleItem, Tone, Tree,
+    TreeItem, TreeUi, Ui, Widget,
 };
-pub use window::{Attention, TitleBarInsets, Window};
+pub use window::{Attention, Monitor, TitleBarInsets, Window};
+pub use winit::raw_window_handle;

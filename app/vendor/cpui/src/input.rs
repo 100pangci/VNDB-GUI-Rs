@@ -23,6 +23,8 @@ pub enum Key {
     Backspace,
     /// Forward delete.
     Delete,
+    /// Insert.
+    Insert,
     /// Left arrow.
     Left,
     /// Right arrow.
@@ -41,6 +43,10 @@ pub enum Key {
     Copy,
     /// Cut (Command / Ctrl + X).
     Cut,
+    /// Undo (Command / Ctrl + Z).
+    Undo,
+    /// Redo (Command / Ctrl + Shift + Z, or Control + Y outside Apple platforms).
+    Redo,
     /// Home, or Command + Left on macOS.
     Home,
     /// End, or Command + Right on macOS.
@@ -83,9 +89,10 @@ pub enum Key {
     F12,
 }
 
-const KEY_NAMES: [(&str, Key); 28] = [
+const KEY_NAMES: [(&str, Key); 29] = [
     ("backspace", Key::Backspace),
     ("delete", Key::Delete),
+    ("insert", Key::Insert),
     ("left", Key::Left),
     ("right", Key::Right),
     ("up", Key::Up),
@@ -136,6 +143,8 @@ impl KeySet {
             Key::SelectAll,
             Key::Copy,
             Key::Cut,
+            Key::Undo,
+            Key::Redo,
             Key::Home,
             Key::End,
             Key::Enter,
@@ -169,7 +178,7 @@ impl KeySet {
     }
 }
 
-/// The pointer shape.
+/// The pointer shape. Where the system has no such shape, the arrow shows instead.
 ///
 /// # Examples
 ///
@@ -192,6 +201,8 @@ pub enum CursorIcon {
     Pointer,
     /// I-beam, for text.
     Text,
+    /// Vertical I-beam, for vertical text.
+    VerticalText,
     /// Open hand.
     Grab,
     /// Closed hand.
@@ -200,6 +211,38 @@ pub enum CursorIcon {
     ResizeHorizontal,
     /// Vertical resize.
     ResizeVertical,
+    /// Diagonal resize, top-left to bottom-right.
+    ResizeNwse,
+    /// Diagonal resize, top-right to bottom-left.
+    ResizeNesw,
+    /// Column divider resize.
+    ResizeColumn,
+    /// Row divider resize.
+    ResizeRow,
+    /// Four-way move.
+    Move,
+    /// Panning in any direction.
+    AllScroll,
+    /// Crosshair, for precise selection.
+    Crosshair,
+    /// Table cell selection.
+    Cell,
+    /// Arrow with a busy indicator.
+    Progress,
+    /// Busy indicator.
+    Wait,
+    /// Dragging will copy.
+    Copy,
+    /// Dragging will create a link or alias.
+    Alias,
+    /// A context menu is available.
+    ContextMenu,
+    /// Help or information is available.
+    Help,
+    /// Zoom in.
+    ZoomIn,
+    /// Zoom out.
+    ZoomOut,
     /// Not allowed.
     NotAllowed,
 }
@@ -264,8 +307,8 @@ pub enum KeyCode {
     Char(char),
     /// A named key.
     ///
-    /// The editing actions (`WordLeft`, `WordRight`, `SelectAll`, `Copy`, `Cut`) never appear here.
-    /// Bind the keys that produce them, such as `mod-a`.
+    /// The editing actions (`WordLeft`, `WordRight`, `SelectAll`, `Copy`, `Cut`, `Undo`, `Redo`)
+    /// never appear here. Bind the keys that produce them, such as `mod-a`.
     Named(Key),
 }
 
@@ -347,6 +390,7 @@ fn key_label(key: Key) -> &'static str {
     let (apple, other) = match key {
         Key::Backspace => ("⌫", "Backspace"),
         Key::Delete => ("⌦", "Delete"),
+        Key::Insert => ("Insert", "Insert"),
         Key::Left | Key::WordLeft => ("←", "Left"),
         Key::Right | Key::WordRight => ("→", "Right"),
         Key::Up => ("↑", "Up"),
@@ -362,6 +406,7 @@ fn key_label(key: Key) -> &'static str {
         Key::SelectAll => ("A", "A"),
         Key::Copy => ("C", "C"),
         Key::Cut => ("X", "X"),
+        Key::Undo | Key::Redo => ("Z", "Z"),
         Key::F1 => ("F1", "F1"),
         Key::F2 => ("F2", "F2"),
         Key::F3 => ("F3", "F3"),
@@ -469,8 +514,8 @@ impl Shortcut {
     ///
     /// `mod` is Command on macOS and iOS and Control elsewhere. `cmd` only exists on macOS and iOS.
     /// The others are `ctrl`, `alt` and `shift`. Keys are characters, `f1` to `f12`, `enter`,
-    /// `escape`, `tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`,
-    /// `end`, `pageup` and `pagedown`. Returns `None` for an unknown modifier or key.
+    /// `escape`, `tab`, `space`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`,
+    /// `home`, `end`, `pageup` and `pagedown`. Returns `None` for an unknown modifier or key.
     ///
     /// # Examples
     ///
@@ -504,8 +549,43 @@ impl Shortcut {
         Some(shortcut)
     }
 
-    /// Inverse of [`Shortcut::parse`].
-    pub(crate) fn write_spec(self, out: &mut String) {
+    /// The text [`Shortcut::parse`] reads back as this shortcut, such as `mod-shift-s`, as a keymap
+    /// writes it: for a library that registers system-wide shortcuts or menu accelerators, which
+    /// then needs names for these keys only. Command on macOS and iOS, and Control elsewhere, is
+    /// `mod`.
+    ///
+    /// Returns `None` for a key without a name, such as [`Key::SelectAll`] or a space character.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Key, Shortcut};
+    ///
+    /// let save_as = Shortcut::command('s').shift();
+    /// assert_eq!(save_as.to_text().as_deref(), Some("mod-shift-s"));
+    /// assert_eq!(Shortcut::parse("mod-shift-s"), Some(save_as));
+    /// assert_eq!(Shortcut::new(Key::SelectAll).to_text(), None);
+    /// ```
+    pub fn to_text(self) -> Option<String> {
+        let mut text = String::new();
+        self.write_text(&mut text).then_some(text)
+    }
+
+    /// Writes [`Self::to_text`] to `out` and returns true, or returns false for a key without a
+    /// name and writes nothing.
+    pub(crate) fn write_text(self, out: &mut String) -> bool {
+        let mut char = [0; 4];
+        let key = match self.key {
+            // Lowercase, as parsing makes it.
+            KeyCode::Char(key) if !key.is_whitespace() => {
+                &*key.to_ascii_lowercase().encode_utf8(&mut char)
+            }
+            KeyCode::Char(_) => return false,
+            KeyCode::Named(key) => match KEY_NAMES.iter().find(|(_, k)| *k == key) {
+                Some(&(name, _)) => name,
+                None => return false,
+            },
+        };
         let Mods {
             cmd,
             ctrl,
@@ -526,13 +606,8 @@ impl Shortcut {
                 out.push('-');
             }
         }
-        match self.key {
-            KeyCode::Char(key) => out.push(key),
-            KeyCode::Named(key) => {
-                let name = KEY_NAMES.iter().find(|(_, k)| *k == key).map(|(name, _)| *name);
-                out.push_str(name.unwrap_or("?"));
-            }
-        }
+        out.push_str(key);
+        true
     }
 
     /// Shortcuts with Command exist only on Apple platforms.
@@ -541,10 +616,18 @@ impl Shortcut {
     }
 
     pub(crate) fn editing(self) -> Option<Key> {
-        let Mods { cmd, ctrl, alt, .. } = self.mods;
+        let Mods {
+            cmd,
+            ctrl,
+            alt,
+            shift,
+        } = self.mods;
         let command = self.mods.command();
         let word = if apple() { alt } else { ctrl };
         match self.key {
+            // Outside Apple platforms, Control + Insert copies and Shift + Delete cuts.
+            KeyCode::Named(Key::Insert) if !apple() && ctrl && !shift => Some(Key::Copy),
+            KeyCode::Named(Key::Delete) if !apple() && shift && !ctrl => Some(Key::Cut),
             KeyCode::Named(Key::Left) if apple() && cmd => Some(Key::Home),
             KeyCode::Named(Key::Right) if apple() && cmd => Some(Key::End),
             KeyCode::Named(Key::Left) if word => Some(Key::WordLeft),
@@ -554,7 +637,19 @@ impl Shortcut {
             KeyCode::Char('a') if command => Some(Key::SelectAll),
             KeyCode::Char('c') if command => Some(Key::Copy),
             KeyCode::Char('x') if command => Some(Key::Cut),
+            KeyCode::Char('z') if command && shift => Some(Key::Redo),
+            KeyCode::Char('z') if command => Some(Key::Undo),
+            KeyCode::Char('y') if command && !apple() => Some(Key::Redo),
             KeyCode::Char(_) => None,
+        }
+    }
+
+    /// Pastes: Command or Control + V, or Shift + Insert outside Apple platforms.
+    pub(crate) fn pastes(self) -> bool {
+        match self.key {
+            KeyCode::Char('v') => self.mods.command(),
+            KeyCode::Named(Key::Insert) => !apple() && self.mods.shift && !self.mods.ctrl,
+            _ => false,
         }
     }
 
@@ -562,7 +657,7 @@ impl Shortcut {
     pub(crate) fn types_text(self) -> bool {
         let Mods { cmd, ctrl, alt, .. } = self.mods;
         match self.key {
-            KeyCode::Char('v') if self.mods.command() => true,
+            _ if self.pastes() => true,
             KeyCode::Char(_) => !cmd && !ctrl && (apple() || !alt),
             KeyCode::Named(_) => false,
         }
@@ -573,10 +668,54 @@ fn parse_key(text: &str) -> Option<KeyCode> {
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
         (Some(key), None) if !key.is_whitespace() => Some(KeyCode::from(key)),
-        _ => KEY_NAMES
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(text))
-            .map(|&(_, key)| KeyCode::Named(key)),
+        _ => Key::named(text).map(KeyCode::Named),
+    }
+}
+
+impl Key {
+    /// The key of a name in [`Shortcut::parse`], such as `left`, ignoring case.
+    pub(crate) fn named(name: &str) -> Option<Key> {
+        let mut names = KEY_NAMES.iter();
+        names.find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|&(_, key)| key)
+    }
+}
+
+/// How far a finger moves before its press becomes a drag, which scrolls, or after a long press
+/// moves a dragged value, in logical pixels.
+pub(crate) const TOUCH_SLOP: f32 = 8.0;
+
+/// A pinch zooming by `factor` about `center`: two fingers moving apart or together, or Command
+/// (Control outside Apple platforms) with the wheel.
+///
+/// # Examples
+///
+/// ```
+/// # use cpui::Sizing;
+/// # let mut zoom = 1.0f32;
+/// # cpui::doctest::show(move |ui| {
+/// let map = ui.canvas(Sizing::FILL, 240).paint(|_| {});
+/// if let Some(pinch) = ui.pinch_on(&map) {
+///     zoom = (zoom * pinch.factor).clamp(0.25, 8.0);
+/// }
+/// # });
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pinch {
+    /// How much it zooms: above 1 in, below 1 out.
+    pub factor: f32,
+    /// The point that stays in place, in logical pixels: from the window's top left in
+    /// [`Input::pinch`], from the widget's top left from [`Ui::pinch_on`](crate::Ui::pinch_on).
+    pub center: (f32, f32),
+}
+
+impl Input {
+    /// Adds a pinch by `factor` about `center` to this frame's.
+    pub(crate) fn pinch_by(&mut self, factor: f32, center: (f32, f32)) {
+        if !(factor.is_finite() && factor > 0.0) {
+            return;
+        }
+        let factor = self.pinch.map_or(1.0, |p| p.factor) * factor;
+        self.pinch = Some(Pinch { factor, center });
     }
 }
 
@@ -606,15 +745,41 @@ pub struct Input {
     pub down: bool,
     /// Secondary button pressed.
     pub secondary: bool,
+    /// Middle button pressed.
+    pub middle_pressed: bool,
+    /// Middle button released.
+    pub middle_released: bool,
+    /// Middle button held.
+    pub middle_down: bool,
+    /// The Back button of a mouse or a keyboard pressed.
+    pub back: bool,
+    /// The Forward button of a mouse or a keyboard pressed.
+    pub forward: bool,
     /// The press was cancelled (a touch became a drag). Its release is not a click.
     pub cancel: bool,
     /// Vertical scroll in logical pixels, positive downwards.
     pub scroll: f32,
     /// Horizontal scroll in logical pixels, positive rightwards.
     pub scroll_x: f32,
+    /// The scroll comes from the notches of a mouse wheel, whole lines at a time, and eases over
+    /// a moment instead of jumping. Scrolls from a trackpad or another precise device do not.
+    pub scroll_notches: bool,
+    /// A trackpad gesture began this frame: a finger touched it, where the platform tells. The
+    /// scroll that follows starts in the innermost area that can move, and keeps to it. Without
+    /// it, a pause between scrolls starts a gesture.
+    pub scroll_began: bool,
+    /// When the first scroll of this frame arrived, `None` for the frame time. A wheel's glide
+    /// starts from it, not from when the frame reads it.
+    pub scroll_at: Option<crate::platform::Instant>,
+    /// A pinch of two fingers on a touch screen or a macOS or Windows trackpad this frame, about a
+    /// point in logical pixels from the window's top left. Widgets read it with
+    /// [`Ui::pinch_on`](crate::Ui::pinch_on), which also takes Command (Control outside Apple
+    /// platforms) with the wheel as a pinch.
+    pub pinch: Option<Pinch>,
     /// The scroll is a finger drag. Content keeps scrolling after release.
     pub touch_scroll: bool,
-    /// A finger: a long press sets [`secondary`](Input::secondary), or selects a word.
+    /// The pointer is a touch, which does not hover: a long press sets
+    /// [`secondary`](Input::secondary), or selects a word.
     pub touch: bool,
     /// Editing keys pressed.
     pub keys: Vec<Key>,
@@ -638,9 +803,14 @@ pub struct Input {
     /// The [`FrameOutput::file_dialog`](crate::FrameOutput::file_dialog) id and chosen paths of a
     /// closed file dialog. The paths are empty if it was cancelled.
     pub file_dialog: Option<(crate::Id, Vec<std::path::PathBuf>)>,
+    /// The [`FrameOutput::file_dialog`](crate::FrameOutput::file_dialog) id of a file dialog the
+    /// system could not show, or that failed.
+    pub file_dialog_unavailable: Option<crate::Id>,
     /// Frame time, `None` for now. Fix it in tests for reproducible transitions.
     pub time: Option<crate::platform::Instant>,
     /// The keys added with [`push_key`](Input::push_key), each with the length `text` had then.
+    /// The wheel came with Control held by its own account, as a Windows touchpad pinch does.
+    pub(crate) wheel_control: bool,
     key_text: Vec<(Key, usize)>,
     /// Text and keys held back for a later pass, as in `text` and `key_text`.
     held_text: String,
@@ -720,11 +890,15 @@ impl Input {
     pub(crate) fn end_frame(&mut self) {
         (self.pressed, self.released, self.cancel) = (false, false, false);
         self.secondary = false;
+        (self.middle_pressed, self.middle_released) = (false, false);
+        (self.back, self.forward) = (false, false);
         (self.scroll, self.scroll_x, self.touch_scroll) = (0.0, 0.0, false);
+        (self.scroll_notches, self.scroll_began, self.scroll_at) = (false, false, None);
+        (self.pinch, self.wheel_control) = (None, false);
         self.keys.clear();
         self.key_text.clear();
         self.dropped.clear();
-        self.file_dialog = None;
+        (self.file_dialog, self.file_dialog_unavailable) = (None, None);
         self.shortcuts.clear();
         self.text.clear();
     }

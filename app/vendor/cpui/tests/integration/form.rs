@@ -88,3 +88,25 @@ fn an_error_shows_on_its_control_only() {
     assert_ne!(borders[1], danger, "the next field is not affected");
     assert_ne!(borders[2], danger, "the frame can be turned off");
 }
+
+#[test]
+fn a_field_names_a_disabled_control_and_a_group_as_a_whole() {
+    struct Locked;
+    impl App for Locked {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let (mut name, mut zoom) = (String::new(), 100);
+            ui.field("Name").children(|ui| {
+                ui.text_input(&mut name).disabled(true);
+                ui.button("Browse");
+            });
+            ui.field("Zoom").children(|ui| {
+                ui.segmented(&mut zoom).children(|group| {
+                    group.item(100, "100%");
+                });
+            });
+        }
+    }
+    let d = crate::common::Driver::new(Locked);
+    d.node(Role::TextInput, "Name");
+    d.node(Role::RadioGroup, "Zoom");
+}

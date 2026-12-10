@@ -1,6 +1,6 @@
 //! API ergonomics: stable ids, keys, canvas recording and widget sizes.
 
-use crate::common::rect_center;
+use crate::common::{Driver, rect_center};
 use cpui::{Align, App, Color, Context, Font, Offscreen, Rect, Sizing, Style, Theme, Ui};
 
 fn renderer() -> Offscreen {
@@ -147,6 +147,40 @@ fn canvas_records_draws_and_skips_unchanged_frames() {
     );
 }
 
+#[test]
+fn a_faded_opaque_canvas_blends_over_the_background() {
+    struct Faded {
+        opacity: f32,
+        opaque: bool,
+    }
+    impl App for Faded {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let opaque = self.opaque;
+            ui.column().opacity(self.opacity).children(|ui| {
+                ui.canvas(100, 100).paint(|p| {
+                    p.rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::hex(0xff0000));
+                    if opaque {
+                        p.opaque();
+                    }
+                });
+            });
+        }
+    }
+
+    let draw = |opacity: f32, opaque: bool| {
+        let mut r = renderer();
+        Context::new(Theme::light()).frame(&mut r, &mut Faded { opacity, opaque });
+        r.snapshot().pixels.clone()
+    };
+    // Faded or hidden, it draws as a canvas that is not opaque.
+    for opacity in [0.0, 0.5] {
+        assert!(
+            draw(opacity, true) == draw(opacity, false),
+            "opacity {opacity}"
+        );
+    }
+}
+
 struct Paragraph {
     wrap: bool,
     after: Rect,
@@ -228,6 +262,82 @@ fn list_rows_keep_text_on_one_line_with_an_ellipsis() {
     assert!(
         ends_near_button,
         "truncated text should reach the button (ellipsis)"
+    );
+}
+
+struct Spaced;
+
+const LONG: &str = "每一行都是三十像素高，换行以后也一样。";
+
+impl App for Spaced {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().w(200).line_height(30).children(|ui| {
+            ui.text("一行");
+            ui.text(LONG);
+            ui.rich_text::<()>(|t| {
+                t.text("运行 ");
+                t.code("cargo test");
+            });
+            ui.text("自己的").line_height(12);
+            ui.heading("标题一");
+            ui.sidebar_label("分组一");
+        });
+        ui.heading("标题二");
+        ui.sidebar_label("分组二");
+    }
+}
+
+#[test]
+fn a_line_height_sets_the_height_of_each_line() {
+    let mut d = Driver::new(Spaced);
+    d.frame();
+    // Text takes no pointer, so read heights from the accessibility tree.
+    let nodes = d.nodes();
+    let height = |text: &str| {
+        let named = |n: &cpui::accesskit::Node| n.value() == Some(text) || n.label() == Some(text);
+        let bounds = nodes.iter().find(|(_, n)| named(n)).unwrap().1.bounds().unwrap();
+        bounds.y1 - bounds.y0
+    };
+    let heights = [height("一行"), height("运行 cargo test"), height("自己的")];
+    assert_eq!(heights, [30.0, 30.0, 12.0]);
+    let wrapped = height(LONG);
+    assert!(wrapped >= 60.0 && wrapped % 30.0 == 0.0, "{wrapped}");
+    // Headings and the text of built-in widgets keep their own.
+    assert_eq!(height("标题一"), height("标题二"));
+    assert_eq!(height("分组一"), height("分组二"));
+}
+
+struct Clamped;
+
+const BODY: &str = "这条消息很长，会换成好几行，但最多只显示两行，其余的部分以省略号结尾。";
+
+impl App for Clamped {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().w(160).children(|ui| {
+            ui.text(BODY).line_height(20).line_clamp(2);
+            let rich = ui.rich_text::<()>(|t| {
+                t.bold("通知：");
+                t.text(BODY);
+            });
+            rich.line_height(20).line_clamp(2);
+        });
+    }
+}
+
+#[test]
+fn a_line_clamp_keeps_text_to_its_lines() {
+    let mut d = Driver::new(Clamped);
+    d.frame();
+    // Text takes no pointer, so read heights from the accessibility tree.
+    let nodes = d.nodes();
+    let height = |text: &str| {
+        let named = |n: &cpui::accesskit::Node| n.value() == Some(text);
+        let bounds = nodes.iter().find(|(_, n)| named(n)).unwrap().1.bounds().unwrap();
+        bounds.y1 - bounds.y0
+    };
+    assert_eq!(
+        [height(BODY), height(&format!("通知：{BODY}"))],
+        [40.0, 40.0]
     );
 }
 

@@ -2,6 +2,8 @@ package dev.cpui;
 
 import android.text.Editable;
 import android.text.Selection;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 
 /**
@@ -13,6 +15,8 @@ final class CpuiInputConnection extends BaseInputConnection {
     private static final int PREEDIT = 1;
     private static final int BACKSPACE = 2;
     private static final int ENTER = 3;
+    /** 文字是 CPUI 的键名，例如 `left`。 */
+    private static final int KEY = 4;
 
     private final CpuiInputView view;
     private int batch;
@@ -95,6 +99,69 @@ final class CpuiInputConnection extends BaseInputConnection {
         sync();
         send(ENTER, "");
         return true;
+    }
+
+    /**
+     * 输入法用按键事件发来的键：回车和退格同 {@link #performEditorAction} 和
+     * {@link #deleteSurroundingText}；方向键等编辑键和带字符的键（如数字）先结束组字，再分别交给
+     * CPUI、作为文字提交，就像在文本框里按下它们。处理了的键连同它的抬起一起消费，其余照旧，
+     * 包括按住 Ctrl 或 Meta 的组合键。
+     */
+    @Override
+    public boolean sendKeyEvent(KeyEvent event) {
+        int code = event.getKeyCode();
+        String name = keyName(code);
+        int c = event.getUnicodeChar(event.getMetaState());
+        boolean command = event.isCtrlPressed() || event.isMetaPressed();
+        boolean character = c != 0 && (c & KeyCharacterMap.COMBINING_ACCENT) == 0 && !command;
+        boolean enter = code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER;
+        if (!enter && code != KeyEvent.KEYCODE_DEL && name == null && !character) {
+            return super.sendKeyEvent(event);
+        }
+        if (event.getAction() != KeyEvent.ACTION_DOWN) {
+            return true;
+        }
+        if (enter) {
+            sync();
+            send(ENTER, "");
+        } else if (code == KeyEvent.KEYCODE_DEL) {
+            deleteSurroundingText(1, 0);
+        } else if (name != null) {
+            finishComposingText();
+            send(KEY, name);
+        } else {
+            finishComposingText();
+            commitText(new String(Character.toChars(c)), 1);
+        }
+        return true;
+    }
+
+    /** CPUI 的键名，不是编辑键时为 null。 */
+    private static String keyName(int code) {
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                return "left";
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                return "right";
+            case KeyEvent.KEYCODE_DPAD_UP:
+                return "up";
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                return "down";
+            case KeyEvent.KEYCODE_MOVE_HOME:
+                return "home";
+            case KeyEvent.KEYCODE_MOVE_END:
+                return "end";
+            case KeyEvent.KEYCODE_PAGE_UP:
+                return "pageup";
+            case KeyEvent.KEYCODE_PAGE_DOWN:
+                return "pagedown";
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+                return "delete";
+            case KeyEvent.KEYCODE_TAB:
+                return "tab";
+            default:
+                return null;
+        }
     }
 
     @Override

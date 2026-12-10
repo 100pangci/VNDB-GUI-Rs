@@ -22,13 +22,18 @@ pub(crate) struct Access {
     pub(crate) id: Id,
     pub(crate) node: u32,
     pub(crate) role: Role,
-    /// Name, as a range in `strings` (as are the next three).
+    /// Name, as a range in `strings` (as are the next four).
     pub(crate) label: Range<u32>,
     /// Text content, input text or selected option.
     pub(crate) value: Range<u32>,
     pub(crate) placeholder: Range<u32>,
-    /// Form field help and error text.
+    /// What the app says the control does, or a form field's help and error text.
     pub(crate) description: Range<u32>,
+    /// Describes the control where `description` is empty, unless it only repeats the name.
+    pub(crate) tooltip: Range<u32>,
+    /// The widget this node stands for where their ids differ, as a combobox's input does: what
+    /// is said of the widget goes here.
+    pub(crate) owner: Option<Id>,
     pub(crate) invalid: bool,
     pub(crate) required: bool,
     pub(crate) toggled: Option<bool>,
@@ -59,6 +64,11 @@ pub(crate) struct Access {
 }
 
 impl Access {
+    /// Whether this node is where widget `id` is described.
+    pub(crate) fn is_of(&self, id: Id) -> bool {
+        self.id == id || self.owner == Some(id)
+    }
+
     pub(crate) fn new(id: Id, node: u32, role: Role) -> Access {
         Access {
             id,
@@ -68,6 +78,8 @@ impl Access {
             value: 0..0,
             placeholder: 0..0,
             description: 0..0,
+            tooltip: 0..0,
+            owner: None,
             invalid: false,
             required: false,
             toggled: None,
@@ -112,6 +124,7 @@ fn speaks_for_children(role: Role) -> bool {
             | Role::ComboBox
             | Role::ListBoxOption
             | Role::MenuItem
+            | Role::MenuItemCheckBox
             | Role::Tab
             | Role::Link
             | Role::ColumnHeader
@@ -206,9 +219,12 @@ impl Context {
                 {
                     return false;
                 }
+                // An alert speaks for its text, but its close button is listed.
+                let button = self.access[i].role == Role::Button;
                 let mut ancestor = parents[i];
                 while let Some(p) = ancestor {
-                    if hidden[p] || speaks_for_children(self.access[p].role) {
+                    let role = self.access[p].role;
+                    if hidden[p] || speaks_for_children(role) && !(button && role == Role::Alert) {
                         return false;
                     }
                     ancestor = parents[p];
@@ -255,6 +271,8 @@ impl Context {
             }
             if !a.description.is_empty() {
                 node.set_description(text(&a.description));
+            } else if !a.tooltip.is_empty() && text(&a.tooltip) != text(&a.label) {
+                node.set_description(text(&a.tooltip));
             }
             if let Some(shortcut) = a.shortcut {
                 node.set_keyboard_shortcut(shortcut.to_string());
@@ -468,6 +486,7 @@ fn actions(role: Role) -> &'static [Action] {
         | Role::Switch
         | Role::ListBoxOption
         | Role::MenuItem
+        | Role::MenuItemCheckBox
         | Role::Tab
         | Role::Link
         | Role::ColumnHeader

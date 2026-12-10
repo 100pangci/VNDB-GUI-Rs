@@ -1,7 +1,9 @@
 //! Android features through JNI: insets, system bar icons, dark mode, clipboard and input method
-//! support through the input view of `CpuiActivity`.
+//! support through the input view of `CpuiActivity`; and frame callbacks through the NDK.
 
 #![allow(unsafe_code)] // VM and activity from raw pointers
+
+mod frame_clock;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -12,7 +14,10 @@ use jni::sys::jint;
 use jni::{Env, JValue, JavaVM, NativeMethod, jni_sig, jni_str, native_method};
 
 use super::TextEvent;
+use crate::input::Key;
 use winit::platform::android::activity::AndroidApp;
+
+pub(crate) use frame_clock::FrameClock;
 
 /// Light status and navigation bar flags of `WindowInsetsController` (dark icons).
 const LIGHT_BARS: i32 = 0x8 | 0x10;
@@ -76,8 +81,12 @@ fn text_event<'local>(
     let event = match kind {
         0 => TextEvent::Commit(text),
         1 => TextEvent::Preedit(text),
-        2 => TextEvent::Backspace,
-        3 => TextEvent::Enter,
+        2 => TextEvent::Key(Key::Backspace),
+        3 => TextEvent::Key(Key::Enter),
+        4 => match Key::named(&text) {
+            Some(key) => TextEvent::Key(key),
+            None => return Ok(()),
+        },
         _ => return Ok(()),
     };
     if TEXT_ACTIVE.load(Ordering::Relaxed) {
@@ -137,23 +146,19 @@ const UI_MODE_NIGHT_MASK: i32 = 0x30;
 const UI_MODE_NIGHT_YES: i32 = 0x20;
 
 pub(crate) fn night_mode() -> bool {
-    with_activity(|env, activity| {
-        let resources = env.call_method(
-            activity,
-            jni_str!("getResources"),
-            jni_sig!("()Landroid/content/res/Resources;"),
-            &[],
-        )?;
-        let config = env.call_method(
-            &resources.l()?,
-            jni_str!("getConfiguration"),
-            jni_sig!("()Landroid/content/res/Configuration;"),
-            &[],
-        )?;
-        let mode = env.get_field(&config.l()?, jni_str!("uiMode"), jni_sig!(jint))?.i()?;
+    with_configuration(|env, config| {
+        let mode = env.get_field(config, jni_str!("uiMode"), jni_sig!(jint))?.i()?;
         Ok(mode & UI_MODE_NIGHT_MASK == UI_MODE_NIGHT_YES)
     })
     .unwrap_or(false)
+}
+
+/// The font size as a scale: `Configuration.fontScale`, 1 when unknown.
+pub(crate) fn font_scale() -> f32 {
+    with_configuration(|env, config| {
+        env.get_field(config, jni_str!("fontScale"), jni_sig!(jfloat))?.f()
+    })
+    .unwrap_or(1.0)
 }
 
 pub(crate) fn show_keyboard() {
@@ -267,6 +272,27 @@ fn with_activity<T>(
         })
     });
     result.ok()
+}
+
+/// Calls `f` with the activity's current `Configuration`.
+fn with_configuration<T>(
+    f: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> jni::errors::Result<T>,
+) -> Option<T> {
+    with_activity(|env, activity| {
+        let resources = env.call_method(
+            activity,
+            jni_str!("getResources"),
+            jni_sig!("()Landroid/content/res/Resources;"),
+            &[],
+        )?;
+        let config = env.call_method(
+            &resources.l()?,
+            jni_str!("getConfiguration"),
+            jni_sig!("()Landroid/content/res/Configuration;"),
+            &[],
+        )?;
+        f(env, &config.l()?)
+    })
 }
 
 fn with_window<T>(

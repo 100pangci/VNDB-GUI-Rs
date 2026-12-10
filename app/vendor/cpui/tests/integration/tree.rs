@@ -1,6 +1,8 @@
 //! Trees.
 
-use crate::common::Driver;
+use std::collections::BTreeSet;
+
+use crate::common::{Driver, center};
 use cpui::accesskit::{Node, Role};
 use cpui::{App, Key, Ui};
 
@@ -233,4 +235,224 @@ fn the_keyboard_reaches_rows_that_were_not_built() {
     d.key(Key::Home);
     assert_eq!(d.app.selected, Some((0, None)));
     assert!(d.in_view("Folder 0"));
+}
+
+#[derive(Default)]
+struct MultiFiles {
+    last: Option<&'static str>,
+    picked: BTreeSet<&'static str>,
+    changes: u32,
+}
+
+impl App for MultiFiles {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let changes = &mut self.changes;
+        ui.column().p(10).w(300).children(|ui| {
+            ui.tree(&mut self.last).selection(&mut self.picked).children(|tree| {
+                let r = tree.item("src", "src").default_open(true).children(|tree| {
+                    *changes += u32::from(tree.item("main.rs", "main.rs").show().changed());
+                    *changes += u32::from(tree.item("lib.rs", "lib.rs").show().changed());
+                });
+                *changes += u32::from(r.changed());
+                *changes += u32::from(tree.item("Cargo.toml", "Cargo.toml").show().changed());
+                *changes += u32::from(tree.item("README.md", "README.md").show().changed());
+            });
+        });
+    }
+}
+
+fn click(d: &mut Driver<MultiFiles>, label: &str, command: bool, shift: bool) {
+    (d.ctx.input.command, d.ctx.input.shift) = (command, shift);
+    d.click(Role::TreeItem, label);
+    (d.ctx.input.command, d.ctx.input.shift) = (false, false);
+}
+
+fn secondary_click(d: &mut Driver<MultiFiles>, label: &str) {
+    d.ctx.input.pointer = Some(center(&d.node(Role::TreeItem, label)));
+    d.ctx.input.secondary = true;
+    d.frame();
+}
+
+fn picked(d: &Driver<MultiFiles>) -> Vec<&'static str> {
+    d.app.picked.iter().copied().collect()
+}
+
+#[test]
+fn multi_select_clicks_toggle_with_command_and_extend_with_shift() {
+    // An item no row shows, as in a closed branch, leaves the selection on a click.
+    let mut d = Driver::new(MultiFiles {
+        picked: ["hidden"].into(),
+        ..MultiFiles::default()
+    });
+    // Display order: src, main.rs, lib.rs, Cargo.toml, README.md.
+    click(&mut d, "main.rs", false, false);
+    assert_eq!((picked(&d), d.app.last), (vec!["main.rs"], Some("main.rs")));
+
+    // Command-click toggles another item on, then off.
+    click(&mut d, "Cargo.toml", true, false);
+    assert_eq!(picked(&d), ["Cargo.toml", "main.rs"]);
+    click(&mut d, "Cargo.toml", true, false);
+    assert_eq!(picked(&d), ["main.rs"]);
+
+    // Shift-click extends from the last non-Shift anchor (Cargo.toml) down to README.md, and
+    // replaces the rest.
+    d.app.picked.insert("hidden");
+    click(&mut d, "README.md", false, true);
+    assert_eq!(picked(&d), ["Cargo.toml", "README.md"]);
+    // Shift-click above the anchor selects upward from Cargo.toml to src.
+    click(&mut d, "src", false, true);
+    assert_eq!(picked(&d), ["Cargo.toml", "lib.rs", "main.rs", "src"]);
+    assert_eq!(d.node(Role::TreeItem, "lib.rs").is_selected(), Some(true));
+    assert_eq!(
+        d.node(Role::TreeItem, "README.md").is_selected(),
+        Some(false)
+    );
+
+    // Plain click collapses back to one item.
+    click(&mut d, "README.md", false, false);
+    assert_eq!(
+        (picked(&d), d.app.last),
+        (vec!["README.md"], Some("README.md"))
+    );
+}
+
+#[test]
+fn multi_select_keyboard_extends_selects_all_and_keeps_one_tab_stop() {
+    let mut d = Driver::new(MultiFiles::default());
+    click(&mut d, "main.rs", false, false);
+    d.ctx.input.shift = true;
+    d.key(Key::Down);
+    d.key(Key::Down);
+    assert_eq!(
+        (picked(&d), d.app.last),
+        (vec!["Cargo.toml", "lib.rs", "main.rs"], Some("Cargo.toml"))
+    );
+    d.key(Key::Up);
+    assert_eq!(
+        (picked(&d), d.app.last),
+        (vec!["lib.rs", "main.rs"], Some("lib.rs"))
+    );
+    d.ctx.input.shift = false;
+
+    // Plain arrow collapses back to one item.
+    d.key(Key::Down);
+    assert_eq!(picked(&d), ["Cargo.toml"]);
+
+    // Command + A selects all visible items; repeating it reports no change.
+    d.key(Key::SelectAll);
+    assert_eq!(
+        picked(&d),
+        ["Cargo.toml", "README.md", "lib.rs", "main.rs", "src"]
+    );
+    let changes = d.app.changes;
+    d.key(Key::SelectAll);
+    d.frame();
+    assert_eq!(d.app.changes, changes);
+
+    // Only one item in the tree stays a Tab stop even with 5 items selected.
+    d.click_at((290.0, 290.0));
+    d.key(Key::Tab);
+    let first_focus = d.ctx.accessibility().focus;
+    d.key(Key::Tab);
+    let second_focus = d.ctx.accessibility().focus;
+    assert_eq!(
+        first_focus, second_focus,
+        "Tab wraps over the single stop instead of stepping through every selected tree item"
+    );
+}
+
+#[test]
+fn multi_select_secondary_click_preserves_existing_selection() {
+    let mut d = Driver::new(MultiFiles::default());
+    click(&mut d, "src", false, false);
+    click(&mut d, "lib.rs", false, true);
+    assert_eq!(picked(&d), ["lib.rs", "main.rs", "src"]);
+
+    // Right-clicking an item already inside the selection keeps all three selected.
+    secondary_click(&mut d, "main.rs");
+    assert_eq!(picked(&d), ["lib.rs", "main.rs", "src"]);
+
+    // Right-clicking outside the selection selects only that item.
+    secondary_click(&mut d, "README.md");
+    assert_eq!(
+        (picked(&d), d.app.last),
+        (vec!["README.md"], Some("README.md"))
+    );
+}
+
+#[test]
+fn multi_select_reaches_culled_rows_in_a_long_tree() {
+    #[derive(Default)]
+    struct LongMulti {
+        last: Option<(usize, Option<usize>)>,
+        picked: BTreeSet<(usize, Option<usize>)>,
+    }
+    impl App for LongMulti {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.column().p(10).w(300).children(|ui| {
+                ui.scroll().h(200).children(|ui| {
+                    ui.tree(&mut self.last).selection(&mut self.picked).children(|tree| {
+                        for f in 0..40 {
+                            tree.item((f, None), format_args!("Folder {f}")).show();
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    let mut d = Driver::new(LongMulti::default());
+    d.click(Role::TreeItem, "Folder 1");
+    d.ctx.input.shift = true;
+    d.key(Key::End);
+    d.ctx.input.shift = false;
+    assert_eq!(d.app.picked.len(), 39);
+    assert!(d.app.picked.contains(&(1, None)));
+    assert!(d.app.picked.contains(&(39, None)));
+    assert!(!d.app.picked.contains(&(0, None)));
+
+    d.key(Key::SelectAll);
+    assert_eq!(d.app.picked.len(), 40);
+}
+
+/// The app keeps what is expanded, in a tree and in a collapsible section.
+#[derive(Default)]
+struct Kept {
+    selected: Option<u8>,
+    folders: BTreeSet<u8>,
+    section: bool,
+}
+
+impl App for Kept {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let tree = ui.tree(&mut self.selected).expanded(&mut self.folders);
+        tree.children(|tree| {
+            tree.item(1, "src").children(|tree| {
+                tree.item(2, "main.rs").show();
+            });
+        });
+        ui.collapsible("Advanced").open(&mut self.section).children(|ui| {
+            ui.text("Port");
+        });
+    }
+}
+
+#[test]
+fn the_app_keeps_and_changes_what_is_expanded() {
+    let mut d = Driver::new(Kept::default());
+    let shows = |d: &Driver<Kept>, label: &str| {
+        let nodes = d.nodes();
+        nodes.iter().any(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+    };
+    // Right opens the folder, and a click the section.
+    d.key(Key::Tab);
+    d.key(Key::Right);
+    d.click(Role::Button, "Advanced");
+    assert_eq!((d.app.folders.contains(&1), d.app.section), (true, true));
+    assert!(shows(&d, "main.rs") && shows(&d, "Port"));
+    d.app.folders.clear();
+    d.app.section = false;
+    d.frame();
+    d.frame();
+    assert!(!shows(&d, "main.rs") && !shows(&d, "Port"));
 }

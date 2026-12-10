@@ -2,11 +2,17 @@
 
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use super::{Element, Kind, Response, Size, Ui, Widget};
 use crate::IconName;
 use crate::input::Key;
+use crate::platform::Instant;
 use crate::style::{Sizing, Style};
+
+/// How long a stepper is held before it repeats, and how often it then steps.
+const REPEAT_AFTER: Duration = Duration::from_millis(400);
+const REPEAT_EVERY: Duration = Duration::from_millis(80);
 
 mod sealed {
     pub trait Sealed: Sized {
@@ -210,8 +216,9 @@ enum Steppers {
 
 impl<'a> Ui<'a> {
     /// A number input for `value` within `range`, changed by typing, the up and down arrows, or
-    /// the − and + buttons. It fills the remaining width by default. The − button is disabled at
-    /// the start of the range, and the + button at its end.
+    /// the − and + buttons, which step as pressed and again and again while held; a finger steps
+    /// once, as it lifts. It fills the remaining width by default. The − button is disabled at the
+    /// start of the range, and the + button at its end.
     ///
     /// `value` is written only on user changes, so an out-of-range value shows as is until then. A
     /// reversed range such as `10..=0` means `0..=10`.
@@ -384,6 +391,7 @@ impl<N: Num> Element<'_, '_, NumberInput<'_, N>> {
 
 impl<N: Num> Widget for NumberInput<'_, N> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
+        ui.ctx.composite = true;
         let NumberInput {
             value: target,
             range,
@@ -407,6 +415,18 @@ impl<N: Num> Widget for NumberInput<'_, N> {
         // The edit text persists: half-typed input may not be a valid number.
         let mut text = (ui.ctx.edits.remove(&id)).map_or_else(String::new, |(text, _)| text);
         let gap = ui.ctx.theme.spacing / 2.0;
+        // Room for the widest value, up to about ten digits, so that the field stays readable in
+        // a row sized to its content. A fixed width is kept as given.
+        let ends = [lo, hi].map(|end| {
+            let mut text = String::new();
+            end.write_to(decimals, &mut text);
+            text
+        });
+        let font = size.font(&ui.ctx.theme);
+        let widest = match width {
+            Sizing::Fixed(_) => 0.0,
+            _ => super::select::widest(ui, id, ends.iter(), font).min(font * 6.0),
+        };
         let (outer, inner) = match width {
             Sizing::Fixed(_) | Sizing::Fit => (Sizing::Fit, width),
             _ => (width, Sizing::FILL),
@@ -443,7 +463,8 @@ impl<N: Num> Widget for NumberInput<'_, N> {
             let mut input = None;
             for part in parts {
                 let Some(up) = part else {
-                    let field = ui.text_input(&mut text).w(inner).control_size(size).response();
+                    let field = ui.text_input(&mut text).w(inner).control_size(size);
+                    let field = field.min_text_width(widest).response();
                     if field.changed
                         && let Some(typed) = N::parse(text.trim())
                     {
@@ -461,7 +482,8 @@ impl<N: Num> Widget for NumberInput<'_, N> {
                 // Off at the end it steps toward; also past it, where a step would jump back.
                 let at_end = if up { value >= hi } else { value <= lo };
                 let button = ui.button(label).icon(icon).icon_only().tooltip(label);
-                if button.control_size(size).disabled(at_end).clicked() {
+                let button = button.control_size(size).disabled(at_end).response();
+                if stepper_steps(ui, &button) {
                     value = value.offset(step, up).clamp_to(lo, hi);
                     text.clear();
                     value.write_to(decimals, &mut text);
@@ -489,4 +511,34 @@ impl<N: Num> Widget for NumberInput<'_, N> {
         }
         response
     }
+}
+
+/// Whether the stepper `button` steps this frame: as a press starts, then again and again while
+/// it is held, as the system's steppers do; and on a click from the keyboard. A finger steps as it
+/// lifts, as it may be starting a scroll.
+pub(super) fn stepper_steps(ui: &mut Ui<'_>, button: &Response) -> bool {
+    if ui.ctx.input.touch {
+        return button.clicked;
+    }
+    let key = (button.id, "next");
+    // When it next steps, while held.
+    let next = ui.local(key, || None::<Instant>);
+    let now = ui.ctx.now();
+    let (steps, next) = match (button.pressed, next) {
+        (true, None) => (true, Some(now + REPEAT_AFTER)),
+        (true, Some(at)) if button.hovered && now >= at => {
+            // On the beat, or from now on if it fell behind: no burst to catch up.
+            let on_beat = Some(at + REPEAT_EVERY).filter(|&at| at > now);
+            (true, on_beat.or(Some(now + REPEAT_EVERY)))
+        }
+        // Not due yet, or held off it, waiting for the pointer to come back.
+        (true, Some(_)) => (false, next),
+        // The click that ends a press it stepped on is that press.
+        (false, _) => (button.clicked && next.is_none(), None),
+    };
+    if let Some(at) = next.filter(|_| button.hovered) {
+        ui.ctx.wake_at(at);
+    }
+    ui.local_mut(key, || None, |kept| *kept = next);
+    steps
 }

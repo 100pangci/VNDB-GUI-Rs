@@ -4,8 +4,8 @@
 mod picture;
 
 use cpui::{
-    Align, App, Bitmap, Color, Date, Font, Frame, IconName, Place, Rect, Shortcut, Side, Sort,
-    SortDirection, Style, TableColumn, ToastPosition, Ui,
+    Align, App, Bitmap, Color, Date, Font, Frame, Gradient, IconName, Place, Rect, Shortcut, Side,
+    Sort, SortDirection, Style, TableColumn, ToastPosition, Ui,
 };
 
 cpui::actions! {
@@ -39,6 +39,7 @@ pub struct Catalog {
     pub tab: usize,
     pub row: Option<usize>,
     pub rows: std::collections::BTreeSet<usize>,
+    pub tasks: Vec<&'static str>,
     pub sort: Option<Sort>,
     pub folder: Option<u32>,
     pub overlay: bool,
@@ -104,6 +105,8 @@ pub struct Catalog {
     pub marks: Vec<u8>,
     pub scale: Option<u8>,
     pub group_span: Option<u8>,
+    pub appearance: u8,
+    pub browse: u8,
     pub stops: Vec<&'static str>,
     pub width: String,
     pub height: String,
@@ -120,6 +123,7 @@ pub struct Catalog {
     pub area: u8,
     pub widths: Vec<f32>,
     pub split: f32,
+    pub alert_open: bool,
 }
 
 impl Catalog {
@@ -145,6 +149,7 @@ impl Catalog {
             tab: 0,
             row: Some(1),
             rows: [0, 2].into(),
+            tasks: vec!["Write the spec", "Review", "Ship"],
             sort: Some(Sort::ascending(0)),
             folder: Some(2),
             overlay: false,
@@ -211,6 +216,8 @@ impl Catalog {
             marks: vec![0],
             scale: Some(1),
             group_span: Some(1),
+            appearance: 2,
+            browse: 0,
             stops: vec!["sh", "hz"],
             width: "320".to_owned(),
             height: "200".to_owned(),
@@ -227,6 +234,7 @@ impl Catalog {
             area: 0,
             widths: Vec::new(),
             split: 48.0,
+            alert_open: true,
         }
     }
 }
@@ -615,6 +623,13 @@ impl Catalog {
         row(ui, "ui.alert", "Alert", |ui| {
             ui.alert("Renamed 12 files. You can undo this.").success();
         });
+        row(ui, "ui.alert", "Closable", |ui| {
+            if self.alert_open {
+                self.alert_open = !ui.alert("The upload finished.").success().closable().closed();
+            } else {
+                self.alert_open = ui.button("Show again").clicked();
+            }
+        });
         row(ui, "ui.alert", "Tones", |ui| {
             ui.column().w_fill().gap(8).children(|ui| {
                 ui.alert("Indexing runs in the background.");
@@ -822,6 +837,21 @@ impl Catalog {
                 group.item(0, "Day");
                 group.item(1, "Week");
                 group.item(2, "Month");
+            });
+        });
+        row(ui, "ui.segmented", "Exactly one", |ui| {
+            ui.segmented(&mut self.appearance).aria_label("Appearance").children(|group| {
+                group.item(0, "Light");
+                group.item(1, "Dark");
+                group.item(2, "System");
+            });
+        });
+        row(ui, "ui.segmented", "Icons, small", |ui| {
+            ui.segmented(&mut self.browse).small().aria_label("View").children(|group| {
+                group.item(0, "List").icon(IconName::List).icon_only().tooltip("List");
+                group.item(1, "Images").icon(IconName::Image).icon_only().tooltip("Images");
+                let files = group.item(2, "Files").icon(IconName::File).icon_only();
+                files.tooltip("Files").badge(3);
             });
         });
         row(ui, "ui.multi_toggle_group", "Several at once", |ui| {
@@ -1330,6 +1360,18 @@ impl Catalog {
                 });
             },
         );
+        row(ui, "ui.reorderable", "Drag, or Alt with an arrow", |ui| {
+            ui.reorderable(&mut self.tasks, |task| *task)
+                .w_fill()
+                .gap(4)
+                .show(|ui, task, _| {
+                    ui.row().w_fill().px(10).py(6).gap(8).bordered().rounded_md().children(|ui| {
+                        let muted = ui.theme().muted_foreground;
+                        ui.icon(IconName::GripVertical).text_color(muted);
+                        ui.text(*task);
+                    });
+                });
+        });
         row(ui, "ui.list", "Rows with several widgets", |ui| {
             ui.list(1000).row_height(32).h(128).show(|ui, i| {
                 ui.row().w_fill().px(8).gap(8).children(|ui| {
@@ -1848,6 +1890,18 @@ impl Catalog {
                 ui.button("Hover me").outline().tooltip("This is a tooltip");
             },
         );
+        row(
+            ui,
+            "ui.hover_card",
+            "Opens while the pointer rests on the trigger",
+            |ui| {
+                let name = ui.button("@cpui").link().response();
+                ui.hover_card(&name).w(260).children(|ui| {
+                    ui.text("CPUI").font_semibold();
+                    ui.text("Native interfaces drawn on the CPU.").text_sm().muted();
+                });
+            },
+        );
     }
 
     fn layout(&mut self, ui: &mut Ui<'_>) {
@@ -1942,6 +1996,25 @@ impl Catalog {
         );
         row(
             ui,
+            "absolute (any widget)",
+            "Absolute: out of the flow, placed by its distances from the edges",
+            |ui| {
+                let t = ui.theme();
+                ui.row().size(40, 40).center().bg_muted().rounded_full().children(|ui| {
+                    ui.icon(IconName::User).size(18);
+                    ui.row()
+                        .size(12, 12)
+                        .bg(t.foreground)
+                        .border(2, t.background)
+                        .rounded_full()
+                        .absolute()
+                        .right(-2)
+                        .bottom(-2);
+                });
+            },
+        );
+        row(
+            ui,
             "ui.row",
             "Text of different sizes on one baseline",
             |ui| {
@@ -2013,6 +2086,31 @@ impl Catalog {
                 ui.text("p(14) · rounded(12) · border · shadow").text_sm().muted();
             });
         });
+        row(
+            ui,
+            "ui.container",
+            "Gradients, some corners and dashed borders",
+            |ui| {
+                let t = ui.theme();
+                let padded = Style::row().p(12);
+                ui.row().gap(16).children(|ui| {
+                    let fade = Gradient::linear(90.0, t.accent, t.accent.alpha(0.0));
+                    ui.container(padded).rounded_md().bg_gradient(fade).children(|ui| {
+                        ui.text("Gradient").text_color(t.accent_foreground);
+                    });
+                    ui.container(padded).bg_muted().rounded_t_lg().children(|ui| {
+                        ui.text("Top corners");
+                    });
+                    ui.container(padded)
+                        .rounded_md()
+                        .border(1, t.border_strong)
+                        .border_dashed()
+                        .children(|ui| {
+                            ui.text("Dashed");
+                        });
+                });
+            },
+        );
         row(ui, "ui.container", "Theme shorthands", |ui| {
             let padded = Style::row().p(12);
             ui.row().p(16).gap(16).children(|ui| {

@@ -1,7 +1,7 @@
 //! Clicks, focus, editing, scroll limits and list virtualization.
 
-use crate::common::rect_center;
-use cpui::{App, Context, Edges, Key, Offscreen, Place, Rect, Style, Theme, Ui};
+use crate::common::{Driver, rect_center};
+use cpui::{App, Context, Edges, Key, Offscreen, Place, Rect, Style, TableColumn, Theme, Ui};
 
 fn renderer() -> Offscreen {
     Offscreen::new(600.0, 400.0, 1.0).unwrap()
@@ -126,19 +126,20 @@ fn tapping_elsewhere_drops_focus() {
 struct Rows {
     count: usize,
     built: Vec<usize>,
+    /// How far the list is scrolled.
+    offset: f32,
 }
 
 impl App for Rows {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.built.clear();
         let built = &mut self.built;
-        ui.list(self.count)
-            .row_height(20.0)
-            .style(Style::column().fill())
-            .show(|ui, i| {
-                built.push(i);
-                ui.text(format_args!("第 {i} 行"));
-            });
+        let list = ui.list(self.count).row_height(20.0).style(Style::column().fill());
+        let list = list.show(|ui, i| {
+            built.push(i);
+            ui.text(format_args!("第 {i} 行"));
+        });
+        self.offset = ui.scroll_offset(&list);
     }
 }
 
@@ -148,6 +149,7 @@ fn virtual_list_builds_only_visible_rows_and_clamps_scroll() {
     let mut app = Rows {
         count: 100_000,
         built: Vec::new(),
+        offset: 0.0,
     };
     ctx.frame(&mut r, &mut app);
     ctx.frame(&mut r, &mut app);
@@ -173,10 +175,11 @@ fn virtual_list_builds_only_visible_rows_and_clamps_scroll() {
     assert_eq!(app.built.first(), Some(&0));
 }
 
-/// A list of buttons that scrolls to `jump` when set.
+/// A list of buttons that scrolls to `jump` when set, every pass while `keep` is.
 struct Jump {
     built: Vec<usize>,
     jump: Option<usize>,
+    keep: bool,
 }
 
 impl App for Jump {
@@ -187,8 +190,9 @@ impl App for Jump {
             built.push(i);
             ui.button(format_args!("Row {i}"));
         });
-        if let Some(row) = self.jump.take() {
+        if let Some(row) = self.jump {
             ui.scroll_to_row(&list, row);
+            self.jump = self.jump.filter(|_| self.keep);
         }
     }
 }
@@ -206,6 +210,7 @@ fn scroll_to_row_shows_a_far_row_and_builds_only_rows_near_it() {
     let mut app = Jump {
         built: Vec::new(),
         jump: None,
+        keep: false,
     };
     ctx.frame(&mut r, &mut app);
     ctx.frame(&mut r, &mut app);
@@ -221,11 +226,13 @@ fn scroll_to_row_shows_a_far_row_and_builds_only_rows_near_it() {
         "{top}..{bottom}"
     );
 
-    // Already in view: nothing moves.
+    // Already in view: nothing moves. Kept in view every pass, the window idles.
     let first = app.built[0];
-    app.jump = Some(89_995);
+    (app.jump, app.keep) = (Some(89_995), true);
     ctx.frame(&mut r, &mut app);
+    assert!(!ctx.frame(&mut r, &mut app).repaint);
     assert_eq!(app.built[0], first);
+    (app.jump, app.keep) = (None, false);
 
     // Above the view: the row starts at the top.
     app.jump = Some(10);
@@ -241,6 +248,229 @@ fn scroll_to_row_shows_a_far_row_and_builds_only_rows_near_it() {
     assert!((bottom - 400.0).abs() < 0.5, "{bottom}");
 }
 
+/// A 200 high list of messages of one to four lines each, keyed by their number; or of rows of one
+/// height, if `fixed`.
+#[derive(Default)]
+struct Chat {
+    ids: Vec<u64>,
+    stick: bool,
+    fixed: bool,
+    /// An estimate of a few pixels, far short of what the rows take.
+    short: bool,
+    jump: Option<usize>,
+    offset: Option<f32>,
+    /// A place to put at the top once, or every pass while `keep` is set.
+    place: Option<(usize, f32)>,
+    keep: bool,
+    /// The place read.
+    top: (usize, f32),
+    built: usize,
+}
+
+impl App for Chat {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let (ids, built) = (&self.ids, &mut self.built);
+        *built = 0;
+        let mut list = ui.list(ids.len()).h(200);
+        list = if self.fixed {
+            list.row_height(20)
+        } else {
+            list.estimated_row_height(if self.short { 2 } else { 20 })
+        };
+        if self.stick {
+            list = list.stick_to_end();
+        }
+        let list = list.row_key(|row| ids[row]).show(|ui, row| {
+            *built += 1;
+            let more = "\n…".repeat(ids[row] as usize % 4);
+            ui.text(format_args!("{}{more}", ids[row]));
+        });
+        if let Some(row) = self.jump.take() {
+            ui.scroll_to_row(&list, row);
+        }
+        if let Some(offset) = self.offset.take() {
+            ui.set_scroll_offset(&list, offset);
+        }
+        if let Some((row, offset)) = self.place {
+            ui.set_top_row(&list, row, offset);
+            self.place = self.place.filter(|_| self.keep);
+        }
+        self.top = ui.top_row(&list);
+    }
+}
+
+/// The built messages: number, node, top and bottom.
+fn messages(d: &Driver<Chat>) -> Vec<(u64, cpui::accesskit::NodeId, f64, f64)> {
+    let nodes = d.nodes().into_iter();
+    let message = nodes.filter_map(|(node, n)| {
+        let number = n.value()?.lines().next()?.parse().ok()?;
+        let bounds = n.bounds()?;
+        Some((number, node, bounds.y0, bounds.y1))
+    });
+    message.collect()
+}
+
+fn message(d: &Driver<Chat>, number: u64) -> Option<(cpui::accesskit::NodeId, f64, f64)> {
+    let found = messages(d).into_iter().find(|m| m.0 == number);
+    found.map(|(_, node, top, bottom)| (node, top, bottom))
+}
+
+#[test]
+fn rows_of_their_own_heights_scroll_as_far_as_asked() {
+    let mut d = Driver::new(Chat {
+        ids: (0..10_000).collect(),
+        ..Chat::default()
+    });
+    assert!(d.app.built <= 12, "built {} rows", d.app.built);
+    let (one, two) = (message(&d, 1).unwrap(), message(&d, 2).unwrap());
+    assert_eq!(one.2, two.1, "rows touch");
+    assert!(two.2 - two.1 > one.2 - one.1, "each as tall as its text");
+
+    d.app.jump = Some(5000);
+    d.frame();
+    assert_eq!(message(&d, 5000).unwrap().2, 200.0);
+
+    // Up over rows never measured: what is in view moves by just as much.
+    for step in 0..20 {
+        let seen = messages(&d).into_iter().find(|m| m.2 >= 0.0).unwrap();
+        (d.ctx.input.pointer, d.ctx.input.scroll) = (Some((50.0, 100.0)), -15.0);
+        d.frame();
+        let top = message(&d, seen.0).unwrap().1;
+        assert!((top - seen.2 - 15.0).abs() < 0.5, "step {step}: {top}");
+    }
+    d.app.offset = Some(f32::MAX);
+    d.frame();
+    assert_eq!(message(&d, 9999).unwrap().2, 200.0, "the end");
+
+    // Sticking to its end, it starts there and follows what is added.
+    let mut d = Driver::new(Chat {
+        ids: (0..100).collect(),
+        stick: true,
+        ..Chat::default()
+    });
+    d.frame();
+    d.app.ids.push(103);
+    d.frame();
+    assert_eq!(message(&d, 103).unwrap().2, 200.0);
+}
+
+#[test]
+fn a_keyed_list_keeps_its_place_as_rows_come_and_go_above() {
+    for stick in [false, true] {
+        let mut d = Driver::new(Chat {
+            ids: (1000..1300).collect(),
+            stick,
+            ..Chat::default()
+        });
+        d.app.jump = Some(100);
+        d.frame();
+        // The same node in the same place, so what a row holds went with it.
+        let before = message(&d, 1100);
+        assert!(before.is_some());
+        d.app.ids.splice(0..0, 950..1000);
+        d.frame();
+        assert_eq!(message(&d, 1100), before, "added above, stick: {stick}");
+        d.app.ids.drain(..80);
+        d.frame();
+        assert_eq!(message(&d, 1100), before, "removed above, stick: {stick}");
+
+        // At the start, only a list sticking to its end holds on to the rows it showed.
+        d.app.offset = Some(0.0);
+        d.frame();
+        d.app.ids.splice(0..0, 1025..1030);
+        d.frame();
+        let top = if stick { 1030 } else { 1025 };
+        assert_eq!(message(&d, top).unwrap().1, 0.0, "stick: {stick}");
+    }
+}
+
+#[test]
+fn a_list_reopens_at_the_row_it_was_left_at() {
+    for (fixed, stick, short) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, false),
+    ] {
+        let chat = || Chat {
+            ids: (0..100).collect(),
+            fixed,
+            stick,
+            short,
+            ..Chat::default()
+        };
+        let mut d = Driver::new(chat());
+        // Near the end, where estimates fall shortest of the content below.
+        d.app.jump = Some(90);
+        assert!(!d.frame().repaint, "fixed: {fixed}, stick: {stick}");
+        (d.ctx.input.pointer, d.ctx.input.scroll) = (Some((50.0, 100.0)), -7.0);
+        d.frame();
+        let left = d.app.top;
+        let seen = message(&d, left.0 as u64).unwrap().1;
+
+        // In a list that has measured none of the rows above, and all within one frame.
+        let mut d = Driver::new(chat());
+        d.app.place = Some(left);
+        assert!(!d.frame().repaint, "fixed: {fixed}, stick: {stick}");
+        assert_eq!(d.app.top.0, left.0, "fixed: {fixed}, stick: {stick}");
+        assert!(
+            (d.app.top.1 - left.1).abs() < 0.5,
+            "{:?} {left:?}",
+            d.app.top
+        );
+        assert_eq!(message(&d, left.0 as u64).unwrap().1, seen);
+
+        // Past what the content allows, it stops at the end, and asked every pass it idles.
+        (d.app.place, d.app.keep) = (Some((usize::MAX, 0.0)), true);
+        assert!(!d.frame().repaint, "fixed: {fixed}, stick: {stick}");
+        assert!(!d.frame().repaint, "fixed: {fixed}, stick: {stick}");
+        assert!(message(&d, 99).is_some_and(|m| m.2 <= 200.0));
+        d.app.ids.clear();
+        d.frame();
+        assert!(!d.frame().repaint, "empty, fixed: {fixed}");
+    }
+}
+
+#[test]
+fn a_row_taller_than_the_view_shows_its_top_when_revealed() {
+    /// Rows 32 high in a view less than that, as a table with a row selected or a list scrolled
+    /// to a row.
+    struct Tall {
+        table: bool,
+        row: Option<usize>,
+    }
+    impl App for Tall {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if self.table {
+                let columns = [TableColumn::new("Name")];
+                let table = ui.table(&columns, 5).row_height(32).h(56);
+                table.selected(&mut self.row).show(|row, i| {
+                    row.text(format_args!("Row {i}"));
+                });
+            } else {
+                let list = ui.list(5).row_height(32).h(24).show(|ui, i| {
+                    ui.text(format_args!("Row {i}"));
+                });
+                if let Some(row) = self.row.take() {
+                    ui.scroll_to_row(&list, row);
+                }
+            }
+        }
+    }
+    for table in [true, false] {
+        let mut d = Driver::new(Tall { table, row: None });
+        let top = |d: &Driver<Tall>, label: &str| {
+            (d.nodes().into_iter())
+                .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .map(|b| b.y0)
+        };
+        let start = top(&d, "Row 0").unwrap();
+        d.app.row = Some(2);
+        d.frame();
+        d.frame();
+        assert_eq!(top(&d, "Row 2"), Some(start), "table: {table}");
+    }
+}
 #[test]
 fn scroll_into_view_shows_a_widget_without_focusing_it() {
     struct Items {
@@ -291,6 +521,7 @@ impl Flick {
             app: Rows {
                 count: 1000,
                 built: Vec::new(),
+                offset: 0.0,
             },
             start: std::time::Instant::now(),
             ms: 0,
@@ -317,8 +548,9 @@ impl Flick {
         (self.ctx.input.released, self.ctx.input.down) = (true, false);
     }
 
+    /// The row at the top of the list as drawn, on whole pixels.
     fn first_row(&self) -> usize {
-        self.app.built[0]
+        (self.app.offset.round() / 20.0) as usize
     }
 }
 
@@ -354,12 +586,221 @@ fn touching_again_catches_the_fling() {
 }
 
 #[test]
+fn wheel_notches_glide_and_a_press_stops_them_where_they_are() {
+    let mut f = Flick::new();
+    let notches = |f: &mut Flick, count: f32| {
+        (f.ctx.input.scroll, f.ctx.input.scroll_notches) = (count * 40.0, true);
+        f.frame()
+    };
+    let settle = |f: &mut Flick| {
+        let mut frames = 0;
+        while f.frame() {
+            frames += 1;
+            assert!(frames < 120, "the glide never stopped");
+        }
+    };
+    // Five notches of 40 px over 20 px rows, arriving as the frame starts: none of the way yet,
+    // then part of it, then all of it.
+    assert!(notches(&mut f, 5.0), "frames follow");
+    assert_eq!(f.first_row(), 0);
+    f.frame();
+    assert!((1..10).contains(&f.first_row()), "{}", f.first_row());
+    settle(&mut f);
+    assert_eq!(f.first_row(), 10);
+    // Notches the same way while gliding add up; ones that came a while before the frame are
+    // part of the way already. After a pause, they start over at full speed.
+    f.ms += 500;
+    let at = f.start + std::time::Duration::from_millis(f.ms + 16 - 40);
+    f.ctx.input.scroll_at = Some(at);
+    notches(&mut f, 5.0);
+    assert!(f.first_row() > 10, "{}", f.first_row());
+    notches(&mut f, 5.0);
+    settle(&mut f);
+    assert_eq!(f.first_row(), 30);
+    // A press stops the glide where it is.
+    notches(&mut f, 5.0);
+    f.ctx.input.pressed = true;
+    f.frame();
+    let pressed_at = f.first_row();
+    f.ctx.input.released = true;
+    settle(&mut f);
+    assert!(
+        pressed_at < 40 && f.first_row() == pressed_at,
+        "{pressed_at}"
+    );
+    // With motion off, a notch scrolls at once.
+    f.ctx.set_theme(Theme {
+        motion: 0.0,
+        ..Theme::light()
+    });
+    let before = f.first_row();
+    notches(&mut f, 5.0);
+    assert_eq!(f.first_row(), before + 10);
+}
+
+#[test]
 fn fling_stops_at_the_edge() {
     let mut f = Flick::new();
     f.flick(-16.0, 10);
     f.frame();
     assert!(!f.frame(), "nothing to fling past the top");
     assert_eq!(f.first_row(), 0);
+}
+
+/// A page with a scroll area in it, as offsets (page, inner) after the last layout.
+#[derive(Default)]
+struct Nested {
+    offsets: (f32, f32),
+}
+
+impl App for Nested {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let mut inner = None;
+        let (_, page) = ui.scroll().w_fill().h(200).children_with_response(|ui| {
+            let area = ui.scroll().w_fill().h(100).children_with_response(|ui| {
+                for i in 0..20 {
+                    ui.text(format_args!("Inner {i}"));
+                }
+            });
+            inner = Some(area.1);
+            for i in 0..30 {
+                ui.text(format_args!("Page {i}"));
+            }
+        });
+        self.offsets = (ui.scroll_offset(&page), ui.scroll_offset(&inner.unwrap()));
+    }
+}
+
+#[test]
+fn a_gesture_keeps_to_its_area_and_the_next_one_at_its_edge_moves_the_area_around() {
+    let (mut r, mut ctx, mut app) = (renderer(), Context::new(Theme::light()), Nested::default());
+    let start = std::time::Instant::now();
+    let mut at = |ms: u64, scroll: f32, touch: bool, app: &mut Nested| {
+        ctx.input.time = Some(start + std::time::Duration::from_millis(ms));
+        ctx.input.pointer = Some((50.0, 30.0));
+        (ctx.input.scroll, ctx.input.touch_scroll, ctx.input.down) = (scroll, touch, touch);
+        // The finger lifts in the frame after it moved, and later touches the trackpad again.
+        ctx.input.released = !touch && ms == 64;
+        ctx.input.scroll_began = ms == 864;
+        ctx.frame(&mut r, app);
+        app.offsets
+    };
+    at(0, 0.0, false, &mut app);
+    // A drag past the inner area's end stops there, and its fling does not carry on outside.
+    for ms in [16, 32, 48] {
+        at(ms, 150.0, true, &mut app);
+    }
+    at(64, 0.0, false, &mut app);
+    let (page, inner) = at(400, 0.0, false, &mut app);
+    assert!(page == 0.0 && inner > 200.0, "{page} {inner}");
+    // After a pause, a new gesture moves the page, and keeps to it even back past where it
+    // started.
+    at(800, 50.0, false, &mut app);
+    assert_eq!(at(816, 0.0, false, &mut app), (50.0, inner));
+    at(832, -400.0, false, &mut app);
+    assert_eq!(at(848, 0.0, false, &mut app), (0.0, inner));
+    // A finger touching the trackpad starts the next one at once, in the innermost area with
+    // room again.
+    at(864, -50.0, false, &mut app);
+    assert_eq!(at(880, 0.0, false, &mut app), (0.0, inner - 50.0));
+}
+
+/// A sheet larger than its area both ways, as offsets (across, down) after the last layout.
+#[derive(Default)]
+struct Sheet {
+    offsets: (f32, f32),
+}
+
+impl App for Sheet {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let (_, sheet) = ui.scroll().both_axes().w(200).h(100).children_with_response(|ui| {
+            for row in 0..30 {
+                ui.row().children(|ui| {
+                    for column in 0..10 {
+                        ui.text(format_args!("{row}:{column}")).w(60);
+                    }
+                });
+            }
+        });
+        self.offsets = (ui.scroll_offset_x(&sheet), ui.scroll_offset(&sheet));
+    }
+}
+
+#[test]
+fn an_area_scrolling_both_ways_moves_and_flings_diagonally() {
+    let (mut r, mut ctx, mut app) = (renderer(), Context::new(Theme::light()), Sheet::default());
+    let start = std::time::Instant::now();
+    let mut at = |ms: u64, (dx, dy): (f32, f32), touch: bool, app: &mut Sheet| {
+        ctx.input.time = Some(start + std::time::Duration::from_millis(ms));
+        ctx.input.pointer = Some((100.0, 50.0));
+        (ctx.input.scroll_x, ctx.input.scroll) = (dx, dy);
+        (ctx.input.touch_scroll, ctx.input.down) = (touch, touch);
+        ctx.input.released = !touch && ms == 112;
+        ctx.frame(&mut r, app);
+        app.offsets
+    };
+    at(0, (0.0, 0.0), false, &mut app);
+    at(16, (40.0, 30.0), false, &mut app);
+    assert_eq!(at(32, (0.0, 0.0), false, &mut app), (40.0, 30.0));
+    // A finger moves it both ways at once, and it glides on both ways after the lift.
+    for ms in [48, 64, 80, 96] {
+        at(ms, (8.0, 6.0), true, &mut app);
+    }
+    let lifted = at(112, (0.0, 0.0), false, &mut app);
+    let (x, y) = at(200, (0.0, 0.0), false, &mut app);
+    assert!(
+        lifted.0 >= 72.0 && x > lifted.0 && y > lifted.1,
+        "{lifted:?} {x} {y}"
+    );
+}
+
+/// A page that scrolls, with a canvas taking pinches at its top left.
+#[derive(Default)]
+struct Zoomable {
+    pinch: Option<cpui::Pinch>,
+    page: f32,
+}
+
+impl App for Zoomable {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let mut canvas = None;
+        let (_, page) = ui.scroll().w_fill().h(200).children_with_response(|ui| {
+            canvas = Some(ui.canvas(100, 100).paint(|_| {}));
+            for i in 0..30 {
+                ui.text(format_args!("Line {i}"));
+            }
+        });
+        self.pinch = ui.pinch_on(&canvas.unwrap());
+        self.page = ui.scroll_offset(&page);
+    }
+}
+
+#[test]
+fn command_with_the_wheel_pinches_a_widget_taking_pinches_and_scrolls_elsewhere() {
+    let (mut r, mut ctx, mut app) = (
+        renderer(),
+        Context::new(Theme::light()),
+        Zoomable::default(),
+    );
+    ctx.frame(&mut r, &mut app);
+    ctx.frame(&mut r, &mut app);
+    let mut wheel = |at: (f32, f32), scroll: f32, app: &mut Zoomable| {
+        (ctx.input.pointer, ctx.input.command, ctx.input.scroll) = (Some(at), true, scroll);
+        ctx.frame(&mut r, app);
+    };
+    // Down over the canvas zooms out about the pointer, from the canvas's top left, and does not
+    // scroll.
+    wheel((50.0, 40.0), 40.0, &mut app);
+    let pinch = app.pinch.unwrap();
+    assert!(
+        (pinch.factor - (-0.2f32).exp()).abs() < 1e-5,
+        "{}",
+        pinch.factor
+    );
+    assert_eq!((pinch.center, app.page), ((50.0, 40.0), 0.0));
+    // Away from it, the page scrolls.
+    wheel((300.0, 40.0), 40.0, &mut app);
+    assert_eq!((app.pinch, app.page), (None, 40.0));
 }
 
 #[derive(Default)]
@@ -506,4 +947,44 @@ fn a_scroll_area_that_disappears_forgets_its_offset() {
     ctx.frame(&mut r, &mut app);
     ctx.frame(&mut r, &mut app);
     assert_eq!(app.first.y, top, "starts from the top when it reappears");
+}
+
+#[test]
+fn scrolling_a_page_with_a_nested_scroll_area_builds_once_per_frame() {
+    #[derive(Default)]
+    struct Page {
+        passes: u32,
+        inner_y: f32,
+    }
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.passes += 1;
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    ui.scroll().w_fill().h(120).children(|ui| {
+                        self.inner_y = ui.button("Inner").response().rect().y;
+                        for i in 0..20 {
+                            ui.text(format_args!("Inner {i}"));
+                        }
+                    });
+                    for i in 0..30 {
+                        ui.text(format_args!("Row {i}"));
+                    }
+                });
+            });
+        }
+    }
+
+    let (mut r, mut ctx, mut app) = (renderer(), Context::new(Theme::light()), Page::default());
+    ctx.frame(&mut r, &mut app);
+    ctx.frame(&mut r, &mut app);
+    let top = app.inner_y;
+    // Moving the inner area is no layout change.
+    for step in 0..3 {
+        let passes = app.passes;
+        (ctx.input.pointer, ctx.input.scroll) = (Some((20.0, 300.0)), 25.0);
+        ctx.frame(&mut r, &mut app);
+        assert_eq!(app.passes, passes + 1, "step {step}");
+    }
+    assert!(app.inner_y < top, "the page scrolled");
 }

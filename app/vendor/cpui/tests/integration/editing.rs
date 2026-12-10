@@ -1,8 +1,11 @@
 //! Input editing.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use cpui::{App, Context, Key, Offscreen, Rect, Style, Theme, Ui};
+use cpui::{
+    App, Context, Key, Offscreen, Rect, ScrollMetrics, Shortcut, Style, TextSelection, Theme, Ui,
+};
 
 #[derive(Default)]
 struct Form {
@@ -15,12 +18,24 @@ struct Form {
     input: Rect,
     changed: u32,
     submitted: u32,
+    pasted: u32,
+    /// Keys taken before the input every pass.
+    take: Vec<Key>,
+    /// Asked of the input once, in this order.
+    replace: Option<(Range<usize>, String)>,
+    select: Option<Range<usize>>,
+    /// Read every pass.
+    selection: Option<TextSelection>,
+    scroll: Option<ScrollMetrics>,
 }
 
 impl App for Form {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.container(Style::column().p(20).w(320)).children(|ui| {
             let multiline = self.multiline;
+            for &key in &self.take {
+                ui.take_key(key);
+            }
             let input = ui.text_input(&mut self.value);
             let input = input.when(self.password, |i| i.password());
             let input = input.when(self.read_only, |i| i.read_only());
@@ -30,6 +45,14 @@ impl App for Form {
             self.input = r.rect();
             self.changed += u32::from(r.changed());
             self.submitted += u32::from(r.submitted());
+            self.pasted += u32::from(r.pasted());
+            if let Some((range, text)) = self.replace.take() {
+                ui.replace_text(&r, range, &text);
+            }
+            if let Some(range) = self.select.take() {
+                ui.select_text(&r, range);
+            }
+            (self.selection, self.scroll) = (ui.text_selection(&r), ui.scroll_metrics(&r));
         });
     }
 }
@@ -102,6 +125,14 @@ impl Driver {
     fn type_text(&mut self, text: &str) {
         self.ctx.input.text.push_str(text);
         self.frame();
+    }
+
+    /// Composes `preedit` with an input method, which draws it at the caret, then commits `text`.
+    fn compose(&mut self, preedit: &str, text: &str) {
+        self.ctx.input.preedit = preedit.into();
+        self.frame();
+        self.ctx.input.preedit.clear();
+        self.type_text(text);
     }
 }
 
@@ -420,6 +451,24 @@ fn passwords_are_masked_and_cannot_be_copied() {
     assert!(d.app.value.ends_with("ab") && d.app.value.len() == 201);
 }
 
+/// A paste is reported once, with the text the clipboard held or without, as when it held an
+/// image; a read-only input takes none.
+#[test]
+fn pastes_are_reported_with_or_without_text() {
+    let mut d = Driver::new("", false);
+    d.focus();
+    d.ctx.input.shortcuts.push(Shortcut::command('v'));
+    d.frame();
+    assert_eq!((d.app.pasted, d.app.changed), (1, 0));
+    d.ctx.input.shortcuts.push(Shortcut::command('v'));
+    d.type_text("粘贴");
+    assert_eq!((d.app.pasted, d.app.value.as_str()), (2, "粘贴"));
+    d.app.read_only = true;
+    d.ctx.input.shortcuts.push(Shortcut::command('v'));
+    d.frame();
+    assert_eq!(d.app.pasted, 2);
+}
+
 /// Focus, selection and copy work; nothing changes the text.
 #[test]
 fn read_only_inputs_can_be_copied_but_not_changed() {
@@ -653,4 +702,401 @@ fn a_value_set_by_assistive_technology_obeys_the_input_limits() {
     let mut d = Driver::new("", true);
     set_by_assistive_technology(&mut d, "a\r\nb");
     assert_eq!(d.app.value, "a\nb");
+}
+
+#[test]
+fn input_methods_compose_after_trailing_spaces_in_multiline_inputs() {
+    // At the end of a paragraph, the caret moves past a typed space.
+    let mut d = Driver::new("", true);
+    d.focus();
+    d.type_text("hello");
+    let ime_x = |d: &mut Driver| d.ctx.frame(&mut d.r, &mut d.app).ime_area.unwrap().x;
+    let before = ime_x(&mut d);
+    d.type_text(" ");
+    assert!(ime_x(&mut d) > before, "the caret passes the space");
+    d.compose("ni", "你");
+    assert_eq!(d.app.value, "hello 你");
+
+    // On a line of spaces, before a newline, and among spaces where a line wraps.
+    let prefix = "a".repeat(28);
+    let inside = [vec![Key::Up, Key::Home], vec![Key::Right; prefix.len() + 1]].concat();
+    for (value, keys, composed) in [
+        ("   ".to_owned(), vec![], "   你".to_owned()),
+        (
+            "hello \nworld".to_owned(),
+            vec![Key::Up, Key::End],
+            "hello 你\nworld".to_owned(),
+        ),
+        (
+            format!("{prefix}   next"),
+            inside,
+            format!("{prefix} 你  next"),
+        ),
+    ] {
+        let mut d = Driver::new(&value, true);
+        d.focus();
+        d.keys(&keys);
+        d.compose("ni", "你");
+        assert_eq!(d.app.value, composed);
+    }
+}
+
+#[test]
+fn the_caret_reaches_past_trailing_spaces_in_multiline_inputs() {
+    let mut d = Driver::new("hello ", true);
+    d.focus();
+    d.keys(&[Key::Home, Key::End]);
+    d.type_text("world");
+    assert_eq!(d.app.value, "hello world");
+
+    let mut d = Driver::new("hello ", true);
+    let r = d.app.input;
+    d.click((r.right() - 6.0, r.y + 12.0));
+    d.type_text("world");
+    assert_eq!(d.app.value, "hello world");
+
+    // Spaces hanging past the edge where the line wraps keep the caret inside.
+    let mut d = Driver::new(&format!("{}{}", "a".repeat(28), " ".repeat(30)), true);
+    d.focus();
+    d.keys(&[Key::End]);
+    let caret = d.ctx.frame(&mut d.r, &mut d.app).ime_area.unwrap();
+    assert!(caret.right() <= d.app.input.right(), "{caret:?}");
+}
+
+/// Typing undoes as one step and a paste as another.
+#[test]
+fn undo_takes_back_typing_and_pastes() {
+    let mut d = Driver::new("", false);
+    d.focus();
+    d.type_text("he");
+    d.type_text("llo");
+    d.ctx.input.shortcuts.push(Shortcut::command('v'));
+    d.type_text(" world");
+    d.keys(&[Key::Undo]);
+    assert_eq!(d.app.value, "hello");
+    d.keys(&[Key::Undo]);
+    assert_eq!(d.app.value, "");
+}
+
+#[test]
+fn the_app_reads_replaces_and_selects_text_in_steps_of_its_own() {
+    let mut d = Driver::new("", false);
+    d.focus();
+    d.type_text("Some words");
+    let selection = d.app.selection.unwrap();
+    assert_eq!((selection.caret, selection.range()), (10, 10..10));
+    let (caret, input) = (selection.caret_rect, d.app.input);
+    assert!(caret.x > input.x && caret.right() < input.right() && caret.y > input.y);
+
+    // A toolbar wraps the first word and keeps it selected; typing replaces it.
+    (d.app.replace, d.app.select) = (Some((0..4, "**Some**".into())), Some(2..6));
+    d.frame();
+    assert_eq!(d.app.value, "**Some** words");
+    assert_eq!(d.app.selection.unwrap().range(), 2..6);
+    d.type_text("Many");
+    assert_eq!(d.app.value, "**Many** words");
+    for before in ["**Some** words", "Some words", ""] {
+        d.keys(&[Key::Undo]);
+        assert_eq!(d.app.value, before);
+    }
+}
+
+#[test]
+fn a_key_taken_before_the_input_does_not_reach_it() {
+    let mut d = Driver::new("", true);
+    d.focus();
+    d.app.take = vec![Key::Enter];
+    d.keys(&[Key::Enter]);
+    assert_eq!(d.app.value, "");
+    d.app.take.clear();
+    d.keys(&[Key::Enter]);
+    assert_eq!(d.app.value, "\n");
+}
+
+#[test]
+fn a_multiline_input_scrolls_by_wheel_and_back_to_the_caret_when_it_moves() {
+    let lines = (1..=20).map(|n| format!("Line {n}")).collect::<Vec<_>>().join("\n");
+    let mut d = Driver::new(&lines, true);
+    let scroll = d.app.scroll.unwrap();
+    assert!(
+        scroll.offset == 0.0 && scroll.max_offset() > 100.0,
+        "{scroll:?}"
+    );
+
+    // The wheel scrolls the text, not the caret.
+    let input = d.app.input;
+    d.ctx.input.pointer = Some((input.x + 20.0, input.y + 20.0));
+    d.ctx.input.scroll = 40.0;
+    d.frame();
+    d.frame();
+    assert_eq!(d.app.scroll.unwrap().offset, 40.0);
+    assert_eq!(d.app.selection.unwrap().caret, lines.len());
+
+    // Moving the caret brings it into view: to the first line, then the last.
+    for (at, scrolled) in [(0, false), (lines.len(), true)] {
+        d.app.select = Some(at..at);
+        d.frame();
+        d.frame();
+        assert_eq!(d.app.scroll.unwrap().offset > 0.0, scrolled);
+        let caret = d.app.selection.unwrap().caret_rect;
+        assert!(
+            caret.y >= input.y && caret.bottom() <= input.bottom(),
+            "{caret:?}"
+        );
+    }
+
+    // A wheel does not move the text of a single line sideways.
+    let mut d = Driver::new(&"A long line ".repeat(10), false);
+    let input = d.app.input;
+    (d.ctx.input.pointer, d.ctx.input.scroll) = (Some((input.x + 20.0, input.y + 10.0)), 40.0);
+    d.frame();
+    assert_eq!(d.app.scroll.unwrap().offset, 0.0);
+}
+
+#[test]
+fn highlights_paint_behind_their_bytes_but_not_behind_a_passwords_dots() {
+    struct Found {
+        value: String,
+        password: bool,
+    }
+    impl App for Found {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let matches = self.value.match_indices("tent").map(|(at, s)| at..at + s.len());
+            let matches: Vec<_> = matches.collect();
+            let mut input = ui.text_input(&mut self.value).w(300);
+            if self.password {
+                input = input.password();
+            }
+            for range in matches {
+                input = input.highlight(range, cpui::Color::hex(0x00ff00));
+            }
+        }
+    }
+
+    let mut r = Offscreen::new(320.0, 60.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::light());
+    let mut app = Found {
+        value: "tent and tent".into(),
+        password: false,
+    };
+    // Runs of columns with the highlight in them.
+    let mut runs = |app: &mut Found| {
+        ctx.frame(&mut r, app);
+        let image = r.snapshot();
+        let green = |x: u32| {
+            (0..image.height)
+                .any(|y| image.pixels[(y * image.width + x) as usize] & 0xffffff == 0x00ff00)
+        };
+        (0..image.width).filter(|&x| green(x) && (x == 0 || !green(x - 1))).count()
+    };
+    assert_eq!(runs(&mut app), 2, "one behind each match");
+    app.password = true;
+    assert_eq!(runs(&mut app), 0);
+}
+
+/// A message box that grows to three rows, near the bottom of a page.
+#[derive(Default)]
+struct Message {
+    text: String,
+    scrolled: f32,
+}
+
+impl App for Message {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.scroll().fill().children(|ui| {
+            ui.column().h(250).children(|_| {});
+            let area = ui.textarea(&mut self.text).multiline(1).max_rows(3);
+            let area = area.aria_label("信息").response();
+            self.scrolled = ui.scroll_offset(&area);
+        });
+    }
+}
+
+#[test]
+fn a_multiline_input_grows_with_its_text_up_to_its_limit() {
+    let mut d = crate::common::Driver::new(Message::default());
+    let bounds = |d: &crate::common::Driver<Message>| {
+        let node = d.node(cpui::accesskit::Role::MultilineTextInput, "信息");
+        node.bounds().unwrap()
+    };
+    let height = |d: &crate::common::Driver<Message>| bounds(d).y1 - bounds(d).y0;
+    let one = height(&d);
+    d.key(Key::Tab);
+    d.key(Key::Enter);
+    let row = height(&d) - one;
+    d.key(Key::Enter);
+    d.frame();
+    assert_eq!(
+        (height(&d) - one, d.app.scrolled),
+        (2.0 * row, 0.0),
+        "all shows"
+    );
+    d.key(Key::Enter);
+    d.frame();
+    assert_eq!(height(&d) - one, 2.0 * row, "no taller than three");
+    assert!(d.app.scrolled > 0.0);
+    assert!(
+        bounds(&d).y1 <= 300.0,
+        "the page follows the caret as the box grows"
+    );
+    d.app.text.clear();
+    d.frame();
+    assert_eq!(height(&d), one);
+    // A composition grows it too, and the page follows that as well.
+    d.ctx.input.preedit = "zhongwen shurufa ".repeat(8);
+    d.frame();
+    d.frame();
+    assert!(height(&d) > one && bounds(&d).y1 <= 300.0);
+}
+
+/// Code in an input whose lines are not wrapped.
+#[derive(Default)]
+struct Source {
+    code: String,
+    across: Option<ScrollMetrics>,
+    down: f32,
+    caret: usize,
+    selected: usize,
+}
+
+impl App for Source {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let area = ui.textarea(&mut self.code).mono().no_wrap().w(200);
+        let area = area.response();
+        self.across = ui.scroll_metrics_x(&area);
+        self.down = ui.scroll_offset(&area);
+        let selection = ui.text_selection(&area);
+        (self.caret, self.selected) = selection.map_or((0, 0), |s| (s.caret, s.range().len()));
+    }
+}
+
+#[test]
+fn unwrapped_lines_scroll_across_with_the_caret() {
+    let code = "x\nlet total = first + second + third + fourth;".to_owned();
+    let source = Source {
+        code,
+        ..Source::default()
+    };
+    let mut d = crate::common::Driver::new(source);
+    d.frame();
+    let offset = |d: &crate::common::Driver<Source>| d.app.across.unwrap().offset;
+    // Tab leaves the caret at the end, selecting nothing, and brings it into view.
+    d.key(Key::Tab);
+    d.frame();
+    assert_eq!(d.app.selected, 0);
+    assert!(offset(&d) > 0.0, "scrolled across");
+    // A short line above shows from its start, not from where the caret is on it.
+    d.key(Key::Up);
+    d.frame();
+    assert_eq!(offset(&d), 0.0);
+}
+
+/// A line too long for its input, above notes that wrap.
+#[derive(Default)]
+struct Narrow {
+    line: String,
+    notes: String,
+    jump: Option<f32>,
+    metrics: [Option<ScrollMetrics>; 2],
+}
+
+impl App for Narrow {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let line = ui.text_input(&mut self.line).autofocus().w(200).response();
+        if let Some(offset) = self.jump.take() {
+            ui.set_scroll_offset(&line, offset);
+        }
+        let notes = ui.textarea(&mut self.notes).w(200).response();
+        self.metrics = [ui.scroll_metrics(&line), ui.scroll_metrics(&notes)];
+    }
+}
+
+fn narrow() -> crate::common::Driver<Narrow> {
+    let line = "a line of text that is longer than its input".to_owned();
+    let app = Narrow {
+        line,
+        ..Narrow::default()
+    };
+    let mut d = crate::common::Driver::new(app);
+    d.frame();
+    d
+}
+
+#[test]
+fn autofocus_and_caret_keys_show_the_caret() {
+    let mut d = narrow();
+    let offset = |d: &crate::common::Driver<Narrow>| d.app.metrics[0].unwrap().offset;
+    let end = offset(&d);
+    assert!(end > 0.0, "autofocus shows the end, where the caret is");
+    d.app.jump = Some(0.0);
+    d.frame();
+    assert_eq!(offset(&d), 0.0);
+    // The caret is already at the end: the key still shows it.
+    d.key(Key::End);
+    d.frame();
+    assert_eq!(offset(&d), end);
+}
+
+#[test]
+fn a_scrolled_line_is_drawn_by_whole_pixels() {
+    let mut d = narrow();
+    let mut drawn_at = |offset: f32| {
+        d.app.jump = Some(offset);
+        d.frame();
+        d.frame();
+        d.r.snapshot().pixels.clone()
+    };
+    // Less than half a pixel apart: drawn by fractions, the characters would move unevenly.
+    assert!(drawn_at(20.0) == drawn_at(20.3));
+}
+
+#[test]
+fn a_composition_scrolls_and_wraps_with_the_text() {
+    let mut d = narrow();
+    let metrics = |d: &crate::common::Driver<Narrow>, i: usize| d.app.metrics[i].unwrap();
+    let before = metrics(&d, 0).extent;
+    d.ctx.input.preedit = "zhongwenshurufa".into();
+    d.frame();
+    d.frame();
+    let line = metrics(&d, 0);
+    assert!(line.extent > before);
+    assert_eq!(line.offset, line.extent - line.viewport, "its end shows");
+    d.ctx.input.preedit.clear();
+    d.key(Key::Tab);
+    let before = metrics(&d, 1).extent;
+    d.ctx.input.preedit = "zhongwen shurufa zhongwen shurufa".into();
+    d.frame();
+    d.frame();
+    assert!(metrics(&d, 1).extent > before, "onto a second line");
+    assert_eq!(d.app.notes, "", "nothing is committed yet");
+}
+
+#[test]
+fn a_text_inputs_scrollbar_drags_and_leaves_the_focus() {
+    let code = vec!["line"; 30].join("\n");
+    let end = code.len();
+    let source = Source {
+        code,
+        ..Source::default()
+    };
+    let mut d = crate::common::Driver::new(source);
+    d.key(Key::Tab);
+    d.frame();
+    let at_end = d.app.down;
+    let area = d.first(cpui::accesskit::Role::MultilineTextInput);
+    let bounds = area.bounds().unwrap();
+    // The thumb, at the bottom of the bar along the right.
+    let (x, y) = (bounds.x1 as f32 - 5.0, bounds.y1 as f32 - 6.0);
+    d.ctx.input.pointer = Some((x, y));
+    d.frame();
+    d.frame();
+    (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+    d.frame();
+    d.ctx.input.pointer = Some((x, y - 30.0));
+    d.frame();
+    (d.ctx.input.down, d.ctx.input.released) = (false, true);
+    d.frame();
+    assert!(d.app.down < at_end, "dragged up");
+    assert_eq!(d.app.caret, end, "the press is the bar's, not the text's");
+    assert!(d.frame().ime, "still focused");
 }

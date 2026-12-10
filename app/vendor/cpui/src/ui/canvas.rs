@@ -5,8 +5,6 @@ use std::ops::Range;
 
 use cpui_render::Rect;
 
-#[allow(deprecated)]
-use super::CustomOptions;
 use super::{Element, Kind, Painter, Response, Ui, Widget};
 use crate::context::ImeTarget;
 use crate::element::Content;
@@ -43,60 +41,14 @@ impl<'a> Ui<'a> {
             keys: KeySet::of(&[]),
             ime: false,
             radius: 0.0,
+            passive: false,
+            decoration: false,
             role: None,
             label: None,
+            aria_description: None,
             value: None,
             range: None,
         }
-    }
-
-    /// Use [`custom_area`](Self::custom_area) instead, with [`opaque`](Element::opaque) and
-    /// [`revision`](Element::revision) in place of `options`.
-    ///
-    /// An area that [`crate::App::paint`] draws directly with a [`cpui_render::Frame`]. `tag` is
-    /// passed back when painting to tell the areas apart. It is redrawn every frame by default.
-    /// With [`CustomOptions::revision`] it is redrawn only when the revision or its position
-    /// changes.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #![allow(deprecated)]
-    /// use cpui::{App, Color, CustomOptions, Frame, Rect, Sizing, Ui};
-    ///
-    /// struct Chart {
-    ///     version: u64,
-    /// }
-    ///
-    /// impl App for Chart {
-    ///     fn ui(&mut self, ui: &mut Ui<'_>) {
-    ///         let options = CustomOptions::new().revision(self.version);
-    ///         ui.custom(0, Sizing::FILL, 120, options);
-    ///     }
-    ///
-    ///     fn paint(&mut self, _tag: u32, frame: &mut Frame<'_>, rect: Rect) {
-    ///         frame.rounded(rect, 6.0, Color::hex(0x2563eb));
-    ///     }
-    /// }
-    /// # cpui::doctest::run(Chart { version: 1 });
-    /// ```
-    #[deprecated(since = "0.1.3", note = "use `custom_area` instead")]
-    #[allow(deprecated)]
-    pub fn custom(
-        &mut self,
-        tag: u32,
-        width: impl Into<Sizing>,
-        height: impl Into<Sizing>,
-        options: CustomOptions,
-    ) -> Response {
-        let mut area = self.custom_area(tag, width, height);
-        if options.opaque {
-            area = area.opaque();
-        }
-        if let Some(revision) = options.revision {
-            area = area.revision(revision);
-        }
-        area.response()
     }
 
     /// An area that [`crate::App::paint`] draws directly with a [`cpui_render::Frame`]. Use it
@@ -104,8 +56,9 @@ impl<'a> Ui<'a> {
     /// when painting to tell the areas apart.
     ///
     /// It is redrawn every frame by default. With a [revision](Element::revision) it is redrawn
-    /// only when the revision or its position changes. Like a canvas, it can also take keyboard
-    /// focus, keys and text: an editor that needs the full drawing API takes its text here.
+    /// only when the revision or its position changes, or something else redraws part of it. Like
+    /// a canvas, it can also take keyboard focus, keys and text: an editor that needs the full
+    /// drawing API takes its text here.
     ///
     /// # Examples
     ///
@@ -160,6 +113,7 @@ pub struct CustomArea {
     /// Takes text through the keyboard and the input method while it has focus.
     ime: bool,
     radius: f32,
+    passive: bool,
 }
 
 impl CustomArea {
@@ -174,6 +128,7 @@ impl CustomArea {
             keys: KeySet::of(&[]),
             ime: false,
             radius: 0.0,
+            passive: false,
         }
     }
 }
@@ -193,8 +148,8 @@ impl Element<'_, '_, CustomArea> {
         self
     }
 
-    /// The content revision: the area is redrawn only when it or the area's position changes.
-    /// Without one, it is redrawn every frame.
+    /// The content revision: the area is redrawn only when it or the area's position changes, or
+    /// something else redraws part of it. Without one, it is redrawn every frame.
     ///
     /// # Examples
     ///
@@ -293,6 +248,22 @@ impl Element<'_, '_, CustomArea> {
         self.spec().radius = radius.px().max(0.0);
         self
     }
+
+    /// Lets the pointer pass through to what is under the area, such as the row or title bar
+    /// it is drawn in: presses and hover go there, and the area reports neither. For art drawn
+    /// behind or inside clickable content. Keyboard focus is unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.custom_area(0, cpui::Sizing::FILL, 40).pointer_events_none();
+    /// # });
+    /// ```
+    pub fn pointer_events_none(mut self) -> Self {
+        self.spec().passive = true;
+        self
+    }
 }
 
 impl Widget for CustomArea {
@@ -310,8 +281,8 @@ impl Widget for CustomArea {
             revision: self.revision,
         };
         let node = ui.leaf(style, (0.0, 0.0), content);
-        ui.ctx.widgets.push((id, node));
-        if self.focusable && !ui.disabled {
+        ui.widget(id, node, self.passive);
+        if self.focusable {
             ui.focus_order(id, node);
         }
         if self.ime && response.focused {
@@ -351,9 +322,13 @@ pub struct Canvas<'u, 'a> {
     /// Takes text through the keyboard and the input method while it has focus.
     ime: bool,
     radius: f32,
+    passive: bool,
+    /// Only shows something; see [`Canvas::decoration`].
+    decoration: bool,
     /// How it is described to assistive technology; not at all unless one of these is set.
     role: Option<accesskit::Role>,
     label: Option<Range<u32>>,
+    aria_description: Option<Range<u32>>,
     value: Option<Range<u32>>,
     range: Option<(f64, f64, f64)>,
 }
@@ -481,6 +456,20 @@ impl Canvas<'_, '_> {
         self
     }
 
+    /// Tells assistive technology more than the name does, without drawing anything.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.canvas(120, 40).aria_label("Sales").aria_description("Up since Monday").paint(|_| {});
+    /// # });
+    /// ```
+    pub fn aria_description(mut self, text: impl Display) -> Self {
+        self.aria_description = Some(self.ui.push_text(text));
+        self
+    }
+
     /// The value assistive technology reads, as text: "3 of 5 stars".
     ///
     /// # Examples
@@ -526,6 +515,35 @@ impl Canvas<'_, '_> {
         self
     }
 
+    /// Lets the pointer pass through to what is under the canvas, such as the row it is drawn
+    /// in: presses and hover go there, and the canvas reports neither. For glyphs, meters and
+    /// art drawn inside or behind clickable content. Keyboard focus is unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Rect;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.row().gap(8).children(|ui| {
+    ///     ui.canvas(8, 8).pointer_events_none().paint(|p| {
+    ///         p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, p.theme().accent);
+    ///     });
+    ///     ui.text("Online");
+    /// });
+    /// # });
+    /// ```
+    pub fn pointer_events_none(mut self) -> Self {
+        self.passive = true;
+        self
+    }
+
+    /// Only shows something, as an icon does: in a widget that takes presses, such as a card
+    /// clicked as a whole, they go to that widget, while it is still hovered for a tooltip.
+    pub(super) fn decoration(mut self) -> Self {
+        self.decoration = true;
+        self
+    }
+
     /// Places the canvas and returns its interaction result. `draw` runs immediately and records
     /// drawing commands with a [`Painter`], which are drawn at the canvas's position after
     /// layout.
@@ -560,11 +578,19 @@ impl Canvas<'_, '_> {
         let size = ui.ctx.full_rect_of(id).map_or((0.0, 0.0), |r| (r.w, r.h));
         let start = ui.ctx.cmds.len() as u32;
         let ctx = &mut *ui.ctx;
-        let (cmds, strings, theme) = (&mut ctx.cmds, &mut ctx.strings, &ctx.theme);
+        let (cmds, strings, paths, replay_path, theme) = (
+            &mut ctx.cmds,
+            &mut ctx.strings,
+            &mut ctx.paths,
+            &mut ctx.replay_path,
+            &ctx.theme,
+        );
         let ime = self.ime && response.focused;
         let mut painter = Painter {
             cmds,
             strings,
+            paths,
+            replay_path,
             renderer: ui.renderer,
             theme,
             size,
@@ -580,8 +606,11 @@ impl Canvas<'_, '_> {
         let style = Style::default().w(self.width).h(self.height).rounded(self.radius);
         let style = style.focus_ring(&theme, response.ring);
         let node = ui.leaf(style, (0.0, 0.0), Content::Drawing { cmds, size });
-        ui.ctx.widgets.push((id, node));
-        if self.focusable && !ui.disabled {
+        match self.decoration {
+            true => ui.decoration(id, node),
+            false => ui.widget(id, node, self.passive),
+        }
+        if self.focusable {
             ui.focus_order(id, node);
         }
         if ime {
@@ -591,6 +620,7 @@ impl Canvas<'_, '_> {
         }
         let described = self.role.is_some()
             || self.label.is_some()
+            || self.aria_description.is_some()
             || self.value.is_some()
             || self.range.is_some();
         if described {
@@ -598,6 +628,7 @@ impl Canvas<'_, '_> {
             let disabled = ui.disabled;
             let access = ui.describe(id, node, role);
             access.label = self.label.unwrap_or(0..0);
+            access.description = self.aria_description.unwrap_or(0..0);
             access.value = self.value.unwrap_or(0..0);
             access.numeric = self.range.map(|(value, min, max)| (value, min, max, None));
             access.disabled = disabled;
@@ -647,6 +678,28 @@ impl<'a> Ime<'a> {
     /// ```
     pub fn text(&self) -> &'a str {
         &self.input.text
+    }
+
+    /// The user pasted with the keyboard this frame, whether or not the clipboard held text,
+    /// which arrives in [`text`](Self::text). Read an image it held with
+    /// [`Ui::clipboard_image`](crate::Ui::clipboard_image).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Sizing;
+    /// # cpui::doctest::show(move |ui| {
+    /// let editor = ui.canvas(Sizing::FILL, 20).ime().paint(|_| {});
+    /// if ui.ime_on(&editor).is_some_and(|ime| ime.pasted())
+    ///     && let Some(image) = ui.clipboard_image()
+    /// {
+    ///     // Insert the image at the caret.
+    /// #   let _ = image;
+    /// }
+    /// # });
+    /// ```
+    pub fn pasted(&self) -> bool {
+        self.input.shortcuts.iter().any(|shortcut| shortcut.pastes())
     }
 
     /// Text the input method is composing, not committed yet: draw it at the caret, usually

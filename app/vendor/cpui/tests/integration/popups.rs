@@ -112,11 +112,121 @@ fn a_press_hides_the_tooltip_until_the_pointer_leaves() {
     assert!(shown(&d), "back once the pointer has left and returned");
 }
 
+#[test]
+fn keyboard_focus_shows_the_tooltip_and_escape_closes_it_before_the_dialog() {
+    #[derive(Default)]
+    struct InDialog {
+        open: bool,
+        opened: bool,
+        focused: bool,
+        at: Option<cpui::Time>,
+    }
+    impl App for InDialog {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if !std::mem::replace(&mut self.opened, true) {
+                ui.open_dialog("d");
+            }
+            ui.dialog("d").title("对话框").children(|ui| {
+                // The keyboard goes to a part of it, not to the widget's own id.
+                let time = ui.time_input(&mut self.at).tooltip("保存到磁盘");
+                self.focused = time.response().focused();
+            });
+            self.open = ui.is_dialog_open("d");
+        }
+    }
+
+    let mut d = Driver::new(InDialog::default());
+    let shown = |d: &Driver<InDialog>| {
+        let nodes = d.ctx.accessibility().nodes;
+        nodes.iter().any(|(_, n)| n.role() == cpui::accesskit::Role::Tooltip)
+    };
+    while !d.app.focused {
+        d.key(Key::Tab);
+    }
+    assert!(shown(&d), "at once, without the pointer");
+    d.key(Key::Escape);
+    assert!(!shown(&d) && d.app.open, "the tooltip closes first");
+    d.key(Key::Escape);
+    assert!(!d.app.open);
+}
+
+#[derive(Default)]
+struct Card {
+    open: bool,
+    name: Rect,
+    inside: Rect,
+}
+
+impl App for Card {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.container(Style::column().p(20)).children(|ui| {
+            let name = ui.button("@ada").link().response();
+            self.name = name.rect();
+            let shown = ui.hover_card(&name).children(|ui| {
+                self.inside = ui.button("关注").response().rect();
+            });
+            self.open = shown.is_some();
+        });
+    }
+}
+
+#[test]
+fn a_hover_card_opens_on_a_rest_and_stays_while_the_pointer_moves_into_it() {
+    let mut d = Driver::new(Card::default());
+    d.hover(rect_center(d.app.name));
+    let out = d.frame();
+    assert!(
+        !d.app.open && out.wake.is_some(),
+        "waits for the pointer to rest"
+    );
+    d.wait(700);
+    d.frame();
+    assert!(d.app.open);
+    // Across the gap between the name and the card, then on the card.
+    d.hover((d.app.name.x + 2.0, d.app.name.bottom() + 1.0));
+    assert!(d.app.open, "a moment to cross the gap");
+    d.hover(rect_center(d.app.inside));
+    d.wait(400);
+    d.frame();
+    assert!(d.app.open, "open while the pointer is on the card");
+    d.hover((590.0, 390.0));
+    d.wait(400);
+    d.frame();
+    assert!(!d.app.open, "closed once the pointer has left both");
+}
+
+#[test]
+fn the_keyboard_opens_a_hover_card_and_escape_closes_it() {
+    let mut d = Driver::new(Card::default());
+    let focused = |d: &Driver<Card>| {
+        let tree = d.ctx.accessibility();
+        let node = tree.nodes.iter().find(|(id, _)| *id == tree.focus);
+        node.and_then(|(_, n)| n.label().map(str::to_owned))
+    };
+    d.key(Key::Tab);
+    assert!(d.app.open, "focusing the trigger opens it at once");
+    d.key(Key::Tab);
+    d.wait(1000);
+    d.frame();
+    assert!(d.app.open, "open while focus is in it");
+    d.key(Key::Escape);
+    assert!(!d.app.open);
+    assert_eq!(
+        focused(&d).as_deref(),
+        Some("@ada"),
+        "focus back on the trigger"
+    );
+    d.wait(1000);
+    d.frame();
+    assert!(!d.app.open, "stays closed while the trigger keeps focus");
+}
+
 #[derive(Default)]
 struct Pop {
     open: bool,
     toggle: Rect,
     inside: Rect,
+    inside_clicks: u32,
 }
 
 impl App for Pop {
@@ -125,7 +235,11 @@ impl App for Pop {
             let r: Response = ui.button("更多").response();
             self.toggle = r.rect();
             let shown = ui.popover(&r).children(|ui| {
-                self.inside = ui.button("面板里的按钮").response().rect();
+                let inside = ui.button("面板里的按钮").response();
+                (self.inside, self.inside_clicks) = (
+                    inside.rect(),
+                    self.inside_clicks + u32::from(inside.clicked()),
+                );
             });
             self.open = shown.is_some();
         });
@@ -133,7 +247,7 @@ impl App for Pop {
 }
 
 #[test]
-fn popovers_close_on_escape_or_outside_press() {
+fn popovers_close_on_escape_or_outside_press_and_fade_out() {
     let mut d = Driver::new(Pop::default());
     d.click(rect_center(d.app.toggle));
     assert!(d.app.open);
@@ -143,8 +257,28 @@ fn popovers_close_on_escape_or_outside_press() {
     assert!(!d.app.open);
     d.click(rect_center(d.app.toggle));
     assert!(d.app.open);
+    // The button in it, drawn as it fades out, then gone.
+    let at = rect_center(d.app.inside);
+    let inside = |d: &Driver<Pop>| {
+        let image = d.r.snapshot();
+        image.pixels[at.1 as usize * image.width as usize + at.0 as usize]
+    };
+    let shown = inside(&d);
     d.key(Key::Escape);
     assert!(!d.app.open);
+    let fading = inside(&d);
+    // A click there while it fades reaches nothing in it.
+    let clicks = d.app.inside_clicks;
+    d.click(at);
+    assert_eq!(d.app.inside_clicks, clicks);
+    for _ in 0..20 {
+        d.frame();
+    }
+    let gone = inside(&d);
+    assert!(
+        shown != fading && fading != gone,
+        "{shown:x} {fading:x} {gone:x}"
+    );
     // A press on the toggle is not outside; its click closes.
     d.click(rect_center(d.app.toggle));
     d.click(rect_center(d.app.toggle));
@@ -412,4 +546,59 @@ fn a_form_in_a_popover_takes_text_and_opens_its_own_popups() {
     d.click((((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
     assert_eq!(d.app.saved.as_deref(), Some("Report"));
     assert!(!d.app.open);
+}
+
+#[test]
+fn a_right_click_on_text_opens_its_edit_menu_unless_the_app_gives_one() {
+    use crate::common::{Driver, center};
+    use cpui::accesskit::Role;
+
+    struct Notes {
+        body: String,
+        title: String,
+    }
+    impl App for Notes {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let list = ui.list(1).h(40).show(|ui, _| {
+                ui.text_input(&mut self.body);
+            });
+            ui.context_menu(&list).children(|ui| ui.menu_item("List").clicked());
+            let title = ui.text_input(&mut self.title).response();
+            ui.context_menu(&title).children(|ui| ui.menu_item("Rename").clicked());
+            ui.text("From a label").selectable();
+        }
+    }
+
+    let mut d = Driver::new(Notes {
+        body: "hello world".into(),
+        title: "Draft".into(),
+    });
+    let menu = |d: &mut Driver<Notes>, node: cpui::accesskit::Node| {
+        (d.ctx.input.pointer, d.ctx.input.secondary) = (Some(center(&node)), true);
+        d.frame();
+        let items = d.nodes().into_iter().filter(|(_, n)| n.role() == Role::MenuItem);
+        items.map(|(_, n)| n.label().unwrap_or_default().to_owned()).collect::<Vec<_>>()
+    };
+    let choose = |d: &mut Driver<Notes>, item: &str| {
+        let node = d.node(Role::MenuItem, item);
+        d.click_at(center(&node)).clipboard
+    };
+    let body = d.first(Role::TextInput);
+    let edit = ["Cut", "Copy", "Paste", "Select All"];
+    assert_eq!(menu(&mut d, body.clone()), edit, "not the list's around it");
+    choose(&mut d, "Select All");
+    menu(&mut d, body);
+    assert_eq!(choose(&mut d, "Cut").as_deref(), Some("hello world"));
+    assert_eq!(d.app.body, "");
+
+    let title = d.last(Role::TextInput);
+    assert_eq!(menu(&mut d, title), ["Rename"], "the app's own");
+    d.key(Key::Escape);
+
+    let nodes = d.nodes().into_iter();
+    let label = nodes.map(|(_, n)| n).find(|n| n.value() == Some("From a label")).unwrap();
+    assert_eq!(menu(&mut d, label.clone()), ["Copy", "Select All"]);
+    choose(&mut d, "Select All");
+    menu(&mut d, label);
+    assert_eq!(choose(&mut d, "Copy").as_deref(), Some("From a label"));
 }

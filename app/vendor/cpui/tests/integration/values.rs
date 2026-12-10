@@ -1,8 +1,8 @@
-//! Value widgets with odd ranges and large integers, change reporting, and shrunken tables.
+//! Value widgets with odd ranges and large integers, and change reporting.
 
 use crate::common::{Driver, center};
 use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
-use cpui::{App, Key, TableColumn, Ui};
+use cpui::{App, Key, Ui};
 
 struct Numbers<N> {
     value: N,
@@ -190,39 +190,4 @@ fn holding_a_float_slider_still_reports_no_change() {
         d.frame();
     }
     assert_eq!(d.app.changes, 1, "holding still is not a change");
-}
-
-#[test]
-fn table_keys_start_from_the_last_row_when_the_selection_no_longer_exists() {
-    struct Filtered {
-        rows: usize,
-        selected: Option<usize>,
-        activated: Option<usize>,
-    }
-    impl App for Filtered {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
-            let columns = [TableColumn::new("Name")];
-            let table = ui.table(&columns, self.rows).selected(&mut self.selected);
-            let table = table.show(|row, i| {
-                row.text(i);
-            });
-            self.activated = self.activated.or(table.activated());
-        }
-    }
-    let app = Filtered {
-        rows: 10,
-        selected: Some(8),
-        activated: None,
-    };
-    let mut d = Driver::with_size(app, 320.0, 300.0);
-    let b = d.first(Role::Table).bounds().unwrap();
-    d.click_at(((b.x0 + 20.0) as f32, (b.y0 + 50.0) as f32));
-    d.app.selected = Some(8);
-    d.app.rows = 3;
-    d.frame();
-    // The selected row 8 is gone.
-    d.key(Key::Enter);
-    assert_eq!(d.app.activated, None);
-    d.key(Key::Up);
-    assert_eq!(d.app.selected, Some(1), "one row up from the last row (2)");
 }

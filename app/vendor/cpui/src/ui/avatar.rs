@@ -189,48 +189,24 @@ impl Display for Initials {
     }
 }
 
-/// `source` as a `side` × `side` circle: its middle square scaled down, and clear outside the
-/// circle with a soft edge. Pictures are drawn without smoothing, so this is made at the size
-/// it is shown.
+/// `source` as a `side` × `side` circle: its middle square scaled to the size it is shown, and
+/// clear outside the circle with a soft edge.
 fn circle(source: &Bitmap, side: u32) -> Option<Bitmap> {
     let (width, height) = source.size();
     if width == 0 || height == 0 || side == 0 {
         return None;
     }
-    let rgba = source.rgba();
     let crop = width.min(height);
     let (left, top) = ((width - crop) / 2, (height - crop) / 2);
-    let step = crop as f32 / side as f32;
+    let mut rgba = source.scaled((left, top, crop, crop), (side, side)).rgba().to_vec();
     let radius = side as f32 / 2.0;
-    // The source pixels under pixel `at` of a row or column.
-    let span = |at: u32| {
-        let from = (at as f32 * step) as u32;
-        let to = (((at + 1) as f32 * step).ceil() as u32).clamp(from + 1, crop);
-        from.min(crop - 1)..to
-    };
-    let mut out = Vec::with_capacity((side * side * 4) as usize);
-    for y in 0..side {
-        let rows = span(y);
-        for x in 0..side {
-            // The source pixels under this one, averaged.
-            let (mut sum, mut count) = ([0u32; 4], 0u32);
-            for sy in rows.clone() {
-                for sx in span(x) {
-                    let at = (((top + sy) * width + left + sx) * 4) as usize;
-                    for (total, &byte) in sum.iter_mut().zip(&rgba[at..at + 4]) {
-                        *total += u32::from(byte);
-                    }
-                    count += 1;
-                }
-            }
-            let (dx, dy) = (x as f32 + 0.5 - radius, y as f32 + 0.5 - radius);
-            let inside = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-            let pixel = sum.map(|total| total / count.max(1));
-            out.extend([pixel[0] as u8, pixel[1] as u8, pixel[2] as u8]);
-            out.push((pixel[3] as f32 * inside) as u8);
-        }
+    for (at, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((at as u32 % side) as f32, (at as u32 / side) as f32);
+        let (dx, dy) = (x + 0.5 - radius, y + 0.5 - radius);
+        let inside = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+        pixel[3] = (f32::from(pixel[3]) * inside) as u8;
     }
-    Bitmap::from_rgba(side, side, out)
+    Bitmap::from_rgba(side, side, rgba)
 }
 
 /// A circle `size` across, its content centered.
@@ -259,21 +235,19 @@ impl Widget for Avatar<'_> {
             None => disc(size),
         };
         let node = ui.open(outer, Content::Box);
-        ui.ctx.widgets.push((id, node));
+        ui.decoration(id, node);
         let picture = self.image.and_then(|source| {
             let side = (size * ui.renderer.scale()).round().max(1.0) as u32;
-            // Made once for this picture at this size. Keeping the source keeps its address,
-            // which tells pictures apart, from being reused by another.
-            type Kept = Option<(Bitmap, u32, Bitmap)>;
+            // Made once for this picture at this size.
+            type Kept = Option<(u64, u32, Bitmap)>;
             ui.local_mut(
                 (id, "avatar"),
                 || None,
                 |kept: &mut Kept| {
-                    let stale = |(of, at, _): &(Bitmap, u32, Bitmap)| {
-                        of.key() != source.key() || *at != side
-                    };
+                    let stale =
+                        |&(of, at, _): &(u64, u32, Bitmap)| of != source.key() || at != side;
                     if kept.as_ref().is_none_or(stale) {
-                        *kept = circle(source, side).map(|round| (source.clone(), side, round));
+                        *kept = circle(source, side).map(|round| (source.key(), side, round));
                     }
                     kept.as_ref().map(|(_, _, round)| round.clone())
                 },
@@ -288,7 +262,7 @@ impl Widget for Avatar<'_> {
                 ui.open(inner.bg(t.muted), Content::Box);
                 let name = &ui.ctx.strings[self.name.start as usize..self.name.end as usize];
                 let letters = Initials(initials(name));
-                let text = ui.text(letters).text_size(size * 0.4).font_medium();
+                let text = ui.widget_text(letters).text_px(size * 0.4).font_medium();
                 text.text_color(t.muted_foreground);
                 ui.ctx.tree.close();
             }
@@ -370,7 +344,7 @@ impl<'a> AvatarGroup<'_, 'a> {
             let size = group.size;
             ui.open(disc(size + 2.0 * RING).bg(t.background), Content::Box);
             ui.open(disc(size).bg(t.muted), Content::Box);
-            let text = ui.text(format_args!("+{rest}")).text_size(size * 0.36).font_medium();
+            let text = ui.widget_text(format_args!("+{rest}")).text_px(size * 0.36).font_medium();
             text.text_color(t.muted_foreground);
             ui.ctx.tree.close();
             ui.ctx.tree.close();

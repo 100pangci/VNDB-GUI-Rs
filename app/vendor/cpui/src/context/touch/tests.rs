@@ -1,4 +1,4 @@
-use cpui_render::Rect;
+use cpui_render::{Color, Rect};
 
 use crate::app::App;
 use crate::context::Context;
@@ -15,14 +15,23 @@ struct Page {
     label: Rect,
     input: Rect,
     menu_opened: bool,
+    /// Builds the text under this theme.
+    theme: Option<Theme>,
 }
 
 impl App for Page {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        let (_, row): ((), Response) = ui.column().p(40).gap(40).children_with_response(|ui| {
-            self.label = ui.text(TEXT).selectable().response().rect();
-            self.input = ui.text_input(&mut self.value).w(300).response().rect();
-        });
+        let theme = self.theme;
+        let mut texts = |ui: &mut Ui<'_>| {
+            ui.column().p(40).gap(40).children_with_response(|ui| {
+                self.label = ui.text(TEXT).selectable().response().rect();
+                self.input = ui.text_input(&mut self.value).w(300).response().rect();
+            })
+        };
+        let (_, row): ((), Response) = match theme {
+            Some(theme) => ui.with_theme(theme, texts),
+            None => texts(ui),
+        };
         self.menu_opened |=
             ui.context_menu(&row).children(|ui| ui.menu_item("Menu").clicked()).is_some();
     }
@@ -272,4 +281,21 @@ fn the_caret_handle_stays_with_the_caret_where_directions_meet() {
         "handle at {x}, caret at {}",
         caret.x
     );
+}
+
+#[test]
+fn touch_handles_take_the_theme_of_the_selected_text() {
+    for input in [false, true] {
+        let mut d = Driver::new();
+        d.app.theme = Some(Theme::light().with_accent(Color::hex(0x16a34a)));
+        d.frames();
+        let r = if input { d.app.input } else { d.app.label };
+        d.long_press((r.x + 14.0, r.y + r.h / 2.0));
+        let handle = d.ctx.full_rect_of(d.ctx.touch.handles[0].unwrap()).unwrap();
+        // The middle of the knob, above the stem.
+        let (x, y) = ((handle.x + handle.w / 2.0) as u32, (handle.y + 6.0) as u32);
+        let image = d.target.snapshot();
+        let knob = image.pixels[(y * image.width + x) as usize] & 0x00ff_ffff;
+        assert_eq!(knob, 0x16a34a, "in the input: {input}");
+    }
 }

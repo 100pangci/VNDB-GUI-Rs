@@ -35,6 +35,7 @@ fn a_range_measures_as_its_runs_with_their_padding() {
         fonts: &fonts,
         runs: &runs,
         base: 0,
+        font: Font::ui(SIZE),
     };
     let m = |s: &str| fonts.measure(Font::ui(SIZE), s);
     let whole = widths.width(text, 0..text.len());
@@ -59,6 +60,7 @@ fn a_tag_keeps_its_words_together_and_breaks_beside() {
         fonts: &fonts,
         runs: &runs,
         base: 0,
+        font: Font::ui(SIZE),
     };
     assert!(!widths.glued(4) && widths.glued(9) && !widths.glued(17));
     let tag = widths_of(&fonts, &runs, text, 4..17);
@@ -74,6 +76,7 @@ fn widths_of(fonts: &FontSystem, runs: &[Run], text: &str, range: std::ops::Rang
         fonts,
         runs,
         base: 0,
+        font: Font::ui(SIZE),
     };
     widths.width(text, range)
 }
@@ -149,4 +152,17 @@ fn padding_goes_on_the_outer_sides_of_a_run() {
     line.lay_out((6, 8), Direction::Ltr, 1, &mut order, &mut pieces);
     let pads: Vec<_> = pieces.iter().map(|p| p.pads).collect();
     assert_eq!(pads, [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0)]);
+}
+
+#[test]
+fn a_tab_reaches_its_stop_from_the_start_of_the_line_across_runs() {
+    let fonts = fonts();
+    let text = "ii\tc";
+    let runs = runs(text, &[(1, RunKind::Text, 0.0), (4, RunKind::Link, 0.0)]);
+    let stop = 4.0 * fonts.measure(Font::ui(SIZE), "0");
+    // The second run starts after the first "i", yet its tab ends where one of the whole line would.
+    let pieces = lay_out(&fonts, text, &runs, Direction::Ltr);
+    assert_eq!(pieces.last().unwrap().x, stop);
+    let whole = widths_of(&fonts, &runs, text, 0..text.len());
+    assert_eq!(whole, stop + fonts.measure(Font::ui(SIZE), "c"));
 }

@@ -14,11 +14,12 @@ mod collapsible;
 mod color_picker;
 mod combobox;
 mod container;
+pub(crate) mod drag;
 mod feedback;
 mod form;
 mod icon;
 mod image;
-mod list;
+pub(crate) mod list;
 mod menu;
 mod menu_bar;
 mod number;
@@ -26,9 +27,11 @@ mod painter;
 mod popup;
 mod popup_button;
 mod radio;
+mod reorderable;
 mod resizable;
 mod rich_text;
 mod scroll;
+mod segmented;
 mod select;
 mod sidebar;
 mod slider;
@@ -36,7 +39,9 @@ mod switch;
 mod table;
 mod tabs;
 mod text;
-mod text_input;
+pub(crate) mod text_input;
+mod text_menu;
+mod time_input;
 pub(crate) mod toast;
 mod toggle;
 mod toggle_group;
@@ -54,24 +59,30 @@ pub use collapsible::Collapsible;
 pub use color_picker::ColorPicker;
 pub use combobox::Combobox;
 pub use container::Container;
+pub use drag::DropTarget;
 pub use feedback::{Alert, Badge, Empty, Kbd, Spinner, Tone};
 pub use form::{Field, Form};
 pub(crate) use icon::Shapes;
-pub use icon::{Icon, IconCategory, IconName};
-#[cfg(any(feature = "png", feature = "jpeg"))]
+pub use icon::{Icon, IconCategory, IconName, IconSource};
 pub use image::ImageError;
+#[cfg(windows)]
+pub(crate) use image::png_rgba;
 pub use image::{Bitmap, Image};
-pub use list::List;
-pub use menu::MenuItem;
+pub use list::{KeyedList, List};
+pub use menu::{MenuItem, Submenu};
 pub use menu_bar::{Menu, MenuBar};
 pub use number::{Num, NumberInput};
-#[allow(deprecated)]
-pub use painter::CustomOptions;
 pub use painter::Painter;
-pub use popup::{AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, Popover, Sheet};
+pub use popup::{
+    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popover, Sheet,
+};
 pub use radio::Radio;
+pub use reorderable::Reorderable;
 pub use resizable::{Resizable, ResizableSecond};
 pub use rich_text::{RichText, RichTextUi, TextRun};
+use scroll::ScrollSetup;
+pub use scroll::{ScrollMetrics, Scrollbar};
+pub use segmented::{Segmented, SegmentedItem, SegmentedUi};
 pub use select::Select;
 pub use sidebar::SidebarItem;
 pub use slider::{Progress, RangeSlider, Slider};
@@ -79,7 +90,9 @@ pub use switch::Switch;
 pub use table::{Sort, SortDirection, Table, TableColumn, TableResponse, TableRow};
 pub use tabs::Tabs;
 pub use text::Text;
-pub use text_input::{TextEditCommand, TextInput};
+pub use text_input::{TextInput, TextSelection};
+pub(crate) use text_menu::TextMenu;
+pub use time_input::TimeInput;
 pub use toast::{Toast, ToastPosition};
 pub use toggle::Toggle;
 pub use toggle_group::{ToggleGroup, ToggleGroupUi, ToggleItem};
@@ -89,21 +102,25 @@ pub use widget::{Element, Response, Widget};
 use std::fmt::{Display, Write as _};
 use std::hash::Hash;
 use std::ops::Range;
+use std::time::Duration;
 
-use cpui_render::{Color, Font, FontSystem, Rect, Renderer};
+use cpui_render::{Color, Font, FontSystem, Rect, Renderer, TextAntialias};
 
 use accesskit::Role;
 
 use crate::access::Access;
-use crate::app::{Appearance, Waker};
-use crate::context::Context;
+use crate::app::{Appearance, TextScale, Waker};
+use crate::clipboard::ClipboardImage;
+use crate::context::{Context, ThemeScope};
 use crate::element::Content;
 use crate::id::Id;
-use crate::input::{CursorIcon, Key, KeySet, Shortcut};
+use crate::input::{CursorIcon, Key, KeyCode, KeySet, Shortcut};
 use crate::layout::{NONE, Place};
 use crate::motion::Motion;
+use crate::paint::Ink;
 use crate::style::{Align, Sizing, Style};
 use crate::theme::Theme;
+use crate::wrap::LineBox;
 
 /// Widget kinds, part of derived ids.
 #[derive(Debug, Clone, Copy)]
@@ -184,8 +201,12 @@ pub(crate) struct TextSpec {
     font: Font,
     color: Color,
     wrap: bool,
+    /// Wraps to at most this many lines.
+    line_clamp: Option<u32>,
     /// Unwrapped text may shrink and be truncated.
     shrink: bool,
+    /// Height of each line; `None` for the font's own.
+    line_height: Option<f32>,
     align: Align,
     width: Sizing,
 }
@@ -222,6 +243,9 @@ pub struct Ui<'a> {
     invalid: bool,
     text_color: Option<Color>,
     text_size: Option<f32>,
+    line_height: Option<f32>,
+    /// Digits of one width in text inside.
+    tabular_nums: bool,
     /// Form label column: last frame's width and this frame's widest so far.
     form: Option<(f32, f32)>,
     /// The popover being built, by trigger id.
@@ -236,6 +260,7 @@ pub struct Ui<'a> {
     menu_icons: (bool, bool),
     pub(crate) in_modal: bool,
     menu_bar: Option<menu_bar::BarScope>,
+    menu: Option<menu::MenuScope>,
 }
 
 impl<'a> Ui<'a> {
@@ -250,6 +275,8 @@ impl<'a> Ui<'a> {
             invalid: false,
             text_color: None,
             text_size: None,
+            line_height: None,
+            tabular_nums: false,
             form: None,
             popover: None,
             tooltip_pending: false,
@@ -258,10 +285,14 @@ impl<'a> Ui<'a> {
             menu_icons: (false, false),
             in_modal: false,
             menu_bar: None,
+            menu: None,
         }
     }
 
-    /// Returns the current theme. Read it before a setting chain, which borrows `ui`.
+    /// Returns the current theme, scoped within [`Ui::with_theme`]. Read it before a setting chain,
+    /// which borrows `ui`. Its sizes include the window's text size
+    /// ([`TextScale`](crate::TextScale)), so a custom control sized from them matches the built-in
+    /// ones.
     ///
     /// # Examples
     ///
@@ -275,6 +306,52 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn theme(&self) -> Theme {
         self.ctx.theme
+    }
+
+    /// Builds and paints what `f` adds with `theme`, while the rest of the window keeps the app's
+    /// theme, which does not change. Derived from [`Ui::theme`], it follows appearance changes
+    /// and theme transitions.
+    ///
+    /// `theme` is shown at the window's text size, as [`Theme::with_text_scale`] scales it. Sizes
+    /// set with its methods, such as [`Theme::with_font_size`], follow the text size; sizes set as
+    /// fields are taken as they are at the theme's [`text_scale`](Theme::text_scale).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut query = String::new();
+    /// # cpui::doctest::show(move |ui| {
+    /// // Lower controls and smaller text, at the window's text size.
+    /// let compact = ui.theme().compact().with_font_size(12);
+    /// ui.with_theme(compact, |ui| {
+    ///     ui.text_input(&mut query).placeholder("Search");
+    /// });
+    /// # });
+    /// ```
+    pub fn with_theme<R>(&mut self, theme: Theme, f: impl FnOnce(&mut Ui<'a>) -> R) -> R {
+        let ctx = &mut *self.ctx;
+        let theme = theme.with_text_scale(ctx.text_scale_now());
+        let start = ctx.tree.nodes.len() as u32;
+        let scope = ctx.theme_scopes.len();
+        ctx.theme_scopes.push(ThemeScope {
+            nodes: start..start,
+            theme,
+            ink: Ink::of(&theme),
+        });
+        let outer = std::mem::replace(&mut ctx.theme, theme);
+        let outermost = ctx.app_theme.is_none();
+        if outermost {
+            ctx.app_theme = Some(outer);
+        }
+        let result = f(self);
+        let ctx = &mut *self.ctx;
+        ctx.theme_scopes[scope].nodes.end = ctx.tree.nodes.len() as u32;
+        // The app's theme may have been set within.
+        ctx.theme = match outermost {
+            true => ctx.app_theme.take().unwrap_or(outer),
+            false => outer,
+        };
+        result
     }
 
     /// Sets both light and dark themes to `theme`, effective immediately.
@@ -336,6 +413,52 @@ impl<'a> Ui<'a> {
         self.ctx.set_appearance(appearance);
     }
 
+    /// Sets the text size of every window, effective immediately: the system's, as by default, or
+    /// a fixed scale.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::TextScale;
+    /// # let mut scale = TextScale::System;
+    /// # cpui::doctest::show(move |ui| {
+    /// let options = [
+    ///     (TextScale::System, "System"),
+    ///     (TextScale::Fixed(1.0), "Default"),
+    ///     (TextScale::Fixed(1.25), "Large"),
+    /// ];
+    /// if ui.select(&mut scale, &options).changed() {
+    ///     ui.set_text_scale(scale);
+    /// }
+    /// # });
+    /// ```
+    pub fn set_text_scale(&mut self, scale: TextScale) {
+        self.ctx.set_text_scale(scale);
+    }
+
+    /// Sets how this window's text is antialiased, effective immediately. It follows the system
+    /// until this is called.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{SubpixelOrder, TextAntialias};
+    /// # let mut antialias = TextAntialias::System;
+    /// # cpui::doctest::show(move |ui| {
+    /// let options = [
+    ///     (TextAntialias::System, "System"),
+    ///     (TextAntialias::Grayscale, "Grayscale"),
+    ///     (TextAntialias::Subpixel(SubpixelOrder::Rgb), "Subpixel"),
+    /// ];
+    /// if ui.select(&mut antialias, &options).changed() {
+    ///     ui.set_text_antialias(antialias);
+    /// }
+    /// # });
+    /// ```
+    pub fn set_text_antialias(&mut self, antialias: TextAntialias) {
+        self.ctx.set_text_antialias(antialias);
+    }
+
     /// Returns the framework's own text ([`Locale`](crate::Locale)).
     ///
     /// # Examples
@@ -365,6 +488,38 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn set_locale(&mut self, locale: crate::Locale) {
         self.ctx.set_locale(locale);
+    }
+
+    /// Returns the interface zoom factor (1.0 for none).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.text(format_args!("Zoom: {:.0}%", ui.zoom() * 100.0));
+    /// # });
+    /// ```
+    pub fn zoom(&self) -> f32 {
+        self.ctx.zoom
+    }
+
+    /// Sets the interface zoom factor (1.0 for none) in every window, effective immediately.
+    ///
+    /// Scales everything drawn while keeping physical window size unchanged, so logical layout
+    /// size shrinks or grows and glyphs re-rasterize sharply. From 0.5 to 3, as the text size is,
+    /// and 1 when not finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.button("Zoom In").clicked() {
+    ///     ui.set_zoom((ui.zoom() + 0.1).min(2.0));
+    /// }
+    /// # });
+    /// ```
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.ctx.set_zoom(zoom);
     }
 
     /// Switches the installed [translations](crate::i18n::Translations) to the language that
@@ -413,6 +568,9 @@ impl<'a> Ui<'a> {
 
     /// Makes the widget behind `response` handle touch drags instead of scrolling.
     ///
+    /// Its press arrives as a finger touches down. Other widgets are pressed when the finger
+    /// lifts as a tap, so that a finger scrolling from them never presses them.
+    ///
     /// # Examples
     ///
     /// ```
@@ -449,6 +607,36 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn focus(&mut self, response: &Response) {
         self.ctx.request_widget_focus(response.id);
+    }
+
+    /// Takes the keyboard focus from the widget that has it, for an app that reads the keys and
+    /// text itself with [`Self::input`], as for an editor drawn outside the widgets.
+    ///
+    /// A focus request still waiting for a modal dialog is dropped, and the input method closes.
+    /// The widget keeps its text, caret and selection. An open menu, or a select's list, keeps
+    /// the keyboard while one of its items has it.
+    ///
+    /// Widgets can still be focused: a press, `autofocus`, Tab, assistive technology or a closing
+    /// dialog does so, so call it every frame while the app has the keyboard.
+    ///
+    /// No input method composes without a focused widget. An editor that needs composition draws
+    /// on a [canvas](Self::canvas) that takes text, and is focused with [`Self::focus`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let (mut query, editing, mut document) = (String::new(), true, String::new());
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.text_input(&mut query).placeholder("Search");
+    /// // While the app's own editor has the keyboard.
+    /// if editing {
+    ///     ui.clear_focus();
+    ///     document.push_str(&ui.input().text);
+    /// }
+    /// # });
+    /// ```
+    pub fn clear_focus(&mut self) {
+        self.ctx.clear_focus();
     }
 
     /// Scrolls the enclosing scroll areas just enough to show the widget of `response`, this or
@@ -494,11 +682,33 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn copy_text(&mut self, text: impl Display) {
-        self.ctx.clipboard = Some(text.to_string());
+        (self.ctx.clipboard, self.ctx.clipboard_image) = (Some(text.to_string()), None);
+    }
+
+    /// Writes `image` to the clipboard after this frame, as PNG and in the form the system keeps
+    /// images in, for pasting into other programs. Images are written on Windows, macOS, iOS and
+    /// Linux (the X11 clipboard); Android and the web keep the clipboard as it is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let chart: Vec<u8> = Vec::new();
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.button("Copy chart").clicked()
+    ///     && let Some(image) = cpui::ClipboardImage::from_png(chart.clone())
+    /// {
+    ///     ui.copy_image(image);
+    /// }
+    /// # });
+    /// ```
+    pub fn copy_image(&mut self, image: ClipboardImage) {
+        (self.ctx.clipboard, self.ctx.clipboard_image) = (None, Some(image));
+        self.ctx.write_image = Some(crate::platform::set_clipboard_image);
     }
 
     /// Reads the clipboard's text (the X11 clipboard on Linux), `None` if it holds none. Text
-    /// copied earlier in this frame is returned, though it is written only after the frame.
+    /// copied earlier in this frame is returned, though it is written only after the frame, and
+    /// an image copied then leaves none.
     ///
     /// Read it when the user asks, such as from a Paste button, not every frame: the system can
     /// take a moment to answer, up to half a second on Linux, and iOS asks the user for permission
@@ -518,83 +728,66 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn clipboard_text(&self) -> Option<String> {
-        (self.ctx.clipboard.clone()).or_else(crate::platform::clipboard_text)
+        match (&self.ctx.clipboard, &self.ctx.clipboard_image) {
+            (Some(text), _) => Some(text.clone()),
+            (None, Some(_)) => None,
+            (None, None) => crate::platform::clipboard_text(),
+        }
     }
 
-    /// The byte range of a text input's selection, `None` if nothing is selected.
-    ///
-    /// The range is from the input's last frame. It is empty in the frame the input first
-    /// appears, and after the text was changed from outside.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # let mut query = String::new();
-    /// # cpui::doctest::show(move |ui| {
-    /// let search = ui.text_input(&mut query).response();
-    /// if let Some(range) = ui.text_input_selection(&search) {
-    ///     let _ = &query[range];
-    /// }
-    /// # });
-    /// ```
+    /// The nonempty byte range of a text input's selection.
     pub fn text_input_selection(&self, response: &Response) -> Option<Range<usize>> {
-        let (cursor, _, _) = *self.ctx.carets.get(&response.id)?;
-        let range = cursor.selection();
+        let range = self.text_selection(response)?.range();
         (!range.is_empty()).then_some(range)
     }
 
-    /// Runs an editing command on a text input, such as the Cut, Copy or Paste of a context
-    /// menu. The command applies in this frame's build passes, and a change of the text is
-    /// reported by the input's [`changed`](Response::changed).
-    ///
-    /// It runs through the input's own editing: a password is not copied, a read-only input is
-    /// not cut or pasted into, and a single-line input turns line breaks of pasted text into
-    /// spaces. Commands other than SelectAll act on the selection; the input should hold the
-    /// focus, as a click on its context menu gives it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use cpui::TextEditCommand;
-    /// # let mut text = String::from("Copy me");
-    /// # cpui::doctest::show(move |ui| {
-    /// let field = ui.text_input(&mut text).response();
-    /// if ui.button("Select all").clicked() {
-    ///     ui.edit_text_input(&field, TextEditCommand::SelectAll);
-    /// }
-    /// # });
-    /// ```
-    pub fn edit_text_input(&mut self, response: &Response, command: TextEditCommand) {
-        self.ctx.text_command = Some((response.id, command));
-        // The input may already be declared this pass: build again to run the command.
+    /// Schedules an editing command for a text input this frame.
+    /// The upstream editor enforces password, read-only and selection restrictions.
+    pub fn edit_text_input(&mut self, response: &Response, command: crate::TextEditCommand) {
+        self.ctx.edit_command = Some((response.id, command));
         self.ctx.settle = true;
     }
 
-    /// The text selected in a label, `None` if nothing is selected.
+    /// The text selected in a label, if any.
+    pub fn selected_label_text(&self) -> Option<String> {
+        let (id, cursor) = self.ctx.text_selection?;
+        let node = self.ctx.selectables.iter()
+            .find(|(selectable, _)| *selectable == id)
+            .map(|&(_, node)| node)?;
+        let text = self.ctx.text_of_node(node);
+        let selected = text.get(cursor.selection())?;
+        (!selected.is_empty()).then(|| selected.to_owned())
+    }
+
+    /// Reads the clipboard's image as PNG, such as a screenshot or an image copied in a browser;
+    /// `None` if it holds none. An image [copied](Self::copy_image) earlier in this frame is
+    /// returned, and text copied then leaves none.
+    ///
+    /// Read it when the user pastes, as [`Response::pasted`] reports for a text input, or asks,
+    /// not every frame: the image may be converted to PNG first. Images are read on Windows,
+    /// macOS, iOS and Linux (the X11 clipboard); Android and the web give `None`. iOS asks the
+    /// user for permission when the image comes from another app.
     ///
     /// # Examples
     ///
     /// ```
+    /// # let mut message = String::new();
     /// # cpui::doctest::show(move |ui| {
-    /// let text = ui.text("Select some of this").selectable().response();
-    /// ui.context_menu(&text).children(|ui| {
-    ///     if ui.menu_item("Copy").clicked()
-    ///         && let Some(selected) = ui.selected_label_text()
-    ///     {
-    ///         ui.copy_text(selected);
-    ///     }
-    /// });
+    /// let input = ui.textarea(&mut message).response();
+    /// if input.pasted()
+    ///     && let Some(image) = ui.clipboard_image()
+    /// {
+    ///     // Upload `image.png()`, then link it in the message.
+    /// #   let _ = image;
+    /// }
     /// # });
     /// ```
-    pub fn selected_label_text(&self) -> Option<String> {
-        let (id, cursor) = self.ctx.text_selection?;
-        let node = (self.ctx.selectables)
-            .iter()
-            .find(|(selectable, _)| *selectable == id)
-            .map(|&(_, node)| node)?;
-        let range = cursor.selection();
-        let text = self.ctx.text_of_node(node);
-        (!range.is_empty()).then(|| text[range].to_owned())
+    pub fn clipboard_image(&self) -> Option<ClipboardImage> {
+        match (&self.ctx.clipboard_image, &self.ctx.clipboard) {
+            (Some(image), _) => Some(image.clone()),
+            (None, Some(_)) => None,
+            (None, None) => crate::platform::clipboard_image(),
+        }
     }
 
     /// Sets the pointer shape. Call it every frame that needs it.
@@ -632,7 +825,8 @@ impl<'a> Ui<'a> {
         self.ctx.waker.clone()
     }
 
-    /// Closes all windows and returns from [`run`](crate::run).
+    /// Closes all windows and returns from [`run`](crate::run) or
+    /// [`run_in_background`](crate::run_in_background).
     ///
     /// # Examples
     ///
@@ -815,6 +1009,30 @@ impl<'a> Ui<'a> {
         self.ctx.repaint = true;
     }
 
+    /// Draws a frame once `delay` has passed, and none before it unless something else changes:
+    /// for a clock, a countdown, or a time such as "5 min ago". The earliest of a frame's
+    /// requests wins.
+    ///
+    /// The delay counts from this frame, and a later frame that asks again counts from itself: code
+    /// in `ui` that asks every frame draws one frame each `delay` while nothing else changes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # let start = std::time::Instant::now();
+    /// # cpui::doctest::show(move |ui| {
+    /// let seconds = start.elapsed().as_secs();
+    /// ui.text(format_args!("Running for {seconds} s"));
+    /// ui.request_repaint_after(Duration::from_secs(1));
+    /// # });
+    /// ```
+    pub fn request_repaint_after(&mut self, delay: Duration) {
+        if let Some(at) = self.ctx.now().checked_add(delay) {
+            self.ctx.wake_at(at);
+        }
+    }
+
     /// Identifies the widgets in `f` by `key`.
     ///
     /// Keeps focus, caret and scroll with list items. Keys are unique per parent (debug-checked).
@@ -880,10 +1098,18 @@ impl<'a> Ui<'a> {
         let inherited = (
             self.text_color.take(),
             self.text_size.take(),
+            self.line_height.take(),
+            std::mem::take(&mut self.tabular_nums),
             std::mem::take(&mut self.single_line),
         );
         let result = self.nested(id, f);
-        (self.text_color, self.text_size, self.single_line) = inherited;
+        (
+            self.text_color,
+            self.text_size,
+            self.line_height,
+            self.tabular_nums,
+            self.single_line,
+        ) = inherited;
         self.ctx.tree.close();
         (result, id, node)
     }
@@ -909,7 +1135,9 @@ impl<'a> Ui<'a> {
             padding: Default::default(),
             ..style
         };
-        self.float_layer(place, panel, true, |ui| ui.scroll_area(body, f))
+        self.float_layer(place, panel, true, |ui| {
+            ui.scroll_area(body, false, ScrollSetup::default(), f)
+        })
     }
 
     /// Returns the content width of the current container, to choose a layout by available space.
@@ -970,13 +1198,31 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn separator(&mut self) {
+        self.rule(Style::default().w_fill().h(1));
+    }
+
+    /// A line down a row, as tall as the row, between groups of buttons in a toolbar.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.row().children(|ui| {
+    ///     ui.button("Undo");
+    ///     ui.button("Redo");
+    ///     ui.vertical_separator();
+    ///     ui.button("Find");
+    /// });
+    /// # });
+    /// ```
+    pub fn vertical_separator(&mut self) {
+        self.rule(Style::default().w(1).h_fill());
+    }
+
+    fn rule(&mut self, style: Style) {
         self.next_id(Kind::Separator);
         let color = self.ctx.theme.border;
-        self.leaf(
-            Style::default().w_fill().h(1).bg(color),
-            (0.0, 0.0),
-            Content::Box,
-        );
+        self.leaf(style.bg(color), (0.0, 0.0), Content::Rule);
     }
 
     /// Returns a value easing towards `target` (0–1) over the theme's motion duration, per `key`.
@@ -1146,8 +1392,8 @@ impl<'a> Ui<'a> {
     fn interactive(&mut self, id: Id, node: u32) {
         if !self.disabled {
             self.ctx.widgets.push((id, node));
-            self.focus_order(id, node);
         }
+        self.focus_order(id, node);
     }
 
     fn describe(&mut self, id: Id, node: u32, role: Role) -> &mut Access {
@@ -1164,13 +1410,67 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Gives a composite widget the keyboard, the pointer and the press that one of its parts
+    /// has. Its parts start at `widgets` and `tab_stops` of this frame's: the second thumb of a
+    /// range slider is only the latter. A disabled one has none of them, though the keyboard may
+    /// still rest on it.
+    fn take_from_parts(
+        &mut self,
+        response: &mut Response,
+        (widgets, tab_stops): (usize, usize),
+        disabled: bool,
+    ) {
+        let live = !(disabled || self.disabled);
+        let id = response.id;
+        // Kept apart from the parts, one of which may have the whole's id.
+        let whole = id.with("composite");
+        let stops = &self.ctx.focusables[tab_stops..];
+        let on_stop = stops.iter().any(|&(stop, _)| Some(stop) == self.ctx.focus);
+        self.ctx.parts.extend(stops.iter().map(|&(stop, _)| (id, stop)));
+        // The edit menu of a part is declared apart from it, at the end of the frame.
+        let in_menu = (self.ctx.text_menu)
+            .is_some_and(|menu| self.within(id, widgets, Some(menu.target)))
+            && self.ctx.focus_held.contains(&whole);
+        let within = on_stop || self.within(id, widgets, self.ctx.focus);
+        response.focused = live && (within || in_menu);
+        response.lost_focus = !response.focused && self.ctx.focus_held.contains(&whole);
+        response.released |= live && self.within(id, widgets, self.ctx.released);
+        // For the pointer, only what lies in the widget's box: not its popup, declared with it.
+        let area = response.last_rect;
+        let on = |target: Option<Id>| {
+            let inside = target.and_then(|t| self.ctx.rects_of(t));
+            let inside =
+                inside.is_some_and(|(_, r)| area.contains(r.x + r.w / 2.0, r.y + r.h / 2.0));
+            live && inside && self.within(id, widgets, target)
+        };
+        response.hovered |= on(self.ctx.hovered());
+        response.secondary_clicked |= on(self.ctx.secondary);
+        response.middle_clicked |= on(self.ctx.middle_clicked);
+        if response.focused {
+            self.ctx.focus_holders.push(whole);
+        }
+    }
+
     /// Whether `target` is `id` or an inner widget from index `widgets`.
     fn within(&self, id: Id, widgets: usize, target: Option<Id>) -> bool {
         target.is_some_and(|t| t == id || self.ctx.widgets[widgets..].iter().any(|&(w, _)| w == t))
     }
 
+    /// Adds a Tab stop. A disabled widget is none, though a [field](Ui::field) still names it.
     fn focus_order(&mut self, id: Id, node: u32) {
-        self.ctx.focusables.push((id, node));
+        self.ctx.first_control.get_or_insert(id);
+        if !self.disabled {
+            self.ctx.focusables.push((id, node));
+        }
+    }
+
+    /// As [`focus_order`](Self::focus_order), for an item of a group that Tab enters once: where
+    /// not its `stop`, Tab passes over it, though the app, a click and the arrows focus it.
+    fn focus_item(&mut self, id: Id, node: u32, stop: bool) {
+        self.focus_order(id, node);
+        if !stop && !self.disabled {
+            self.ctx.tab_skipped.insert(id);
+        }
     }
 
     fn activated(&self, focused: bool) -> bool {
@@ -1186,20 +1486,42 @@ impl<'a> Ui<'a> {
         ends: Option<(Key, Key)>,
         mut current: Option<usize>,
         len: usize,
+        off: (u32, u32),
     ) -> (Option<usize>, bool) {
+        let on = |&i: &usize| !self.is_off(off, i);
         let mut changed = false;
         for &key in &self.ctx.input.keys {
             let next = match key {
-                _ if ends.is_some_and(|(first, _)| key == first) => 0,
-                _ if ends.is_some_and(|(_, last)| key == last) => len - 1,
-                _ if key == back => current.unwrap_or(0).saturating_sub(1),
-                _ if key == forward => current.map_or(0, |i| (i + 1).min(len - 1)),
+                _ if ends.is_some_and(|(first, _)| key == first) => (0..len).find(on),
+                _ if ends.is_some_and(|(_, last)| key == last) => (0..len).rfind(on),
+                _ if key == back => match current {
+                    Some(i) => (0..i).rfind(on),
+                    None => (0..len).find(on),
+                },
+                _ if key == forward => (current.map_or(0, |i| i + 1)..len).find(on),
                 _ => continue,
             };
-            changed |= Some(next) != current;
-            current = Some(next);
+            if next.is_some() {
+                changed |= next != current;
+                current = next;
+            }
         }
         (current, changed)
+    }
+
+    /// Notes which of `options` have a value among `values`, for [`Self::is_off`].
+    fn note_off<V: PartialEq, T>(&mut self, options: &[(V, T)], values: &[V]) -> (u32, u32) {
+        let items = &mut self.ctx.disabled_items;
+        let start = items.len() as u32;
+        let off = (options.iter().enumerate()).filter(|(_, (value, _))| values.contains(value));
+        items.extend(off.map(|(i, _)| i as u32));
+        (start, items.len() as u32)
+    }
+
+    /// Whether the option at `index` is among those noted as `off`.
+    fn is_off(&self, off: (u32, u32), index: usize) -> bool {
+        let items = &self.ctx.disabled_items[off.0 as usize..off.1 as usize];
+        items.binary_search(&(index as u32)).is_ok()
     }
 
     /// Returns whether `key` was pressed while the widget of `response` had focus. For a
@@ -1222,9 +1544,38 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn key_pressed_on(&self, response: &Response, key: Key) -> bool {
-        response.focused
-            && self.ctx.focus == Some(response.id)
-            && self.ctx.input.keys.contains(&key)
+        response.focused && self.ctx.has_focus(response.id) && self.ctx.input.keys.contains(&key)
+    }
+
+    /// Whether the Back button of a mouse or a keyboard was pressed, for going back in a history.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.back_pressed() {
+    ///     // Navigate back.
+    /// }
+    /// # });
+    /// ```
+    pub fn back_pressed(&self) -> bool {
+        self.ctx.input.back
+    }
+
+    /// Whether the Forward button of a mouse or a keyboard was pressed, for going forward in a
+    /// history.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.forward_pressed() {
+    ///     // Navigate forward.
+    /// }
+    /// # });
+    /// ```
+    pub fn forward_pressed(&self) -> bool {
+        self.ctx.input.forward
     }
 
     /// The text the canvas or custom area of `response` receives: typed, pasted and composed
@@ -1273,6 +1624,39 @@ impl<'a> Ui<'a> {
         {
             target.caret = rect;
         }
+    }
+
+    /// The pinch zooming the widget of `response` this frame: two fingers moving apart or
+    /// together over it on a touch screen or a macOS or Windows trackpad, or Command
+    /// (Control outside Apple platforms) with the wheel, which then does not scroll. Linux
+    /// reports no trackpad pinches to applications. Its center is from the widget's top left.
+    ///
+    /// Asking makes the widget take pinches from the next frame on, while it keeps asking; the
+    /// topmost one under a pinch takes it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Sizing;
+    /// # let (mut zoom, mut origin) = (1.0f32, (0.0f32, 0.0f32));
+    /// # cpui::doctest::show(move |ui| {
+    /// let canvas = ui.canvas(Sizing::FILL, 240).paint(|_| {});
+    /// if let Some(pinch) = ui.pinch_on(&canvas) {
+    ///     let next = (zoom * pinch.factor).clamp(0.25, 8.0);
+    ///     // Keep the content under the center where it is.
+    ///     let (x, y) = pinch.center;
+    ///     origin.0 = x - (x - origin.0) * next / zoom;
+    ///     origin.1 = y - (y - origin.1) * next / zoom;
+    ///     zoom = next;
+    /// }
+    /// # });
+    /// ```
+    pub fn pinch_on(&mut self, response: &Response) -> Option<crate::Pinch> {
+        self.ctx.pinchers.push(response.id);
+        let pinch = self.ctx.input.pinch.filter(|_| self.ctx.pinched == Some(response.id))?;
+        let at = response.rect();
+        let center = (pinch.center.0 - at.x, pinch.center.1 - at.y);
+        Some(crate::Pinch { center, ..pinch })
     }
 
     /// This frame's input: the pointer, the keys pressed, whether Shift is held.
@@ -1331,6 +1715,40 @@ impl<'a> Ui<'a> {
         self.ctx.input.keys.contains(&key) && !self.ctx.key_claimed(key)
     }
 
+    /// Returns whether `key` was pressed, and takes it, even from the focused widget: widgets
+    /// declared after this call in the pass, and [`Self::key_pressed`], no longer see it.
+    /// Widgets declared before it already handled it.
+    ///
+    /// For a menu of completions that keeps Enter, Tab and the arrows while the text input under
+    /// it keeps the focus and the typing, or an overlay that closes on Escape before what is
+    /// under it does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Key;
+    /// # let (mut text, mut picked, completing) = (String::new(), 0usize, true);
+    /// # cpui::doctest::show(move |ui| {
+    /// // Before the input: while completing, the arrows move the pick and Enter does not reach it.
+    /// if completing {
+    ///     if ui.take_key(Key::Down) {
+    ///         picked += 1;
+    ///     }
+    ///     if ui.take_key(Key::Enter) {
+    ///         // Accept the pick.
+    ///     }
+    /// }
+    /// ui.textarea(&mut text);
+    /// # });
+    /// ```
+    pub fn take_key(&mut self, key: Key) -> bool {
+        let input = &mut self.ctx.input;
+        let pressed = input.keys.contains(&key);
+        input.keys.retain(|&k| k != key);
+        input.shortcuts.retain(|s| s.key != KeyCode::Named(key));
+        pressed
+    }
+
     /// Returns whether `shortcut` was pressed and not handled by the focused widget or a popup.
     ///
     /// Excludes Command + A and plain characters in a text input and Enter on a button. Prefer
@@ -1351,23 +1769,47 @@ impl<'a> Ui<'a> {
     }
 
     /// Interaction from the previous frame's position and the input so far; disabled gets none.
-    fn respond(&self, id: Id) -> Response {
-        let ctx = &*self.ctx;
+    fn respond(&mut self, id: Id) -> Response {
         let live = !self.disabled;
+        let focused = live && self.ctx.focus == Some(id);
+        if focused {
+            self.ctx.focus_holders.push(id);
+        }
+        let ctx = &*self.ctx;
         let clicked = live && ctx.clicked == Some(id);
         Response {
             id,
             last_rect: ctx.full_rect_of(id).unwrap_or_default(),
-            hovered: live && ctx.hot == Some(id),
-            pressed: live && ctx.active == Some(id),
+            hovered: live && (ctx.hovered() == Some(id) || ctx.hovered_decoration() == Some(id)),
+            pressed: live && (ctx.active == Some(id) || ctx.touched == Some(id)),
             clicked,
             clicks: if clicked { ctx.clicks.max(1) } else { 0 },
             secondary_clicked: live && ctx.secondary == Some(id),
-            focused: live && ctx.focus == Some(id),
+            middle_clicked: live && ctx.middle_clicked == Some(id),
+            focused,
+            lost_focus: !focused && ctx.focus_held.contains(&id),
+            released: live && ctx.released == Some(id),
             ring: 0.0,
             changed: false,
             submitted: false,
+            pasted: false,
+            closed: false,
         }
+    }
+
+    /// Registers a widget, which the pointer passes through when `passive`.
+    fn widget(&mut self, id: Id, node: u32, passive: bool) {
+        self.ctx.widgets.push((id, node));
+        if passive {
+            self.ctx.passive.insert(id);
+        }
+    }
+
+    /// Registers a widget that only shows something, such as an image or an icon. In a widget
+    /// that takes presses, such as a card clicked as a whole, its presses go to that widget.
+    fn decoration(&mut self, id: Id, node: u32) {
+        self.ctx.widgets.push((id, node));
+        self.ctx.decorations.push((id, node));
     }
 
     fn open(&mut self, style: Style, element: Content) -> u32 {
@@ -1399,7 +1841,9 @@ impl<'a> Ui<'a> {
             },
             color,
             wrap: false,
+            line_clamp: None,
             shrink: false,
+            line_height: None,
             align: Align::Start,
             width: Sizing::Fit,
         })
@@ -1413,13 +1857,14 @@ impl<'a> Ui<'a> {
             shrink,
             ..
         } = spec;
-        let s = &self.ctx.strings[text.start as usize..text.end as usize];
+        let ctx = &mut *self.ctx;
+        let s = &ctx.strings[text.start as usize..text.end as usize];
         let width = |s: &str| self.renderer.font_system().measure(face, s);
         let m = self.renderer.font_system().metrics(face);
-        let line = (m.ascent + m.descent).ceil();
+        let metrics = LineBox::new(&m, face.size, spec.line_height);
         // Minimum width: the widest unbreakable unit when wrapping, the ellipsis when truncating.
         let (content, min) = if wrap {
-            let (w, min) = crate::wrap::measure(s, width);
+            let (w, min) = ctx.labels.widths(face, s, || crate::wrap::measure(s, width));
             (w.ceil(), Some(min.ceil()))
         } else {
             (
@@ -1429,18 +1874,20 @@ impl<'a> Ui<'a> {
         };
         let style = Style::default().w(spec.width);
         let node = match min {
-            Some(min) => (self.ctx.tree).wrap_leaf(style, (content, line), min),
-            None => self.ctx.tree.leaf(style, (content, line)),
+            Some(min) => (self.ctx.tree).wrap_leaf(style, (content, metrics.line), min),
+            None => self.ctx.tree.leaf(style, (content, metrics.line)),
         };
         // First baseline, for baseline alignment.
-        self.ctx.tree.set_baseline(node, crate::paint::baseline_in(&m, line));
+        self.ctx.tree.set_baseline(node, crate::paint::baseline_in(&m, metrics.line));
         self.ctx.elements.push(Content::Text {
             text: spec.text,
             font: face,
             color: spec.color,
             wrap,
+            line_clamp: spec.line_clamp,
             lines: 0..0,
             ellipsis: false,
+            metrics,
             align: spec.align,
             selection: 0..0,
         });
@@ -1458,7 +1905,7 @@ impl<'a> Ui<'a> {
         self.renderer.font_system().measure(Font::ui(size), text).ceil()
     }
 
-    pub(super) fn line_height(&self, size: f32) -> f32 {
+    pub(super) fn glyph_height(&self, size: f32) -> f32 {
         let m = self.renderer.font_system().metrics(Font::ui(size));
         (m.ascent + m.descent).ceil()
     }
