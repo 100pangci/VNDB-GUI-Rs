@@ -8,6 +8,25 @@ use crate::id::Id;
 use crate::input::CursorIcon;
 use crate::style::{Align, Length, Sizing};
 
+/// The font settings a container gives the text inside, which a text sets over.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct InheritedFont {
+    pub(crate) weight: Option<FontWeight>,
+    pub(crate) italic: Option<bool>,
+    pub(crate) kind: Option<FontKind>,
+}
+
+impl InheritedFont {
+    /// What `self` sets, and what `outer` sets where it does not.
+    pub(crate) fn over(self, outer: InheritedFont) -> InheritedFont {
+        InheritedFont {
+            weight: self.weight.or(outer.weight),
+            italic: self.italic.or(outer.italic),
+            kind: self.kind.or(outer.kind),
+        }
+    }
+}
+
 /// A piece of text, declared with [`Ui::text`], [`Ui::heading`] or [`Ui::title`].
 ///
 /// # Examples
@@ -56,6 +75,10 @@ impl<'a> Ui<'a> {
         let theme = &self.ctx.theme;
         let mut font = Font::ui(self.text_size.unwrap_or(theme.font_size));
         font.tabular_nums = self.tabular_nums;
+        let inherited = self.font;
+        font.weight = inherited.weight.unwrap_or(font.weight);
+        font.italic = inherited.italic.unwrap_or(false);
+        font.kind = inherited.kind.unwrap_or(font.kind);
         let spec = TextSpec {
             text,
             font,
@@ -101,6 +124,8 @@ impl<'a> Ui<'a> {
         self.text_from(text)
             .text_px(size)
             .text_color(color)
+            .font(FontKind::Ui)
+            .not_italic()
             .font_bold()
             .with(|t| t.heading = true)
     }
@@ -350,6 +375,22 @@ impl Element<'_, '_, Text> {
     /// ```
     pub fn italic(self) -> Self {
         self.with(|t| t.spec.font.italic = true)
+    }
+
+    /// Upright, in place of the italic a container around gives.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().italic().children(|ui| {
+    ///     ui.text("A quotation");
+    ///     ui.text("Its source").not_italic();
+    /// });
+    /// # });
+    /// ```
+    pub fn not_italic(self) -> Self {
+        self.with(|t| t.spec.font.italic = false)
     }
 
     /// Monospaced font; short for `.font(FontKind::Mono)`.

@@ -34,7 +34,7 @@ pub(crate) struct Run {
     pub(crate) kind: RunKind,
     /// Set by the application; `None` takes the paragraph's or the kind's.
     pub(crate) weight: Option<cpui_render::FontWeight>,
-    pub(crate) italic: bool,
+    pub(crate) italic: Option<bool>,
     pub(crate) mono: bool,
     pub(crate) color: Option<Color>,
     pub(crate) background: Option<Color>,
@@ -70,7 +70,7 @@ impl Run {
             text,
             kind,
             weight: None,
-            italic: false,
+            italic: None,
             mono: false,
             color: None,
             background: None,

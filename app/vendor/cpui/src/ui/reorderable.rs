@@ -255,7 +255,6 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
             let item = id.with(("item", key(entry)));
             ui.ctx.check_key(item);
             let carried = order.lift.is_some_and(|l| l.item == item);
-            let kept = order.items.iter().find(|l| l.item == item).copied();
             laid.push(match (ui.ctx.full_rect_of(item), origin) {
                 (Some(r), Some((x, y))) if !carried => match row {
                     true => Laid {
@@ -271,12 +270,15 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
                         width: r.w,
                     },
                 },
-                _ => kept.unwrap_or(Laid {
-                    item,
-                    size: 0.0,
-                    cross: 0.0,
-                    width: 0.0,
-                }),
+                _ => {
+                    let kept = order.items.iter().find(|l| l.item == item).copied();
+                    kept.unwrap_or(Laid {
+                        item,
+                        size: 0.0,
+                        cross: 0.0,
+                        width: 0.0,
+                    })
+                }
             });
         }
         // The carried item is found by its id, as the application may add or remove items while

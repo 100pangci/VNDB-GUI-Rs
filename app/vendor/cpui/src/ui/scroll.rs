@@ -110,6 +110,8 @@ pub(crate) struct ScrollSetup {
     pub(crate) gutter: bool,
     /// The edge, or the center, of a child that the area's own comes to rest on.
     pub(crate) snap: Option<Align>,
+    /// Whether code that scrolls the area to a row makes it glide there.
+    pub(crate) smooth: bool,
 }
 
 impl ScrollSetup {
@@ -160,6 +162,24 @@ impl<'a> Ui<'a> {
     /// });
     /// if !ui.is_scrolled_to_end(&list) && ui.button("Newest").clicked() {
     ///     ui.scroll_to_end(&list);
+    /// }
+    /// # });
+    /// ```
+    ///
+    /// To load more as the user reaches the end, ask this every frame rather than waiting for an
+    /// event: while the end shows and nothing is on its way, start loading. A page too short to
+    /// fill the area leaves the end in view, and is followed by another.
+    ///
+    /// ```
+    /// # let mut posts = vec!["First"];
+    /// # let mut loading = false;
+    /// # cpui::doctest::show(move |ui| {
+    /// let feed = ui.list(posts.len()).h(240).show(|ui, row| {
+    ///     ui.text(posts[row]);
+    /// });
+    /// if ui.is_scrolled_to_end(&feed) && !loading {
+    ///     loading = true;
+    ///     // Fetch the next page; set `loading` to false when it arrives.
     /// }
     /// # });
     /// ```
@@ -383,7 +403,8 @@ impl<'a> Ui<'a> {
         f: impl FnOnce(&mut Ui<'a>) -> R,
     ) -> R {
         let id = self.next_id(Kind::Scroll);
-        let horizontal = !both_axes && style.direction == Direction::Row;
+        // A row that wraps runs out of room downward.
+        let horizontal = !both_axes && style.direction == Direction::Row && !style.wrap;
         let x_id = across(id);
         let corner = both_axes && self.has_corner(id);
         let state = self.scroll_state(id, corner);
@@ -446,7 +467,7 @@ impl<'a> Ui<'a> {
 
     /// Last frame's state of scroll area `id`, first applying a scrollbar drag.
     pub(super) fn scroll_state(&mut self, id: Id, corner: bool) -> ScrollState {
-        let thumb = id.with("thumb");
+        let thumb = thumb_id(id);
         let ctx = &mut *self.ctx;
         let now = ctx.now();
         let Some(state) = ctx.scroll.get_mut(&id) else {

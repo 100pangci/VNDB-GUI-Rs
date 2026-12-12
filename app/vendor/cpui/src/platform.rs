@@ -6,6 +6,8 @@ pub(crate) mod android;
 mod apple;
 #[cfg(any(windows, test))]
 mod badge_icon;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod drops;
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
 mod linux;
 pub(crate) mod screens;
@@ -139,6 +141,28 @@ pub(crate) type Done = Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>;
 pub(crate) type DialogParent = Option<linux::Exported>;
 #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
 pub(crate) type DialogParent = ();
+
+/// Starts dragging `out` from `window`, from `at` in logical pixels of the window, to other
+/// programs, and calls `done` when the drag ends: before this returns where the system runs it to
+/// its end (Windows), later where it hands it back (macOS). Returns `false`, without calling
+/// `done`, where it cannot start one.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn drag_out(
+    window: &Arc<Window>,
+    out: &crate::drag_out::DragOut,
+    image: Option<&crate::drag_out::DragImage>,
+    at: (f32, f32),
+    done: Box<dyn FnOnce(crate::drag_out::DragEnd)>,
+) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = (window, at);
+        done(windows::drag_out(out, image));
+        true
+    }
+    #[cfg(target_os = "macos")]
+    apple::drag_out(window, out, image, at, done)
+}
 
 /// Shows a file dialog without blocking. Unsupported platforms report `None` at once.
 #[cfg_attr(
@@ -337,8 +361,9 @@ pub(crate) fn focus_window(window: &Window) {
     }
 }
 
-/// Whether a window created transparent shows what is behind it: not on Wayland, whose window
-/// buffers have no alpha here, nor on X11 without a compositing manager, nor on the web or mobile.
+/// Whether a window created transparent shows what is behind it: on macOS, Windows, Wayland on
+/// Linux, and X11 with a compositing manager; not on X11 without one, on Wayland elsewhere, on
+/// the web or on mobile.
 #[cfg_attr(
     not(all(unix, not(any(target_vendor = "apple", target_os = "android")))),
     allow(unused_variables)
@@ -347,7 +372,11 @@ pub(crate) fn shows_alpha(event_loop: &winit::event_loop::ActiveEventLoop) -> bo
     #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
     {
         use winit::platform::wayland::ActiveEventLoopExtWayland;
-        !event_loop.is_wayland() && linux::composited()
+        if event_loop.is_wayland() {
+            cfg!(target_os = "linux")
+        } else {
+            linux::composited()
+        }
     }
     #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
     {
@@ -791,6 +820,12 @@ pub(crate) struct Native {
     /// Pans and pinches of a precision touchpad. `None` where the system does not offer them.
     #[cfg(windows)]
     touchpad: Option<windows::Touchpad>,
+    /// What other programs drag over the window and drop on it, with where. `None` where winit
+    /// reports files alone, or the window could not take a drop target.
+    #[cfg(windows)]
+    drops: Option<windows::DropTarget>,
+    #[cfg(target_os = "macos")]
+    drops: Option<apple::DropTarget>,
     /// Requests a redraw on each display refresh while running. `None` if creation failed.
     #[cfg(any(target_vendor = "apple", target_os = "android", windows))]
     clock: Option<FrameClock>,
@@ -815,9 +850,15 @@ impl Native {
             apple::capture_inserted_text(window);
             apple::keep_window_drags(window);
         }
+        #[cfg(windows)]
+        windows::follow_suggested_place(window);
         Native {
             #[cfg(windows)]
             touchpad: windows::Touchpad::attach(window),
+            #[cfg(windows)]
+            drops: windows::DropTarget::attach(window),
+            #[cfg(target_os = "macos")]
+            drops: apple::DropTarget::attach(window),
             #[cfg(target_vendor = "apple")]
             clock: {
                 let tick = Arc::clone(window);
@@ -834,6 +875,13 @@ impl Native {
         return self.touchpad.as_ref()?.take();
         #[cfg(not(windows))]
         None
+    }
+
+    /// What was dragged over the window or dropped on it since the last call (Windows and macOS;
+    /// elsewhere winit reports files as window events).
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn take_drops(&self) -> Option<drops::Drops> {
+        self.drops.as_ref()?.take()
     }
 
     /// Whether a touchpad gesture runs, which takes a frame at a time to follow.

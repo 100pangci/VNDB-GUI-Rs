@@ -322,10 +322,35 @@ impl Context {
         self.last_press = Some((now, at));
     }
 
+    /// Whether the pointer is further from where the primary button was pressed than a click
+    /// moves.
+    pub(crate) fn moved_from_press(&self) -> bool {
+        let (Some((x, y)), Some((_, (px, py)))) = (self.input.pointer, self.last_press) else {
+            return false;
+        };
+        (x - px).abs() > DOUBLE_CLICK_DISTANCE || (y - py).abs() > DOUBLE_CLICK_DISTANCE
+    }
+
     /// Held and moved from the press position.
     pub(crate) fn dragged(&self) -> bool {
         let pressed_at = self.last_press.map(|(_, at)| at);
         self.input.down && self.input.pointer != pressed_at
+    }
+
+    /// Moves the window with the press that is held, once the pointer is further from where the
+    /// press began than a click moves: until then the press is still a click, and from then it
+    /// ends in none.
+    pub(crate) fn move_window_with_press(&mut self) {
+        self.moves_window = true;
+        self.start_window_drag();
+    }
+
+    pub(super) fn start_window_drag(&mut self) {
+        // Asked of one press, it ends with that press.
+        self.moves_window &= self.input.down && !self.input.cancel;
+        if self.moves_window && self.moved_from_press() {
+            (self.moves_window, self.drag_window, self.active) = (false, true, None);
+        }
     }
 
     /// Higher layers win, then later declarations.

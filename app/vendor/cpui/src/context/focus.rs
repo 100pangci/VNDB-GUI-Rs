@@ -117,22 +117,21 @@ impl Context {
     /// Returns whether Escape should close this popup: it is the topmost closable one, or none was
     /// laid out last pass. Also registers it as closable and claims Escape.
     pub(crate) fn escape_closes(&mut self, closer: Id) -> bool {
-        self.closers.push((closer, None));
-        self.claim_keys(crate::input::KeySet::of(&[Key::Escape]));
+        self.register_closer(closer);
         self.input.keys.contains(&Key::Escape) && self.escape_target.is_none_or(|t| t == closer)
     }
 
     /// Registers `closer` as closable with Escape without closing it this pass.
     pub(crate) fn register_closer(&mut self, closer: Id) {
         self.closers.push((closer, None));
-        self.claim_keys(crate::input::KeySet::of(&[Key::Escape]));
+        self.claim_keys(KeySet::of(&[Key::Escape]));
     }
 
     /// Registers `closer`, laid out as `node` and passed through by the pointer, as closable with
     /// Escape, which [`Self::is_top_closer`] then tells next pass.
     pub(crate) fn register_closer_at(&mut self, closer: Id, node: u32) {
         self.closers.push((closer, Some(node)));
-        self.claim_keys(crate::input::KeySet::of(&[Key::Escape]));
+        self.claim_keys(KeySet::of(&[Key::Escape]));
     }
 
     /// Returns whether the previous pass had anything for Escape to close.

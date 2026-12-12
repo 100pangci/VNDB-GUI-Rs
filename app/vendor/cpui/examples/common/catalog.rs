@@ -5,7 +5,7 @@ mod picture;
 
 use cpui::{
     Align, App, Bitmap, Color, Date, Font, Frame, Gradient, IconName, Place, Rect, Shortcut, Side,
-    Sort, SortDirection, Style, TableColumn, ToastPosition, Ui,
+    Sort, SortDirection, Style, TableColumn, Time, ToastPosition, Ui,
 };
 
 cpui::actions! {
@@ -43,6 +43,7 @@ pub struct Catalog {
     pub sort: Option<Sort>,
     pub folder: Option<u32>,
     pub overlay: bool,
+    pub panel: Option<((f32, f32), (f32, f32))>,
     pub picture: Option<Bitmap>,
     pub layers: [bool; 3],
     pub price: (u32, u32),
@@ -50,6 +51,10 @@ pub struct Catalog {
     pub day: Option<Date>,
     pub due: Option<Date>,
     pub page: u8,
+    pub pager: usize,
+    pub pager_many: usize,
+    pub pager_simple: usize,
+    pub pager_off: usize,
     pub view: usize,
     // One value per row that edits something, so rows do not share state.
     pub project: String,
@@ -77,6 +82,8 @@ pub struct Catalog {
     pub beta: bool,
     pub theme: u8,
     pub tier: u8,
+    pub density: u8,
+    pub alignment: u8,
     pub sync: bool,
     pub offline: bool,
     pub backups: bool,
@@ -108,12 +115,18 @@ pub struct Catalog {
     pub appearance: u8,
     pub browse: u8,
     pub stops: Vec<&'static str>,
+    pub labels: Vec<(String, String)>,
+    pub label_values: Vec<String>,
+    pub new_label: Option<String>,
     pub width: String,
     pub height: String,
     pub region: &'static str,
     pub start: Option<Date>,
     pub end: Option<Date>,
     pub expiry: Option<Date>,
+    pub alarm: Option<Time>,
+    pub shift: Option<Time>,
+    pub frozen: Option<Time>,
     pub visit: Option<Date>,
     pub stay: Option<(Date, Date)>,
     pub period: Option<(Date, Date)>,
@@ -124,7 +137,11 @@ pub struct Catalog {
     pub widths: Vec<f32>,
     pub split: f32,
     pub alert_open: bool,
+    pub tags: Vec<&'static str>,
 }
+
+/// The tags the closable badges start with.
+const TAGS: [&str; 3] = ["Design", "Urgent", "Q3"];
 
 impl Catalog {
     pub fn new() -> Catalog {
@@ -153,6 +170,7 @@ impl Catalog {
             sort: Some(Sort::ascending(0)),
             folder: Some(2),
             overlay: false,
+            panel: None,
             picture: None,
             layers: [true, false, true],
             price: (200, 650),
@@ -160,6 +178,10 @@ impl Catalog {
             day: Date::new(2026, 3, 9),
             due: None,
             page: 0,
+            pager: 3,
+            pager_many: 3,
+            pager_simple: 2,
+            pager_off: 2,
             view: 0,
             project: String::new(),
             search: String::new(),
@@ -186,6 +208,8 @@ impl Catalog {
             beta: false,
             theme: 0,
             tier: 1,
+            density: 0,
+            alignment: 1,
             sync: true,
             offline: false,
             backups: true,
@@ -219,12 +243,18 @@ impl Catalog {
             appearance: 2,
             browse: 0,
             stops: vec!["sh", "hz"],
+            labels: ["Bug", "Docs", "Performance"].map(|l| (l.to_lowercase(), l.to_owned())).into(),
+            label_values: vec!["bug".to_owned()],
+            new_label: None,
             width: "320".to_owned(),
             height: "200".to_owned(),
             region: "gz",
             start: Date::new(2026, 3, 12),
             end: Date::new(2026, 3, 12),
             expiry: Date::new(2026, 3, 9),
+            alarm: Time::new(7, 30),
+            shift: Time::new(9, 0),
+            frozen: Time::new(12, 0),
             visit: Date::new(2026, 3, 9),
             stay: Date::new(2026, 3, 9).zip(Date::new(2026, 3, 13)),
             period: None,
@@ -235,6 +265,7 @@ impl Catalog {
             widths: Vec::new(),
             split: 48.0,
             alert_open: true,
+            tags: TAGS.to_vec(),
         }
     }
 }
@@ -620,6 +651,14 @@ impl Catalog {
                 ui.badge("Conflict").danger().icon(IconName::Warning);
             });
         });
+        row(ui, "ui.badge", "Closable", |ui| {
+            ui.row().gap(6).children(|ui| {
+                self.tags.retain(|tag| !ui.badge(tag).closable().closed());
+                if self.tags.is_empty() && ui.button("Show again").clicked() {
+                    self.tags = TAGS.to_vec();
+                }
+            });
+        });
         row(ui, "ui.alert", "Alert", |ui| {
             ui.alert("Renamed 12 files. You can undo this.").success();
         });
@@ -716,6 +755,9 @@ impl Catalog {
         });
         row(ui, "ui.progress", "Fixed width", |ui| {
             ui.progress(0.3).w(160);
+        });
+        row(ui, "ui.progress", "Of unknown length", |ui| {
+            ui.progress(None);
         });
         row(ui, "ui.progress", "With a label", |ui| {
             ui.row().w_fill().gap(12).children(|ui| {
@@ -914,6 +956,20 @@ impl Catalog {
                 ui.radio(&mut self.theme, 0, "System");
                 ui.radio(&mut self.theme, 1, "Light");
                 ui.radio(&mut self.theme, 2, "Dark");
+            });
+        });
+        row(ui, "ui.radio_group", "Radio group", |ui| {
+            ui.radio_group(&mut self.density).aria_label("Density").children(|group| {
+                group.item(0, "Comfortable");
+                group.item(1, "Compact");
+            });
+        });
+        row(ui, "ui.radio_group", "Horizontal", |ui| {
+            let group = ui.radio_group(&mut self.alignment).horizontal();
+            group.aria_label("Alignment").children(|group| {
+                group.item(0, "Left");
+                group.item(1, "Center");
+                group.item(2, "Right");
             });
         });
         row(ui, "ui.radio", "Disabled", |ui| {
@@ -1137,6 +1193,16 @@ impl Catalog {
             ];
             ui.multi_combobox(&mut self.stops, &cities).placeholder("Add cities").w(280);
         });
+        row(ui, "ui.multi_combobox", "Creating options", |ui| {
+            ui.multi_combobox(&mut self.label_values, &self.labels)
+                .placeholder("Add labels")
+                .creatable(&mut self.new_label)
+                .w(280);
+            if let Some(label) = self.new_label.take() {
+                self.labels.push((label.to_lowercase(), label.clone()));
+                self.label_values.push(label.to_lowercase());
+            }
+        });
         row(ui, "ui.combobox", "Sizes", |ui| {
             let cities = [("bj", "Beijing"), ("sh", "Shanghai"), ("gz", "Guangzhou")];
             ui.row().gap(8).children(|ui| {
@@ -1181,6 +1247,18 @@ impl Catalog {
         });
         row(ui, "ui.date_range_picker", "Range of days", |ui| {
             ui.date_range_picker(&mut self.period);
+        });
+        row(ui, "ui.time_input", "Time input", |ui| {
+            ui.time_input(&mut self.alarm);
+        });
+        row(ui, "ui.time_input", "Earliest and latest time", |ui| {
+            // Times outside working hours become the nearest one inside.
+            ui.time_input(&mut self.shift)
+                .min(Time::new(9, 0).expect("a real time"))
+                .max(Time::new(17, 0).expect("a real time"));
+        });
+        row(ui, "ui.time_input", "Disabled", |ui| {
+            ui.time_input(&mut self.frozen).disabled(true);
         });
         row(ui, "ui.tabs", "Tabs, two styles", |ui| {
             let tabs = [(0, "Overview"), (1, "Settings"), (2, "About")];
@@ -1472,6 +1550,37 @@ impl Catalog {
                 row.cell(|ui| {
                     ui.badge("Synced").success();
                 });
+            });
+        });
+        row(ui, "ui.pagination", "Pages, gaps, simple, disabled", |ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().gap(12).children(|ui| {
+                    ui.pagination(&mut self.pager, 10);
+                    ui.text(format_args!("Page {}", self.pager + 1)).text_sm().muted();
+                });
+                ui.pagination(&mut self.pager_many, 42).siblings(2);
+                ui.pagination(&mut self.pager_simple, 5).simple();
+                ui.pagination(&mut self.pager_off, 5).simple().disabled(true);
+            });
+        });
+        row(
+            ui,
+            "ui.breadcrumb",
+            "Links back up the path, the page last",
+            |ui| {
+                ui.breadcrumb().children(|path| {
+                    path.item("Home").icon(IconName::Home);
+                    path.item("Projects");
+                    path.item("CPUI");
+                    path.current("Docs");
+                });
+            },
+        );
+        row(ui, "ui.steps", "Done, current and to come", |ui| {
+            ui.steps(1).children(|steps| {
+                steps.item("Account");
+                steps.item("Profile").description("Name and photo");
+                steps.item("Review");
             });
         });
         row(ui, "ui.tree", "Tree: expanding, arrow keys", |ui| {
@@ -1892,6 +2001,25 @@ impl Catalog {
         );
         row(
             ui,
+            "ui.tooltip_with",
+            "Placed on a side, after a delay",
+            |ui| {
+                let hover = ui.button("Hover me").outline().response();
+                ui.tooltip_with(&hover, "On top, centered, after 600 ms")
+                    .side(Side::Top)
+                    .align(Align::Center)
+                    .delay(std::time::Duration::from_millis(600));
+            },
+        );
+        row(ui, "ui.tooltip_with", "With content of its own", |ui| {
+            let hover = ui.button("Hover me").outline().response();
+            ui.tooltip_with(&hover, "Save: writes the file to disk").children(|ui| {
+                ui.text("Save").font_medium();
+                ui.text("Writes the file to disk");
+            });
+        });
+        row(
+            ui,
             "ui.hover_card",
             "Opens while the pointer rests on the trigger",
             |ui| {
@@ -2223,6 +2351,27 @@ impl Catalog {
                     });
             }
         });
+        row(
+            ui,
+            "ui.floating_panel",
+            "Moved by its title bar, resized by its edges",
+            |ui| {
+                if ui.button("Show panel").outline().clicked() {
+                    self.panel.get_or_insert(((48.0, 96.0), (280.0, 160.0)));
+                }
+                if let Some((at, size)) = &mut self.panel {
+                    let panel = ui.floating_panel(at).title("Layers").closable().resizable(size);
+                    let ((), response) = panel.children_with_response(|ui| {
+                        for layer in ["Background", "Outline", "Guides"] {
+                            ui.text(layer).text_sm();
+                        }
+                    });
+                    if response.closed() {
+                        self.panel = None;
+                    }
+                }
+            },
+        );
         row(ui, "ui.separator", "Separator", |ui| {
             ui.column().w_fill().gap(6).children(|ui| {
                 ui.text("Above").text_sm();
@@ -2230,6 +2379,19 @@ impl Catalog {
                 ui.text("Below").text_sm();
             });
         });
+        row(
+            ui,
+            "ui.vertical_separator",
+            "Between groups of buttons",
+            |ui| {
+                ui.row().h(32).gap(8).children(|ui| {
+                    ui.button("Undo");
+                    ui.button("Redo");
+                    ui.vertical_separator();
+                    ui.button("Find");
+                });
+            },
+        );
         row(ui, "ui.spacer", "Fills the remaining space", |ui| {
             ui.row().w_fill().children(|ui| {
                 ui.text("3 files selected").muted();

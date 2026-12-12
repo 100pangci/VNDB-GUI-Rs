@@ -127,6 +127,8 @@ pub(crate) struct Node {
     pub(crate) float: Option<Place>,
     /// Pinned: takes no space and does not scroll.
     pub(crate) pin: Option<Pin>,
+    /// Ends the line before it in a row that wraps. It is also absolute, so takes no space.
+    pub(crate) breaks: bool,
     line: u32,
     /// Content top to first baseline; negative without text.
     baseline: f32,
@@ -211,6 +213,7 @@ impl Tree {
             min_w: 0.0,
             float: None,
             pin: None,
+            breaks: false,
             line: 0,
             baseline: -1.0,
         });
@@ -428,14 +431,10 @@ impl Tree {
                 _ => None,
             };
             let node = &mut self.nodes[i];
-            let style = node.style;
-            set(
-                &mut node.rect,
-                axis,
-                clamp(&style, axis, fixed.unwrap_or(inner + pad)),
-            );
+            let size = clamp(&node.style, axis, fixed.unwrap_or(inner + pad));
+            set(&mut node.rect, axis, size);
             if axis == Axis::X {
-                node.min_w = clamp(&style, axis, fixed.unwrap_or(min_inner + pad));
+                node.min_w = clamp(&node.style, axis, fixed.unwrap_or(min_inner + pad));
                 node.shrink = fixed.is_none()
                     && (shrink || (count == 0 && node.shrink) || (wraps && count > 0));
             }
@@ -573,7 +572,8 @@ impl Tree {
                 }
                 child = c.next;
             }
-            if excess == 0.0 {
+            // Space that is not a number can never be shared out: without this, forever.
+            if excess == 0.0 || !excess.is_finite() {
                 break;
             }
             let mut child = self.nodes[i].first;
@@ -693,6 +693,13 @@ impl Tree {
         while child != NONE {
             let c = &mut self.nodes[child as usize];
             let next = c.next;
+            if c.breaks {
+                // The line so far is complete; where none has begun, there is nothing to end.
+                self.share_line(start, child, inner - used, weight);
+                (start, used, weight, line) = (NONE, 0.0, 0.0, line + 1);
+                child = next;
+                continue;
+            }
             if c.detached() {
                 child = next;
                 continue;
@@ -802,11 +809,15 @@ impl Tree {
     fn place_lines(&mut self, i: usize, scale: f32) {
         let style = self.nodes[i].style;
         let (rect, shift) = self.unscrolled(i);
-        let x0 = rect.x + style.padding.left;
+        // Scrolled as the children of a row or column are; see `place`.
+        let ((bx, by), scrolled) = self.scrolled(i, shift);
+        let (bx, by) = (bx as f32 / scale, by as f32 / scale);
+        let x0 = rect.x + style.padding.left - bx;
         let inner = (rect.w - style.padding.left - style.padding.right).max(0.0);
         let window = self.nodes[0].rect;
         let (gap_x, gap_y) = style.gaps();
-        let mut y = rect.y + style.padding.top;
+        let top = rect.y + style.padding.top - by;
+        let mut y = top;
         let mut widest = 0.0f32;
         let mut start = self.nodes[i].first;
         while start != NONE {
@@ -823,7 +834,8 @@ impl Tree {
                 } else if let Some(pin) = c.pin {
                     (pin.origin(rect, c.rect), shift)
                 } else if c.style.absolute {
-                    (absolute_origin(c, rect), shift)
+                    let (x, y) = absolute_origin(c, rect);
+                    ((x - bx, y - by), scrolled)
                 } else {
                     let align = c.style.align_self.unwrap_or(style.cross);
                     let (top, _) = margins(&c.style, Axis::Y);
@@ -832,7 +844,7 @@ impl Tree {
                     let (dx, dy) = c.style.offset;
                     let at = (x + left + dx, y + down + dy);
                     x += outer(c, Axis::X) + gap_x + extra;
-                    (at, shift)
+                    (at, scrolled)
                 };
                 self.put(child, at, moved, scale);
                 child = next;
@@ -841,8 +853,17 @@ impl Tree {
             y += height + gap_y;
             start = end;
         }
-        let top = rect.y + style.padding.top;
         self.nodes[i].extent = (widest, (y - gap_y - top).max(0.0));
+    }
+
+    /// How the children of node `i` are scrolled: where they would draw scrolled by whole blocks,
+    /// in physical pixels, and the rest as their shift. Their coordinates stay as small and
+    /// precise as unscrolled ones, and only crossing a block changes where they draw.
+    fn scrolled(&self, i: usize, shift: (i32, i32)) -> ((i32, i32), (i32, i32)) {
+        let (x, y) = self.nodes[i].scroll;
+        let blocks = |px: i32| px - px.rem_euclid(SCROLL_BLOCK);
+        let (bx, by) = (blocks(x), blocks(y));
+        ((bx, by), (shift.0 - (x - bx), shift.1 - (y - by)))
     }
 
     fn place(&mut self, scale: f32) {
@@ -921,13 +942,7 @@ impl Tree {
             used += style.main_gap() * count.saturating_sub(1) as f32;
             let free = (main_len - used).max(0.0);
             let extra = spread(style.main, free, count);
-            // Children draw where they would scrolled by whole blocks, moved by the rest in whole
-            // physical pixels: their coordinates stay as small and precise as unscrolled ones,
-            // and only crossing a block changes where they draw.
-            let (x, y) = self.nodes[i].scroll;
-            let blocks = |px: i32| px - px.rem_euclid(SCROLL_BLOCK);
-            let (bx, by) = (blocks(x), blocks(y));
-            let scrolled = (shift.0 - (x - bx), shift.1 - (y - by));
+            let ((bx, by), scrolled) = self.scrolled(i, shift);
             let (main_blocks, cross_blocks) = if main == Axis::X { (bx, by) } else { (by, bx) };
             let mut cursor =
                 main_start + offset(style.main, free, count) - main_blocks as f32 / scale;
@@ -1078,9 +1093,10 @@ fn limits(style: &Style, axis: Axis) -> (f32, f32) {
     }
 }
 
-/// The minimum wins.
+/// The minimum wins. A size that is not a number, as from a division by zero, counts as none.
 fn clamp(style: &Style, axis: Axis, v: f32) -> f32 {
     let (lo, hi) = limits(style, axis);
+    let v = if v.is_finite() { v } else { 0.0 };
     v.min(hi).max(lo)
 }
 

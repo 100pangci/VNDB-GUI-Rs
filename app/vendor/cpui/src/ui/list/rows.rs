@@ -25,6 +25,21 @@ pub(crate) struct RowRequest {
     pub(super) aim: Aim,
 }
 
+/// A row a list glides to, kept from frame to frame: where the glide was last aimed, so that
+/// another moving it, as the wheel or a press, is told from rows being measured.
+#[derive(Clone, Copy)]
+pub(crate) struct RowGoal {
+    pub(super) request: RowRequest,
+    pub(super) aimed: f32,
+}
+
+impl RowGoal {
+    /// The list that glides.
+    pub(crate) fn list(&self) -> Id {
+        self.request.list
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Aim {
     /// Just into view: from the side it was first reached from, once the list looks again.

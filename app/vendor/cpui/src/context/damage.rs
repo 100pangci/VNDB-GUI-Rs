@@ -120,9 +120,13 @@ impl Context {
             // A base rect is drawn before everything: over what is drawn before it, it would end up
             // under it instead.
             let over = |r: Rect| visible(r.intersect(rect));
-            let blocked = visible_rect
-                && (non_base_overflow.is_some_and(over) || self.non_base.iter().any(|&r| over(r)));
-            let take = parent_ok && plain && i != 0 && !blocked;
+            // Asked last: it looks through what is drawn before, and few nodes get this far.
+            let blocked = || {
+                visible_rect
+                    && (non_base_overflow.is_some_and(over)
+                        || self.non_base.iter().any(|&r| over(r)))
+            };
+            let take = parent_ok && plain && i != 0 && !blocked();
             let rounded_clip = style.clip && style.radius.max() > 0.0;
             self.chain.push(parent_ok && !has_content && !rounded_clip && (empty || take));
             self.based.push(take);
@@ -472,9 +476,13 @@ impl Context {
             (g.colors, g.at, g.via).hash(&mut h);
         }
         style.border_style.hash(&mut h);
-        for (width, color) in [style.border, style.ring].into_iter().flatten() {
-            width.to_bits().hash(&mut h);
-            hash_color(Some(color), &mut h);
+        for line in [style.border, style.ring] {
+            // A border is not a ring of the same width and color.
+            line.is_some().hash(&mut h);
+            if let Some((width, color)) = line {
+                width.to_bits().hash(&mut h);
+                hash_color(Some(color), &mut h);
+            }
         }
         if let Some(s) = style.shadow {
             (s.blur.to_bits(), s.offset.to_bits()).hash(&mut h);
@@ -487,7 +495,7 @@ impl Context {
         let text = |r: &std::ops::Range<u32>| &self.strings[r.start as usize..r.end as usize];
         match &self.elements[i] {
             Content::Box => 0u8.hash(&mut h),
-            Content::Rule => 9u8.hash(&mut h),
+            Content::Rule => 10u8.hash(&mut h),
             Content::Text {
                 text: t,
                 font,

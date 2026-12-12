@@ -11,6 +11,10 @@ mod display_link;
 #[cfg(target_os = "macos")]
 pub(crate) mod dock;
 #[cfg(target_os = "macos")]
+mod drag;
+#[cfg(target_os = "macos")]
+mod drop;
+#[cfg(target_os = "macos")]
 mod file_dialog;
 #[cfg(target_os = "macos")]
 mod inserted;
@@ -26,6 +30,10 @@ pub(crate) use clipboard::{
 #[cfg(target_os = "macos")]
 pub(crate) use delegate::{handle_app_events, watch_screens};
 pub(crate) use display_link::DisplayLink;
+#[cfg(target_os = "macos")]
+pub(crate) use drag::drag_out;
+#[cfg(target_os = "macos")]
+pub(crate) use drop::DropTarget;
 #[cfg(target_os = "macos")]
 pub(crate) use file_dialog::show as show_file_dialog;
 #[cfg(target_os = "macos")]
@@ -68,6 +76,36 @@ unsafe impl Encode for CGRect {
             Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]),
         ],
     );
+}
+
+/// In logical pixels.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+// SAFETY: matches CoreGraphics' 64-bit `CGPoint`: two `double`s, `#[repr(C)]`, same order.
+#[cfg(target_os = "macos")]
+unsafe impl Encode for CGPoint {
+    const ENCODING: Encoding = Encoding::Struct("CGPoint", &[Encoding::Double, Encoding::Double]);
+}
+
+/// In logical pixels.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    w: f64,
+    h: f64,
+}
+
+// SAFETY: matches CoreGraphics' 64-bit `CGSize`: two `double`s, `#[repr(C)]`, same order.
+#[cfg(target_os = "macos")]
+unsafe impl Encode for CGSize {
+    const ENCODING: Encoding = Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]);
 }
 
 /// The points a wheel line scrolls, as the system's scroll views do: what the system gives a line

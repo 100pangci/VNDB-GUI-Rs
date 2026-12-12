@@ -2,6 +2,7 @@
 //! text and its caret.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ops::Range;
 
 use cpui_render::{Color, Direction, Font, Rect, Renderer};
@@ -23,14 +24,25 @@ pub(super) const DOT: &str = "•";
 /// The room the caret takes after its position.
 pub(super) const CARET: f32 = 2.0;
 
-/// One dot per character. Does not allocate up to the length of the built-in dot string.
-pub(super) fn masked(value: &str) -> Cow<'static, str> {
-    const DOTS: &str = "••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••";
-    let count = value.chars().count();
-    match DOTS.get(..count * DOT.len()) {
-        Some(dots) => Cow::Borrowed(dots),
-        None => Cow::Owned(DOT.repeat(count)),
+/// Runs `f` on one dot per character of `value`. The dots are kept between calls, so a value
+/// that stays allocates nothing, unless it is longer than any password.
+// Clippy asks for the `const` that is there when it builds for Android.
+#[allow(clippy::missing_const_for_thread_local)]
+pub(super) fn masked<R>(value: &str, f: impl FnOnce(&str) -> R) -> R {
+    const KEPT: usize = 4096;
+    thread_local! {
+        static DOTS: RefCell<String> = const { RefCell::new(String::new()) };
     }
+    let len = value.chars().count() * DOT.len();
+    if len > KEPT {
+        return f(&DOT.repeat(len / DOT.len()));
+    }
+    DOTS.with_borrow_mut(|dots| {
+        while dots.len() < len {
+            dots.push_str(DOT);
+        }
+    });
+    DOTS.with_borrow(|dots| f(&dots[..len]))
 }
 
 /// Whether `text[start..end]` is drawn in bidi order: in a right-to-left paragraph, or with
@@ -76,7 +88,7 @@ impl Layout<'_> {
 
     pub(super) fn shown_width(&self, text: &str) -> f32 {
         if self.password {
-            self.width(&masked(text))
+            masked(text, |dots| self.width(dots))
         } else {
             self.width(text)
         }
@@ -296,13 +308,12 @@ impl Layout<'_> {
         (pos, affinity): (usize, Affinity),
     ) -> (f32, f32) {
         if self.password {
-            let dots = masked(text);
             let at = text[..pos.min(text.len())].chars().count() * DOT.len();
-            let dir = crate::wrap::paragraph_dir(&dots, 0);
-            return (
-                self.renderer.font_system().caret_x(self.face(), &dots, dir, at),
-                0.0,
-            );
+            let fonts = self.renderer.font_system();
+            let x = masked(text, |dots| {
+                fonts.caret_x(self.face(), dots, crate::wrap::paragraph_dir(dots, 0), at)
+            });
+            return (x, 0.0);
         }
         let i = Self::line_of(lines, pos);
         let (start, end) = lines[i];
@@ -323,9 +334,10 @@ impl Layout<'_> {
         (x, y): (f32, f32),
     ) -> (usize, Affinity) {
         if self.password {
-            let dots = masked(text);
-            let dir = crate::wrap::paragraph_dir(&dots, 0);
-            let dot = self.renderer.font_system().index_at(self.face(), &dots, dir, x) / DOT.len();
+            let fonts = self.renderer.font_system();
+            let dot = masked(text, |dots| {
+                fonts.index_at(self.face(), dots, crate::wrap::paragraph_dir(dots, 0), x)
+            }) / DOT.len();
             let pos = text.char_indices().nth(dot).map_or(text.len(), |(i, _)| i);
             return (pos, Affinity::Before);
         }
@@ -582,6 +594,25 @@ impl<'v> Editor<'v, '_> {
         }
     }
 
+    /// Text dropped from another program goes in at `at`, as an undo step of its own, and the
+    /// input takes focus. Returns whether the text changed.
+    pub(super) fn drop_text(
+        &mut self,
+        ctx: &mut Context,
+        id: Id,
+        at: (f32, f32),
+        text: &str,
+    ) -> bool {
+        (ctx.focus, ctx.focus_claimed, ctx.focus_visible) = (Some(id), true, false);
+        let (pos, side) = self.offset(at);
+        self.cursor.move_to_side(pos, side, false);
+        let inserted = self.insert(ctx, &flatten(text, self.multiline), Join::Never);
+        if inserted {
+            self.relayout();
+        }
+        inserted
+    }
+
     /// Follows a dragged selection handle. `to_text` maps a window position into the text area.
     pub(super) fn touch(&mut self, ctx: &Context, to_text: impl Fn((f32, f32)) -> (f32, f32)) {
         if let Some((end, at)) = ctx.touch.drag {
@@ -830,7 +861,7 @@ impl<'v> Editor<'v, '_> {
         let text = if placeholder_shown {
             placeholder
         } else if password {
-            ui.push_text(masked(value))
+            masked(value, |dots| ui.push_text(dots))
         } else {
             ui.push_text(value)
         };

@@ -193,6 +193,11 @@ impl Inertia {
         self.glide.map(|g| g.id)
     }
 
+    /// The distance the glide of `id` has left to scroll, if it glides.
+    pub(crate) fn left_of(&self, id: Id) -> Option<f32> {
+        self.glide.filter(|g| g.id == id).map(|g| g.left())
+    }
+
     /// The scroll area flinging and how far it will go, if one is and it was not aimed yet.
     pub(crate) fn unaimed_fling(&self) -> Option<(Id, f32)> {
         let (id, speed) = self.fling.filter(|_| !self.aimed)?;

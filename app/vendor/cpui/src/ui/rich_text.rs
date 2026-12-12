@@ -6,6 +6,7 @@ use std::ops::Range;
 use accesskit::Role;
 use cpui_render::{Color, Font, FontKind, FontWeight};
 
+use super::text::InheritedFont;
 use super::{Element, Kind, Response, Tone, Ui, Widget};
 use crate::element::Content;
 use crate::id::Id;
@@ -58,6 +59,8 @@ pub struct RichText<K> {
     color: Color,
     line_height: Option<f32>,
     tabular_nums: bool,
+    /// What the containers around give runs that set no font of their own.
+    font: InheritedFont,
     align: Align,
     wrap: bool,
     line_clamp: Option<u32>,
@@ -200,6 +203,7 @@ impl<'a> Ui<'a> {
             color,
             line_height: self.line_height,
             tabular_nums: self.tabular_nums,
+            font: self.font,
             align: Align::Start,
             wrap,
             line_clamp: None,
@@ -414,7 +418,26 @@ impl TextRun<'_> {
     /// # });
     /// ```
     pub fn italic(self) -> Self {
-        self.run.italic = true;
+        self.run.italic = Some(true);
+        self
+    }
+
+    /// Upright, in place of the italic a container around the paragraph gives.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().italic().children(|ui| {
+    ///     ui.rich_text::<()>(|t| {
+    ///         t.text("Quoted from ");
+    ///         t.bold("the handbook").not_italic();
+    ///     });
+    /// });
+    /// # });
+    /// ```
+    pub fn not_italic(self) -> Self {
+        self.run.italic = Some(false);
         self
     }
 
@@ -891,7 +914,7 @@ impl<K> Widget for RichText<K> {
             if disabled {
                 (run.hover, run.pressed, run.ring) = (0.0, false, 0.0);
             }
-            run.look = look(run, &theme, self.size, self.color);
+            run.look = look(run, &theme, self.size, self.color, self.font);
             run.look.font.tabular_nums = run.tabular_nums.unwrap_or(self.tabular_nums);
         }
         let fonts = ui.renderer.font_system();
@@ -975,13 +998,16 @@ const CODE_PAD: f32 = 4.0;
 /// Room on each side of a tag's text.
 const TAG_PAD: f32 = 6.0;
 
-/// Returns how `run` is drawn in a paragraph of `size` in `color`, from its settings, its kind
-/// and the theme.
-fn look(run: &Run, t: &Theme, size: f32, color: Color) -> Look {
-    let mono = run.mono || run.kind == RunKind::Code;
-    let kind = if mono { FontKind::Mono } else { FontKind::Ui };
-    let mut font = Font::new(kind, size).weight(run.weight.unwrap_or_default());
-    font.italic = run.italic;
+/// Returns how `run` is drawn in a paragraph of `size` in `color` whose containers give `inherited`,
+/// from its settings, its kind and the theme.
+fn look(run: &Run, t: &Theme, size: f32, color: Color, inherited: InheritedFont) -> Look {
+    let kind = match run.mono || run.kind == RunKind::Code {
+        true => FontKind::Mono,
+        false => inherited.kind.unwrap_or(FontKind::Ui),
+    };
+    let weight = run.weight.or(inherited.weight).unwrap_or_default();
+    let mut font = Font::new(kind, size).weight(weight);
+    font.italic = run.italic.or(inherited.italic).unwrap_or(false);
     let hover = run.hover;
     let (ink, background, pad, radius) = match run.kind {
         RunKind::Text => (color, None, 0.0, t.radius_sm),

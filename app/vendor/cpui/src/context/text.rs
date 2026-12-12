@@ -320,15 +320,8 @@ impl Context {
 
     /// The box inside the padding of `node`.
     fn content_box(&self, node: u32) -> Rect {
-        let n = &self.tree.nodes[node as usize];
-        let p = n.style.padding;
-        let r = n.rect;
-        Rect::new(
-            r.x + p.left,
-            r.y + p.top,
-            r.w - p.left - p.right,
-            r.h - p.top - p.bottom,
-        )
+        let node = &self.tree.nodes[node as usize];
+        node.content_in(node.rect)
     }
 
     /// The lines of the paragraph of runs at `node`, for mapping bytes and positions.

@@ -2,12 +2,13 @@
 //! history of an input.
 
 use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::time::Duration;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::id::FxHasher;
 use crate::platform::Instant;
 
 /// The character a caret is drawn against where its two neighbors are drawn apart, as where
@@ -243,8 +244,9 @@ impl History {
     }
 }
 
+/// Tells a text from another: run over the whole text at every edit, so the fast hash.
 fn hash(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = FxHasher::default();
     text.hash(&mut hasher);
     hasher.finish()
 }

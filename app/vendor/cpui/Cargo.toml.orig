@@ -12,6 +12,8 @@ authors.workspace = true
 readme = "../../README.md"
 keywords = ["gui", "ui", "immediate-mode", "software-rendering", "cjk"]
 categories = ["gui"]
+# The integration tests need `cpui-test`, which a published manifest leaves out.
+exclude = ["tests/integration/", "tests/fixtures/"]
 
 [dependencies]
 cpui-render.workspace = true
@@ -80,12 +82,20 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# Direct Manipulation, which follows a touchpad's gestures. The crate is in every CPUI program on
-# Windows already, through the accessibility layer, so only these features are added.
+# Direct Manipulation, which follows a touchpad's gestures, and the drop target and drag source
+# that take and give what other programs drag over a window. The crate is in every CPUI program
+# on Windows already, through the accessibility layer, so only these features are added.
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectManipulation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
 ] }
 windows-core.workspace = true
 
@@ -104,7 +114,7 @@ wayland-protocols.workspace = true
 web-time.workspace = true
 wasm-bindgen.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Document", "Element", "HtmlCanvasElement", "Navigator", "Window", "console"] }
+web-sys = { workspace = true, features = ["Clipboard", "Document", "Element", "HtmlCanvasElement", "Navigator", "Window", "console"] }
 # The browser's languages.
 sys-locale = { workspace = true, features = ["js"] }
 
@@ -114,6 +124,9 @@ required-features = ["i18n"]
 
 [dev-dependencies]
 accesskit_consumer.workspace = true
+# The harness the integration tests drive apps with. By path alone: it depends on this crate, and
+# a published manifest leaves such a dependency out.
+cpui-test = { path = "../cpui-test" }
 
 [lints]
 workspace = true
