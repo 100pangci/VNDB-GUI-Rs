@@ -18,6 +18,9 @@ use super::runner::Event;
 use super::touch::Touch;
 use super::{App, Appearance, Options, TextScale, Waker};
 use crate::context::{Context, FrameOutput};
+#[cfg(any(windows, target_os = "macos"))]
+use crate::drag_out::drag_image;
+use crate::drag_out::{DragEnd, DragOut};
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeyCode, Shortcut};
 use crate::locale::Locale;
@@ -218,12 +221,17 @@ pub(super) struct View {
     /// Zero size because minimized (Windows, which sends no `WindowEvent::Occluded`). Neither draw
     /// nor lay out then, or scroll positions would change.
     minimized: bool,
+    /// The scale changed and no frame was drawn since.
+    rescaled: bool,
     /// Android: last IME state change and last inset read.
     #[cfg(target_os = "android")]
     pub(super) insets_polled: (Instant, Instant),
     /// Android: whether system bar icons are set for the dark theme.
     #[cfg(target_os = "android")]
     pub(super) bars_dark: Option<bool>,
+    /// Android: whether system back is intercepted for an open popup or dialog.
+    #[cfg(target_os = "android")]
+    pub(super) back_handled: Option<bool>,
     /// Got input that may change app state: redraw the other windows too.
     pub(super) touched: bool,
     attention: Asked,
@@ -274,7 +282,9 @@ impl View {
         }));
         let desktop = !MOBILE && !cfg!(target_arch = "wasm32");
         let hidden = desktop && !options.visible;
-        let center = desktop && options.centered && options.position.is_none();
+        // A maximized window is not moved to the middle.
+        let center =
+            desktop && options.centered && options.position.is_none() && !options.fills_screen();
         View {
             key,
             options,
@@ -308,12 +318,15 @@ impl View {
             lifted: false,
             wheel_ended: None,
             minimized: false,
+            rescaled: false,
             touched: false,
             attention: Asked::default(),
             #[cfg(target_os = "android")]
             insets_polled: (Instant::now(), Instant::now()),
             #[cfg(target_os = "android")]
             bars_dark: None,
+            #[cfg(target_os = "android")]
+            back_handled: None,
         }
     }
 
@@ -338,6 +351,13 @@ impl View {
         if let Some(window) = self.window() {
             window.request_redraw();
         }
+    }
+
+    /// Whether the size the window has just taken came with a new scale and is to be drawn at
+    /// once. Windows gives a window that size before it asks for a frame, and until one is drawn
+    /// shows what the window held at the old scale, with the rest of it empty.
+    pub(super) fn draws_rescaled(&self) -> bool {
+        cfg!(windows) && self.rescaled && self.shown
     }
 
     /// Re-reads the appearance and the text size, and updates the title bar.
@@ -402,8 +422,12 @@ impl View {
             attributes = attributes.with_max_inner_size(LogicalSize::new(w, h));
         }
         // A window with a sizing frame fills the screen once it has the frame, to come back to it.
-        if options.fullscreen && !self.has_sizing_frame(transparent) {
-            attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        if !self.has_sizing_frame(transparent) {
+            if options.fullscreen {
+                attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else if options.fills_screen() {
+                attributes = attributes.with_maximized(true);
+            }
         }
         let icon = options.icon.as_ref().and_then(|icon| {
             let (w, h) = icon.size();
@@ -438,7 +462,9 @@ impl View {
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
-            attributes = attributes.with_skip_taskbar(options.skip_taskbar);
+            // The window takes drops of its own, which also tell where the pointer is.
+            attributes =
+                attributes.with_skip_taskbar(options.skip_taskbar).with_drag_and_drop(false);
         }
         #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
         {
@@ -484,6 +510,46 @@ impl View {
         self.redraw();
     }
 
+    /// Hands the drag of `out`, which the pointer held down began, to the system.
+    fn start_drag_out(
+        &mut self,
+        window: &Arc<winit::window::Window>,
+        out: &DragOut,
+        shared: &Shared,
+    ) {
+        // The pointer is in the interface's pixels; the system takes those of the window.
+        let zoom = self.ctx.zoom();
+        let at = self.ctx.input.pointer.map_or((0.0, 0.0), |(x, y)| (x * zoom, y * zoom));
+        let (proxy, key) = (shared.proxy.clone(), self.key);
+        let done = move |end| {
+            let _ = proxy.send_event(Event::DragOut(key, end));
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        let started = {
+            let theme = *self.ctx.theme();
+            let scale = window.scale_factor() as f32;
+            let image = drag_image(&out.label(), theme, &self.options.fonts, scale, zoom);
+            platform::drag_out(window, out, image.as_ref(), at, Box::new(done))
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let started = {
+            let _ = (window, out, at, done);
+            false
+        };
+        // The release belongs to the system now, which keeps the pointer until it ends.
+        self.ctx.input.down = false;
+        if !started {
+            self.drag_out_ended(DragEnd::Cancelled);
+        }
+    }
+
+    /// A drag out of the window ended, which the interface reads in its next frame.
+    pub(super) fn drag_out_ended(&mut self, end: DragEnd) {
+        self.ctx.input.drag_ended = Some(end);
+        self.touched = true;
+        self.redraw();
+    }
+
     /// Draws and presents a frame and syncs the window, which shows once the window it is over, if
     /// any, has (`parent_shown`). `None` without a window.
     pub(super) fn frame<A: App>(
@@ -502,6 +568,7 @@ impl View {
         if startup {
             shared.mark("first frame started");
         }
+        self.rescaled = false;
         // The timer counts from the start, so that drawing does not lengthen the interval.
         self.last_frame = Instant::now();
         let tapped = self.lifted && ctx.input.pressed && !ctx.input.cancel;
@@ -596,6 +663,9 @@ impl View {
             // The system moves the window and keeps the release.
             self.ctx.input.down = false;
         }
+        if let Some(out) = output.drag_out.take() {
+            self.start_drag_out(&window, &out, shared);
+        }
         if output.title_bar_double_click {
             platform::title_bar_double_click(&window);
         }
@@ -664,6 +734,11 @@ impl View {
             if self.bars_dark != Some(dark) {
                 platform::android::set_bar_appearance(dark);
                 self.bars_dark = Some(dark);
+            }
+            let back = self.ctx.has_closer();
+            if self.back_handled != Some(back) {
+                platform::android::set_back_handled(back);
+                self.back_handled = Some(back);
             }
         }
         // Animation frames come from the display link, or the timer in `poll`. Requesting a redraw
@@ -1031,6 +1106,32 @@ impl View {
         }
     }
 
+    /// Adds what other programs dragged over the window or dropped on it since the last frame to
+    /// the input, where the window takes drops itself (Windows and macOS). Where the pointer is
+    /// while they are over, and where they dropped, is the pointer's place.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn read_drops(&mut self) {
+        let drops = (self.surface.as_ref()).and_then(|s| s.native.take_drops());
+        let Some(drops) = drops else {
+            return;
+        };
+        let input = &mut self.ctx.input;
+        let (hover, was_over) = (drops.hover, input.file_hover || input.text_hover);
+        input.file_hover = hover.is_some_and(|h| h.kinds.files);
+        input.text_hover = hover.is_some_and(|h| h.kinds.text);
+        match hover.map(|h| h.at).or(drops.at) {
+            Some(at) => input.pointer = Some(at),
+            // What was over the window has left, and the pointer with it.
+            None if was_over => input.pointer = None,
+            None => {}
+        }
+        if !drops.files.is_empty() || drops.text.is_some() {
+            input.dropped.extend(drops.files);
+            input.dropped_text = drops.text;
+            self.touched = true;
+        }
+    }
+
     pub(super) fn input(&mut self, event: WindowEvent, trace: bool) {
         let scale = self.input_scale();
         match event {
@@ -1038,6 +1139,7 @@ impl View {
             WindowEvent::ScaleFactorChanged { .. } => {
                 // The screens changed, or the window went to another.
                 self.ctx.monitors.take();
+                self.rescaled = true;
                 self.resized();
             }
             WindowEvent::Moved(_) => {
@@ -1333,27 +1435,23 @@ impl View {
             }),
             _ => None,
         };
-        let mut editing = None;
         if let Some(key) = code {
             let shortcut = Shortcut {
                 mods: platform::mods(modifiers),
                 key,
             };
-            input.shortcuts.push(shortcut);
-            editing = shortcut.editing();
+            input.push_shortcut(shortcut);
             if shortcut.pastes() {
                 if let Some(text) = platform::clipboard_text() {
                     input.text.push_str(&text);
                 }
                 return;
             }
-        }
-        if let Some(key) = editing {
-            input.push_key(key);
-            if key == Key::Space {
-                input.text.push(' ');
+            if shortcut.editing().is_some() {
+                return;
             }
-        } else if code.is_none_or(|code| matches!(code, KeyCode::Char(_)))
+        }
+        if code.is_none_or(|code| matches!(code, KeyCode::Char(_)))
             && !(modifiers.control_key() || modifiers.super_key())
             && let Some(text) = &event.text
             && !text.chars().any(char::is_control)
@@ -1386,6 +1484,11 @@ impl View {
         if platform::android::text_pending() {
             self.redraw();
         }
+        // `CpuiActivity` pushes the insets, such as when the keyboard shows or hides.
+        #[cfg(target_os = "android")]
+        if platform::android::take_insets_changed() && self.sync_insets() {
+            self.redraw();
+        }
         // A resting finger, a long press and the end of a tap.
         let (changed, check) = self.touch.poll(now, &mut self.ctx);
         if changed {
@@ -1394,10 +1497,10 @@ impl View {
         if let Some(time) = check {
             at(time);
         }
-        // Android does not report keyboard show or hide: poll the insets while an input is focused
-        // and briefly after.
+        // Without `CpuiActivity`, Android does not report keyboard show or hide: poll the insets
+        // while an input is focused and briefly after.
         #[cfg(target_os = "android")]
-        {
+        if !platform::android::cpui_activity() {
             let (changed, polled) = self.insets_polled;
             if self.ime == Some(true) || now < changed + INSETS_SETTLE {
                 let next = polled + INSETS_POLL;

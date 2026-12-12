@@ -1,7 +1,8 @@
 //! Windows features winit lacks: clipboard text and images, file dialogs, the system appearance,
 //! the taskbar badge, showing a window the pointer goes through, frames in step with the
-//! desktop's composition, a touchpad's pans and pinches, and, for a window without decorations,
-//! Snap Layouts on a maximize button of the app's own and a sizing frame outside its content.
+//! desktop's composition, a touchpad's pans and pinches, the place the system suggests for a
+//! window at a new scale, and, for a window without decorations, Snap Layouts on a maximize
+//! button of the app's own and a sizing frame outside its content.
 
 // Scope: this module and its children. Every `unsafe` block has a `// SAFETY:` comment.
 #![allow(unsafe_code)] // Win32 clipboard, dialog, registry, taskbar and DWM APIs
@@ -9,16 +10,22 @@
 pub(crate) mod appearance;
 pub(crate) mod badge;
 mod caption;
+mod drag;
+mod drop;
 mod file_dialog;
 mod frame;
 mod frame_clock;
+mod rescale;
 mod screens;
 mod touchpad;
 
 pub(crate) use caption::set_maximize_button;
+pub(crate) use drag::drag_out;
+pub(crate) use drop::DropTarget;
 pub(crate) use file_dialog::{raise as raise_file_dialog, show as show_file_dialog};
 pub(crate) use frame::{keep_sizing_frame, request_inner_size};
 pub(crate) use frame_clock::FrameClock;
+pub(crate) use rescale::follow as follow_suggested_place;
 pub(crate) use screens::{watch as watch_screens, work_area};
 pub(crate) use touchpad::Touchpad;
 #[cfg(test)]

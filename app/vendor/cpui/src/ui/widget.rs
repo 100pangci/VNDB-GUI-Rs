@@ -8,6 +8,7 @@ use cpui_render::Rect;
 use super::{Kind, Ui};
 use crate::id::Id;
 use crate::input::Shortcut;
+use crate::layout::Side;
 use crate::style::{Align, Edges, Inset, Length, Style};
 
 /// A widget's interaction result.
@@ -33,6 +34,8 @@ pub struct Response {
     pub(crate) hovered: bool,
     pub(crate) pressed: bool,
     pub(crate) clicked: bool,
+    /// A mouse press began on the widget in this pass.
+    pub(crate) press_started: bool,
     pub(crate) clicks: u32,
     pub(crate) secondary_clicked: bool,
     pub(crate) middle_clicked: bool,
@@ -44,7 +47,7 @@ pub struct Response {
     pub(crate) changed: bool,
     pub(crate) submitted: bool,
     pub(crate) pasted: bool,
-    /// An alert's close button was pressed.
+    /// The close button of an alert or a badge was pressed.
     pub(crate) closed: bool,
 }
 
@@ -228,7 +231,8 @@ impl Response {
         self.clicks
     }
 
-    /// Counts an activation by keyboard as a single click, unless the pointer clicked.
+    /// Counts an activation as a single click, unless the pointer clicked: by keyboard, or by
+    /// letting go on a menu row after the press that opened the menu.
     pub(crate) fn activate(&mut self) {
         self.clicked = true;
         self.clicks = self.clicks.max(1);
@@ -341,8 +345,8 @@ impl Response {
         self.pasted
     }
 
-    /// Whether the [close button](Element::closable) of an alert was pressed, which is not a
-    /// [click](Self::clicked) on the alert.
+    /// Whether the [close button](Element::closable) of an alert or a badge was pressed, which is
+    /// not a [click](Self::clicked) on it.
     ///
     /// # Examples
     ///
@@ -616,7 +620,8 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
 
     /// Shows `text` in a tooltip when the pointer rests on the widget, or while it has the
     /// keyboard focus. Escape closes it, before an open dialog, and so does activating the widget,
-    /// until both the pointer and the focus have left it.
+    /// until both the pointer and the focus have left it. For another side, alignment or delay,
+    /// use [`Ui::tooltip_with`].
     ///
     /// # Examples
     ///
@@ -1189,8 +1194,23 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
             self.ui.ctx.maximize_button = Some(response.id);
         }
         self.describe(response.id, described, first);
+        // What only shows something, as plain text does, is not under the pointer by itself. It
+        // goes under its own parts, as the links of a paragraph.
+        let hit = |&(id, _): &(Id, u32)| id == response.id;
+        if self.tooltip.is_some() && !self.ui.ctx.widgets[parts..].iter().any(hit) {
+            let ctx = &mut *self.ui.ctx;
+            ctx.widgets.insert(parts, (response.id, first as u32));
+            ctx.decorations.push((response.id, first as u32));
+        }
         if let Some(text) = self.tooltip.take() {
-            self.ui.tooltip_range(&response, text, self.tooltip_key);
+            self.ui.tooltip_range(
+                &response,
+                text,
+                self.tooltip_key,
+                Side::Bottom,
+                Align::Start,
+                None,
+            );
         }
         response
     }

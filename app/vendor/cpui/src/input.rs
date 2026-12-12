@@ -800,6 +800,13 @@ pub struct Input {
     pub dropped: Vec<std::path::PathBuf>,
     /// Files are being dragged over the window.
     pub file_hover: bool,
+    /// Text, such as a selection or a link, dropped onto the window from another program.
+    pub dropped_text: Option<String>,
+    /// Text is being dragged over the window.
+    pub text_hover: bool,
+    /// How a drag out of the window to another program ended, from
+    /// [`FrameOutput::drag_out`](crate::FrameOutput::drag_out).
+    pub drag_ended: Option<crate::DragEnd>,
     /// The [`FrameOutput::file_dialog`](crate::FrameOutput::file_dialog) id and chosen paths of a
     /// closed file dialog. The paths are empty if it was cancelled.
     pub file_dialog: Option<(crate::Id, Vec<std::path::PathBuf>)>,
@@ -808,9 +815,9 @@ pub struct Input {
     pub file_dialog_unavailable: Option<crate::Id>,
     /// Frame time, `None` for now. Fix it in tests for reproducible transitions.
     pub time: Option<crate::platform::Instant>,
-    /// The keys added with [`push_key`](Input::push_key), each with the length `text` had then.
     /// The wheel came with Control held by its own account, as a Windows touchpad pinch does.
     pub(crate) wheel_control: bool,
+    /// The keys added with [`push_key`](Input::push_key), each with the length `text` had then.
     key_text: Vec<(Key, usize)>,
     /// Text and keys held back for a later pass, as in `text` and `key_text`.
     held_text: String,
@@ -839,6 +846,37 @@ impl Input {
     pub fn push_key(&mut self, key: Key) {
         self.keys.push(key);
         self.key_text.push((key, self.text.len()));
+    }
+
+    /// Adds a key pressed with the modifier keys held, as a window delivers it: the shortcut
+    /// itself, the editing key it stands for, as Command or Control with Z stands for
+    /// [`Key::Undo`], and the space the Space key types.
+    ///
+    /// Other text is not added: what a character key types, or what a shortcut that pastes puts
+    /// in, comes in [`text`](Input::text). Shift and the command key held past the press are
+    /// [`shift`](Input::shift) and [`command`](Input::command).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Context, Key, Shortcut, Theme};
+    ///
+    /// let mut ctx = Context::new(Theme::light());
+    /// ctx.input.push_shortcut(Shortcut::command('z'));
+    /// assert_eq!(ctx.input.shortcuts, [Shortcut::command('z')]);
+    /// assert_eq!(ctx.input.keys, [Key::Undo]);
+    /// ```
+    pub fn push_shortcut(&mut self, shortcut: Shortcut) {
+        self.shortcuts.push(shortcut);
+        if shortcut.pastes() {
+            return;
+        }
+        if let Some(key) = shortcut.editing() {
+            self.push_key(key);
+            if key == Key::Space {
+                self.text.push(' ');
+            }
+        }
     }
 
     /// Holds back what arrived after the first key that later input has to follow: a key with
@@ -898,7 +936,9 @@ impl Input {
         self.keys.clear();
         self.key_text.clear();
         self.dropped.clear();
+        self.dropped_text = None;
         (self.file_dialog, self.file_dialog_unavailable) = (None, None);
+        self.drag_ended = None;
         self.shortcuts.clear();
         self.text.clear();
     }

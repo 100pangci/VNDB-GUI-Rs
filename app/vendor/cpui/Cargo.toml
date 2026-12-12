@@ -13,12 +13,16 @@
 edition = "2024"
 rust-version = "1.89"
 name = "cpui"
-version = "0.2.0"
+version = "0.3.0"
 authors = [
     "Chenyme",
     "DEEIX AI",
 ]
 build = false
+exclude = [
+    "tests/integration/",
+    "tests/fixtures/",
+]
 publish = true
 autolib = false
 autobins = false
@@ -105,10 +109,6 @@ name = "i18n"
 path = "tests/i18n.rs"
 
 [[test]]
-name = "integration"
-path = "tests/integration/main.rs"
-
-[[test]]
 name = "zero_alloc"
 path = "tests/zero_alloc.rs"
 
@@ -119,11 +119,11 @@ version = "0.25"
 version = "0.34"
 
 [dependencies.cpui-icons]
-version = "0.2.0"
+version = "0.3.0"
 default-features = false
 
 [dependencies.cpui-render]
-version = "0.2.0"
+version = "0.3.0"
 
 [dependencies.fluent-bundle]
 version = "0.16"
@@ -160,7 +160,7 @@ version = "0.3"
 version = "1"
 
 [dependencies.winit]
-version = "0.30"
+version = "0.30.13"
 features = ["android-native-activity"]
 
 [dependencies.zune-jpeg]
@@ -208,6 +208,7 @@ version = "0.2"
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "0.3"
 features = [
+    "Clipboard",
     "Document",
     "Element",
     "HtmlCanvasElement",
@@ -233,7 +234,14 @@ version = "0.62"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectManipulation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
 ]
 
 [target."cfg(windows)".dependencies.windows-core]

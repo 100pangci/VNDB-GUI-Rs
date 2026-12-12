@@ -207,7 +207,19 @@ impl Bitmap {
         (self.width, self.height)
     }
 
-    pub(crate) fn rgba(&self) -> &[u8] {
+    /// The pixels, row by row from the top left, four bytes each: red, green, blue and alpha,
+    /// not premultiplied. It is `width × height × 4` bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Bitmap;
+    ///
+    /// let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255];
+    /// let bitmap = Bitmap::from_rgba(2, 1, rgba.clone()).unwrap();
+    /// assert_eq!(bitmap.rgba(), rgba);
+    /// ```
+    pub fn rgba(&self) -> &[u8] {
         &self.rgba
     }
 

@@ -1,8 +1,9 @@
 //! Containers and their style methods.
 
-use cpui_render::Color;
+use cpui_render::{Color, FontKind, FontWeight};
 
 use super::scroll::{ScrollSetup, Scrollbar};
+use super::text::InheritedFont;
 use super::{Kind, Response, Ui};
 use crate::element::Content;
 use crate::layout::Place;
@@ -40,6 +41,7 @@ pub struct Container<'u, 'a> {
     text_size: Option<f32>,
     line_height: Option<f32>,
     tabular_nums: Option<bool>,
+    font: InheritedFont,
     /// Looks for hover, press and focus within.
     hover: Look,
     active: Look,
@@ -102,6 +104,7 @@ impl<'u, 'a> Container<'u, 'a> {
             text_size: None,
             line_height: None,
             tabular_nums: None,
+            font: InheritedFont::default(),
             hover: Look::default(),
             active: Look::default(),
             focus: Look::default(),
@@ -500,6 +503,249 @@ impl<'u, 'a> Container<'u, 'a> {
         self
     }
 
+    /// The weight of text and rich text inside, unless it sets its own: from the font's own weights, and a
+    /// font without a heavier one gets wider strokes. The text of built-in widgets that have a
+    /// weight of their own, such as headings and titles, keeps it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::FontWeight;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_weight(FontWeight(650)).children(|ui| {
+    ///     ui.text("Total");
+    ///     ui.text("$120");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_weight(mut self, weight: FontWeight) -> Self {
+        self.font.weight = Some(weight);
+        self
+    }
+
+    /// Weight 100 ([`FontWeight::THIN`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_thin().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_thin(self) -> Self {
+        self.font_weight(FontWeight::THIN)
+    }
+
+    /// Weight 200 ([`FontWeight::EXTRA_LIGHT`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_extralight().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_extralight(self) -> Self {
+        self.font_weight(FontWeight::EXTRA_LIGHT)
+    }
+
+    /// Weight 300 ([`FontWeight::LIGHT`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_light().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_light(self) -> Self {
+        self.font_weight(FontWeight::LIGHT)
+    }
+
+    /// Weight 400 ([`FontWeight::NORMAL`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_normal().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_normal(self) -> Self {
+        self.font_weight(FontWeight::NORMAL)
+    }
+
+    /// Weight 500 ([`FontWeight::MEDIUM`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_medium().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_medium(self) -> Self {
+        self.font_weight(FontWeight::MEDIUM)
+    }
+
+    /// Weight 600 ([`FontWeight::SEMIBOLD`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_semibold().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_semibold(self) -> Self {
+        self.font_weight(FontWeight::SEMIBOLD)
+    }
+
+    /// Weight 700 ([`FontWeight::BOLD`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_bold().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_bold(self) -> Self {
+        self.font_weight(FontWeight::BOLD)
+    }
+
+    /// Weight 800 ([`FontWeight::EXTRA_BOLD`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_extrabold().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_extrabold(self) -> Self {
+        self.font_weight(FontWeight::EXTRA_BOLD)
+    }
+
+    /// Weight 900 ([`FontWeight::BLACK`]) for text inside; see
+    /// [`font_weight`](Container::font_weight).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font_black().children(|ui| {
+    ///     ui.text("Every line of this group");
+    ///     ui.text("has the same weight.");
+    /// });
+    /// # });
+    /// ```
+    pub fn font_black(self) -> Self {
+        self.font_weight(FontWeight::BLACK)
+    }
+
+    /// Italic text inside.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().italic().children(|ui| {
+    ///     ui.text("A quotation");
+    ///     ui.text("and its source");
+    /// });
+    /// # });
+    /// ```
+    pub fn italic(mut self) -> Self {
+        self.font.italic = Some(true);
+        self
+    }
+
+    /// Upright text inside, in place of the italic a container around gives.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().italic().children(|ui| {
+    ///     ui.text("A quotation");
+    ///     ui.row().not_italic().children(|ui| {
+    ///         ui.text("Its source");
+    ///     });
+    /// });
+    /// # });
+    /// ```
+    pub fn not_italic(mut self) -> Self {
+        self.font.italic = Some(false);
+        self
+    }
+
+    /// Monospaced font for text inside; short for `.font(FontKind::Mono)`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().mono().children(|ui| {
+    ///     ui.text("let x = 42;");
+    ///     ui.text("let y = x + 1;");
+    /// });
+    /// # });
+    /// ```
+    pub fn mono(self) -> Self {
+        self.font(FontKind::Mono)
+    }
+
+    /// The font of text inside: a built-in kind, or a stack registered with
+    /// [`Options::fonts`](crate::Options::fonts).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::FontKind;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.column().font(FontKind::Math).children(|ui| {
+    ///     ui.text("∑ aᵢ ≤ ∫ f(x) dx");
+    /// });
+    /// # });
+    /// ```
+    pub fn font(mut self, font: FontKind) -> Self {
+        self.font.kind = Some(font);
+        self
+    }
+
     /// The height of each line of the text and rich text inside, in logical pixels. Headings,
     /// titles and the text of built-in widgets keep their own.
     ///
@@ -705,7 +951,8 @@ impl<'u, 'a> Container<'u, 'a> {
     /// double click there does what it does on the title bar, such as zoom or maximize, and a
     /// right click shows the [window menu](Ui::show_window_menu). The
     /// widgets inside keep their clicks. Disabled, it does neither; a scroll area or an overlay
-    /// ignores it.
+    /// ignores it. What only moves the window, with clicks of its own, calls
+    /// [`Ui::drag_window`] instead.
     ///
     /// # Examples
     ///
@@ -871,12 +1118,19 @@ impl<'u, 'a> Container<'u, 'a> {
         self.placed = true;
         let ui = &mut *self.ui;
         let disabled = ui.disabled;
-        let outer = (ui.text_color, ui.text_size, ui.line_height, ui.tabular_nums);
+        let outer = (
+            ui.text_color,
+            ui.text_size,
+            ui.line_height,
+            ui.tabular_nums,
+            ui.font,
+        );
         ui.disabled |= self.disabled;
         ui.tabular_nums = self.tabular_nums.unwrap_or(ui.tabular_nums);
         ui.text_color = self.text_color.or(ui.text_color);
         ui.text_size = self.text_size.or(ui.text_size);
         ui.line_height = self.line_height.or(ui.line_height);
+        ui.font = self.font.over(ui.font);
         let states = !(self.hover.is_empty() && self.active.is_empty() && self.focus.is_empty());
         let (result, response) = match self.mode {
             Mode::Plain => {
@@ -896,8 +1150,7 @@ impl<'u, 'a> Container<'u, 'a> {
                     let inside = ctx.widgets[widgets + 1..].iter().map(|&(w, _)| w);
                     ctx.title_bar_widgets.extend(inside);
                     if ui.ctx.active == Some(id) && ui.ctx.dragged() {
-                        ui.drag_window();
-                        ui.ctx.active = None;
+                        (ui.ctx.drag_window, ui.ctx.active) = (true, None);
                     } else if response.double_clicked() {
                         ui.ctx.title_bar_double_click = true;
                     } else if ui.ctx.secondary == Some(id) {
@@ -943,7 +1196,13 @@ impl<'u, 'a> Container<'u, 'a> {
             }
         };
         ui.disabled = disabled;
-        (ui.text_color, ui.text_size, ui.line_height, ui.tabular_nums) = outer;
+        (
+            ui.text_color,
+            ui.text_size,
+            ui.line_height,
+            ui.tabular_nums,
+            ui.font,
+        ) = outer;
         (result, response)
     }
 }

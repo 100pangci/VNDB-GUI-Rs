@@ -61,6 +61,8 @@ pub(crate) struct Access {
     pub(crate) position_in_set: Option<usize>,
     /// Bounds from its own hit areas rather than its node: a link inside a paragraph.
     pub(crate) own_rect: bool,
+    /// Speaks for its text, as a button does whatever its role: the text in it is not listed.
+    pub(crate) speaks: bool,
 }
 
 impl Access {
@@ -98,6 +100,7 @@ impl Access {
             size_of_set: None,
             position_in_set: None,
             own_rect: false,
+            speaks: false,
         }
     }
 
@@ -219,12 +222,14 @@ impl Context {
                 {
                     return false;
                 }
-                // An alert speaks for its text, but its close button is listed.
+                // An alert or a badge speaks for its text, but its close button is listed.
                 let button = self.access[i].role == Role::Button;
                 let mut ancestor = parents[i];
                 while let Some(p) = ancestor {
                     let role = self.access[p].role;
-                    if hidden[p] || speaks_for_children(role) && !(button && role == Role::Alert) {
+                    let listed = button && matches!(role, Role::Alert | Role::Label);
+                    if hidden[p] || (speaks_for_children(role) || self.access[p].speaks) && !listed
+                    {
                         return false;
                     }
                     ancestor = parents[p];
@@ -506,7 +511,7 @@ fn actions(role: Role) -> &'static [Action] {
             Action::Decrement,
         ],
         // Splitters move with arrow keys, but the direction depends on orientation: no increment.
-        Role::TabList | Role::Splitter => &[Action::Focus],
+        Role::TabList | Role::Splitter | Role::TitleBar => &[Action::Focus],
         _ => &[],
     }
 }

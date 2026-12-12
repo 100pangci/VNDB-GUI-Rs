@@ -1082,7 +1082,7 @@ fn picker(
     placeholder: Range<u32>,
     width: Option<Sizing>,
 ) -> Response {
-    let mut button = ui.popup_button(KeySet::ACTIVATE);
+    let mut button = ui.popup_button(KeySet::ACTIVATE, false);
     let t = ui.ctx.theme;
     let ranged = matches!(pick, Pick::Range(_));
 

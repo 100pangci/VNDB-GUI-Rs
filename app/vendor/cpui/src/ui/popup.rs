@@ -20,6 +20,8 @@ use crate::style::{Align, Edges, Sizing, Style};
 
 /// How long the pointer rests on a widget before its tooltip shows.
 const TOOLTIP_DELAY: Duration = Duration::from_millis(100);
+/// The widest a tooltip grows before its text wraps.
+const TOOLTIP_WIDTH: f32 = 320.0;
 /// After a tooltip, how long the next one shows without that wait: moving along a toolbar
 /// names each button at once.
 const TOOLTIP_WARM: Duration = Duration::from_millis(500);
@@ -53,19 +55,189 @@ fn dialog_id(key: impl Hash) -> Id {
     Id::ROOT.with(("dialog", key))
 }
 
+/// A tooltip being set up, created by [`Ui::tooltip_with`] and shown when dropped, after its settings
+/// are chained. It holds the [`Ui`] until then, so finish the statement before drawing more.
+///
+/// # Examples
+///
+/// ```
+/// # use cpui::Side;
+/// # cpui::doctest::show(move |ui| {
+/// let save = ui.button("Save").response();
+/// ui.tooltip_with(&save, "Writes the file").side(Side::Top);
+/// # });
+/// ```
+pub struct Tooltip<'u, 'a> {
+    ui: &'u mut Ui<'a>,
+    target: Response,
+    text: Range<u32>,
+    side: Side,
+    align: Align,
+    delay: Option<Duration>,
+}
+
+impl<'u, 'a> Tooltip<'u, 'a> {
+    pub(super) fn new(ui: &'u mut Ui<'a>, target: Response, text: Range<u32>) -> Self {
+        Tooltip {
+            ui,
+            target,
+            text,
+            side: Side::Bottom,
+            align: Align::Start,
+            delay: None,
+        }
+    }
+
+    /// The side of the widget to appear on, below by default. Without room there, it appears
+    /// on the opposite side.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Side;
+    /// # cpui::doctest::show(move |ui| {
+    /// let save = ui.button("Save").response();
+    /// ui.tooltip_with(&save, "Writes the file").side(Side::Top);
+    /// # });
+    /// ```
+    pub fn side(mut self, side: Side) -> Self {
+        self.side = side;
+        self
+    }
+
+    /// Where along that side: [`Align::Start`] lines it up with the start of the widget, the
+    /// default, [`Align::Center`] centers it on it and [`Align::End`] lines up the ends.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Align;
+    /// # cpui::doctest::show(move |ui| {
+    /// let save = ui.button("Save").response();
+    /// ui.tooltip_with(&save, "Writes the file").align(Align::Center);
+    /// # });
+    /// ```
+    pub fn align(mut self, align: Align) -> Self {
+        self.align = align;
+        self
+    }
+
+    /// How long the pointer rests on the widget before the tooltip shows, 100 ms by default.
+    /// A set delay applies to every showing; only the default keeps the quicker repeat after
+    /// another tooltip.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # cpui::doctest::show(move |ui| {
+    /// let save = ui.button("Save").response();
+    /// ui.tooltip_with(&save, "Writes the file").delay(Duration::from_millis(600));
+    /// # });
+    /// ```
+    pub fn delay(mut self, delay: Duration) -> Self {
+        self.delay = Some(delay);
+        self
+    }
+
+    /// Shows the content declared by `f` in the tooltip instead of its text, such as a title
+    /// over a line that explains it. The text stays what assistive technology reads.
+    ///
+    /// Inside, text is small and the theme's grays are those of the tooltip, so that muted text,
+    /// key caps and separators show on it as they do on the window. A tooltip goes as the
+    /// pointer leaves its widget, so it is for content to read, and controls inside are
+    /// disabled: content to click belongs in a [`hover_card`](Ui::hover_card). Returns the
+    /// result of `f`, or `None` while the tooltip does not show.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let save = ui.button("Save").response();
+    /// ui.tooltip_with(&save, "Save: writes the file to disk").children(|ui| {
+    ///     ui.text("Save").font_medium();
+    ///     ui.text("Writes the file to disk");
+    /// });
+    /// # });
+    /// ```
+    pub fn children<R>(self, f: impl FnOnce(&mut Ui<'a>) -> R) -> Option<R> {
+        // Shown here, not when dropped.
+        let mut tooltip = std::mem::ManuallyDrop::new(self);
+        let Tooltip {
+            ui,
+            target,
+            text,
+            side,
+            align,
+            delay,
+        } = &mut *tooltip;
+        let (place, style) = ((*side, *align, *delay), Style::column().gap(2));
+        ui.tooltip_layer(target, text.clone(), place, style, |ui| {
+            let theme = ui.ctx.theme.on_tooltip();
+            ui.with_theme(theme, |ui| {
+                ui.text_size = Some(ui.ctx.theme.font_size_sm);
+                let outer = std::mem::replace(&mut ui.disabled, true);
+                let result = f(ui);
+                ui.disabled = outer;
+                result
+            })
+        })
+    }
+}
+
+impl Drop for Tooltip<'_, '_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let Tooltip {
+                ui,
+                target,
+                text,
+                side,
+                align,
+                delay,
+            } = self;
+            ui.tooltip_range(target, text.clone(), None, *side, *align, *delay);
+        }
+    }
+}
+
 impl<'a> Ui<'a> {
-    /// Shows the tooltip `text` (a range of `strings`) below `target` once the pointer rests on it,
-    /// or while it has the keyboard focus. Escape and activating `target` close it until both
-    /// leave.
+    /// Shows the tooltip `text` (a range of `strings`) on `side` of `target` once the pointer
+    /// rests on it, or while it has the keyboard focus. Escape and activating `target` close it
+    /// until both leave.
     pub(super) fn tooltip_range(
         &mut self,
         target: &Response,
         text: Range<u32>,
         key: Option<Shortcut>,
+        side: Side,
+        align: Align,
+        delay: Option<Duration>,
     ) {
+        let (place, style) = ((side, align, delay), Style::row().gap(8));
+        self.tooltip_layer(target, text.clone(), place, style, |ui| {
+            let t = ui.ctx.theme;
+            ui.text_from(text).text_sm().text_color(t.tooltip_foreground);
+            if let Some(key) = key {
+                let color = t.tooltip_foreground.alpha(0.6);
+                ui.widget_text(key).text_sm().text_color(color);
+            }
+        });
+    }
+
+    /// The tooltip of `target`, described to assistive technology by `text`, laid out by `style`
+    /// around what `f` declares while it shows; `place` is its side, alignment and delay.
+    fn tooltip_layer<R>(
+        &mut self,
+        target: &Response,
+        text: Range<u32>,
+        (side, align, delay): (Side, Align, Option<Duration>),
+        style: Style,
+        f: impl FnOnce(&mut Ui<'a>) -> R,
+    ) -> Option<R> {
         let ctx = &mut *self.ctx;
         if let Some(access) = ctx.access.iter_mut().rev().find(|a| a.is_of(target.id)) {
-            access.tooltip = text.clone();
+            access.tooltip = text;
         }
         let now = ctx.now();
         let closer = target.id.with("tooltip");
@@ -79,14 +251,19 @@ impl<'a> Ui<'a> {
         }
         let hidden = ctx.tooltip_hidden == Some(target.id);
         let resting = target.hovered && !ctx.input.down && !ctx.tooltip_pressed;
+        let wait = delay.unwrap_or(TOOLTIP_DELAY);
         let rested = resting
             && ctx.hot_since.is_some_and(|since| {
-                let at = since + TOOLTIP_DELAY;
-                let warm = ctx.tooltip_at.is_some_and(|shown| now < shown + TOOLTIP_WARM);
-                if now < at && !warm {
+                // A delay too long for the clock never comes due.
+                let at = since.checked_add(wait);
+                // Moving along a toolbar after another tooltip skips the default wait.
+                let warm = delay.is_none()
+                    && ctx.tooltip_at.is_some_and(|shown| now < shown + TOOLTIP_WARM);
+                let due = at.is_some_and(|at| now >= at);
+                if let Some(at) = at.filter(|at| now < *at && !warm) {
                     ctx.wake_at(at);
                 }
-                now >= at || warm
+                due || warm
             });
         let open = !hidden && (keyboard || rested);
         if open {
@@ -94,27 +271,27 @@ impl<'a> Ui<'a> {
         }
         let shown = self.float_shown(closer, open);
         if shown <= 0.0 {
-            return;
+            return None;
         }
         let t = self.ctx.theme;
-        let style = Style::row()
-            .gap(8)
+        let style = style
+            .max_w(t.wider(TOOLTIP_WIDTH))
             .padding(Edges::xy(8.0, 4.0))
             .bg(t.tooltip)
             .rounded(t.radius_sm)
             .opacity(shown);
-        let (_, id, node) = self.float_layer(Place::Below(target.last_rect), style, false, |ui| {
-            ui.text_from(text).text_sm().text_color(t.tooltip_foreground);
-            if let Some(key) = key {
-                let color = t.tooltip_foreground.alpha(0.6);
-                ui.widget_text(key).text_sm().text_color(color);
-            }
-        });
+        let place = Place::Anchored {
+            anchor: target.last_rect,
+            side,
+            align,
+        };
+        let (result, id, node) = self.float_layer(place, style, false, f);
         if open {
             // Over everything, it takes Escape first, as in a dialog.
             self.ctx.register_closer_at(closer, node);
             self.describe(id, node, accesskit::Role::Tooltip);
         }
+        Some(result)
     }
 
     /// A popover below `trigger`, toggled by clicking it. [`side`](Popover::side) and
@@ -198,11 +375,13 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// A menu below `trigger`, toggled by clicking it: the actions behind a "More" button.
+    /// A menu below `trigger`, toggled by pressing it: the actions behind a "More" button.
     /// [`side`](DropdownMenu::side) and [`align`](DropdownMenu::align) place it elsewhere around
     /// the trigger.
     ///
-    /// Up and down move between items; Enter chooses. A choice, Escape or outside press closes
+    /// With the mouse button held down since the press, letting go on an item chooses it, and
+    /// letting go away from the menu closes it; a click leaves it open. A touch and the keyboard
+    /// toggle it as a click does. Up and down move between items; Enter chooses. A choice, Escape or outside press closes
     /// it, and a choice or Escape returns focus to the trigger. For other content, such as a
     /// form, use [`Ui::popover`].
     ///
@@ -294,6 +473,29 @@ impl<'a> Ui<'a> {
         self.end_dialog(dialog_id(key));
     }
 
+    /// Whether the user closed the dialog `key` in this frame, with Escape, a click on the scrim,
+    /// by dragging a drawer down, or with the cancel button of an alert dialog. It is not true
+    /// for [`close_dialog`](Self::close_dialog), nor for confirming an alert dialog, which the
+    /// app does itself. Ask after the dialog is declared, as for `confirmed`: it is for what
+    /// should follow a dismissal, such as discarding a draft.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut draft = String::new();
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.dialog("rename").title("Rename").children(|ui| {
+    ///     ui.text_input(&mut draft);
+    /// });
+    /// if ui.dialog_dismissed("rename") {
+    ///     draft.clear();
+    /// }
+    /// # });
+    /// ```
+    pub fn dialog_dismissed(&self, key: impl Hash) -> bool {
+        self.ctx.dismissed.contains(&dialog_id(key))
+    }
+
     /// Whether the dialog `key` is open.
     ///
     /// # Examples
@@ -312,7 +514,8 @@ impl<'a> Ui<'a> {
 
     /// A modal dialog over the window, shown while the dialog `key` is open.
     ///
-    /// Open it with [`Ui::open_dialog`]. Escape or a click on the scrim closes it.
+    /// Open it with [`Ui::open_dialog`]. Escape or a click on the scrim closes it, which
+    /// [`Ui::dialog_dismissed`] tells.
     ///
     /// # Examples
     ///
@@ -342,7 +545,7 @@ impl<'a> Ui<'a> {
     /// the dialog `key` is open. It is for more than a dialog holds, such as settings or details.
     ///
     /// Open it with [`Ui::open_dialog`] and close it with [`Ui::close_dialog`]. Escape or a click
-    /// on the scrim closes it too.
+    /// on the scrim closes it too, which [`Ui::dialog_dismissed`] tells.
     ///
     /// The content is a column as tall as the sheet. [`Ui::spacer`] pushes what follows it to
     /// the bottom, where the buttons go; a long part scrolls inside [`Ui::scroll`] with `fill`.
@@ -381,7 +584,7 @@ impl<'a> Ui<'a> {
     ///
     /// [`open_dialog`](Ui::open_dialog) and [`close_dialog`](Ui::close_dialog) open and close
     /// it by `key`. Escape, a click on the scrim, and dragging it down by its handle close it
-    /// too.
+    /// too, which [`dialog_dismissed`](Ui::dialog_dismissed) tells.
     ///
     /// # Examples
     ///
@@ -468,10 +671,35 @@ impl<'a> Ui<'a> {
             return true;
         }
         let input = &self.ctx.input;
-        let Some((x, y)) = input.pointer.filter(|_| input.pressed) else {
+        // Also the release of a press that opened a menu, where the pointer was taken off it.
+        let held = input.released && self.ctx.menu_held.is_some();
+        let Some((x, y)) = input.pointer.filter(|_| input.pressed || held) else {
             return false;
         };
         !self.ctx.pointer_inside(panel) && !anchor.contains(x, y)
+    }
+
+    /// Whether a menu's trigger toggles its menu now. The press of the mouse's primary button
+    /// does, so that the button can stay down while the pointer moves to a row and lets go on it
+    /// (see [`menu_released_on`](Self::menu_released_on)); the click that follows is not a second
+    /// toggle. A touch, an assistive technology and the keyboard (`activated`) toggle by click.
+    pub(super) fn menu_toggle(&mut self, trigger: &Response, activated: bool) -> bool {
+        if trigger.press_started {
+            self.ctx.menu_held = Some(trigger.id);
+            return true;
+        }
+        if trigger.clicked {
+            return self.ctx.menu_held != Some(trigger.id);
+        }
+        activated
+    }
+
+    /// Whether the primary button, pressed on a menu's trigger, is let go on `row` after the
+    /// pointer moved: the row is chosen, as when it is pressed and released. A release where the
+    /// button was pressed, as in a click, only leaves the menu open.
+    pub(super) fn menu_released_on(&self, row: &Response) -> bool {
+        let ctx = &*self.ctx;
+        ctx.menu_held.is_some() && ctx.input.released && row.hovered && ctx.moved_from_press()
     }
 
     /// Shows or hides the popup `id` when `toggle`, and keeps it for this frame: a popup whose
@@ -511,13 +739,19 @@ impl<'a> Ui<'a> {
         *seen = frame;
         let scrim = self.peek_id(Kind::Overlay);
         if self.ctx.escape_closes(scrim) || (scrim_closes && self.ctx.clicked == Some(scrim)) {
-            self.end_dialog(id);
+            self.dismiss_dialog(id);
             return false;
         }
         // Nothing in the dialog can have taken focus before its first declaration.
         let before = (self.ctx.focus, self.ctx.focus_visible);
         self.ctx.dialog_focus.entry(id).or_insert(before);
         true
+    }
+
+    /// Closes the dialog `id` as the user's doing: see [`dialog_dismissed`](Self::dialog_dismissed).
+    fn dismiss_dialog(&mut self, id: Id) {
+        self.ctx.dismissed.push(id);
+        self.end_dialog(id);
     }
 
     /// Closes the dialog `id` and gives focus back to the widget that had it before the dialog
@@ -1167,15 +1401,12 @@ impl<'a> DropdownMenu<'_, 'a> {
     /// ```
     pub fn children<R>(self, f: impl FnOnce(&mut Ui<'a>) -> R) -> Option<R> {
         let ui = self.ui;
-        let (id, anchor, clicked) = (
-            self.trigger.id,
-            self.trigger.last_rect,
-            self.trigger.clicked,
-        );
-        let mut open = ui.popup_toggle(id, clicked).0;
+        let (id, anchor) = (self.trigger.id, self.trigger.last_rect);
+        let toggle = ui.menu_toggle(&self.trigger, false);
+        let mut open = ui.popup_toggle(id, toggle).0;
         if open {
             (ui.ctx).claim_keys(KeySet::of(&[Key::Up, Key::Down]));
-            open = clicked || !ui.popup_dismissed(id, anchor);
+            open = toggle || !ui.popup_dismissed(id, anchor);
         }
         let shown = ui.float_shown(id.with("dropdown menu"), open);
         if shown <= 0.0 {
@@ -1518,18 +1749,14 @@ impl<'a> Drawer<'_, 'a> {
                 let from = *drag.from.get_or_insert(y - drag.down);
                 drag.down = (y - from).max(0.0);
             }
+            ui.ctx.hold_length(self.id, 1, drag.down);
         } else {
             let released = drag.from.take().is_some() && input.released && !input.cancel;
             if open && released && drag.down > DRAWER_DISMISS.min(height / 3.0) {
-                ui.end_dialog(self.id);
+                ui.dismiss_dialog(self.id);
                 open = false;
             } else if open && drag.down > 0.0 {
-                drag.down = if drag.down < 0.5 {
-                    0.0
-                } else {
-                    drag.down * 0.75
-                };
-                ui.ctx.repaint = true;
+                drag.down = ui.ctx.animate_length(self.id, 1, 0.0, REVEAL);
             }
         }
         let shown = ui.dialog_shown(self.id, open);
@@ -1732,7 +1959,9 @@ impl AlertDialog<'_, '_> {
             // Presses on the backdrop or panel padding keep the chosen button focused.
             ui.ctx.focus_claimed = true;
         }
-        if cancel.clicked || confirm.clicked {
+        if cancel.clicked {
+            ui.dismiss_dialog(id);
+        } else if confirm.clicked {
             ui.end_dialog(id);
         }
         confirm.clicked

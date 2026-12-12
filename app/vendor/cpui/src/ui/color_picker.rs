@@ -143,6 +143,19 @@ impl Hsv {
     }
 }
 
+/// A color as `#RRGGBB`, followed by an opacity as `AA` when there is one.
+struct Hex(Color, Option<f32>);
+
+impl std::fmt::Display for Hex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{:06X}", key(self.0))?;
+        match self.1 {
+            Some(opacity) => write!(f, "{:02X}", byte(opacity)),
+            None => Ok(()),
+        }
+    }
+}
+
 fn hsv(h: f32, s: f32, v: f32) -> Color {
     let c = v * s;
     let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
@@ -355,11 +368,8 @@ impl Widget for ColorPicker<'_> {
         let mut color = before;
         // What the user did this frame, if anything.
         let mut chosen = None;
-        let mut button = ui.popup_button(KeySet::ACTIVATE);
-        let code = match alpha {
-            true => ui.push_text(format_args!("#{:06X}{:02X}", key(color), byte(color.a))),
-            false => ui.push_text(format_args!("#{:06X}", key(color))),
-        };
+        let mut button = ui.popup_button(KeySet::ACTIVATE, false);
+        let code = ui.push_text(Hex(color, alpha.then_some(color.a)));
         let frame = (Sizing::Fit, t.control_height, 8.0, 8.0);
         let (node, ()) = ui.popup_button_box(&button, frame, |ui| {
             let swatch =
@@ -482,10 +492,7 @@ impl Widget for ColorPicker<'_> {
                         if ui.ctx.focus != Some(field) || touched {
                             use std::fmt::Write as _;
                             text.clear();
-                            let _ = write!(text, "#{:06X}", key(shown));
-                            if alpha {
-                                let _ = write!(text, "{:02X}", byte(opacity));
-                            }
+                            let _ = write!(text, "{}", Hex(shown, alpha.then_some(opacity)));
                         }
                         let changed = ui.text_input(&mut text).w_fill().small().changed();
                         changed.then(|| parse(&text)).flatten()
@@ -532,14 +539,7 @@ impl Widget for ColorPicker<'_> {
                                 ui.ctx.tree.close();
                                 if let Some(&(_, node)) = ui.ctx.widgets.last() {
                                     ui.focus_order(id, node);
-                                    let name = match alpha {
-                                        true => ui.push_text(format_args!(
-                                            "#{:06X}{:02X}",
-                                            key(preset),
-                                            byte(preset.a)
-                                        )),
-                                        false => ui.push_text(format_args!("#{:06X}", key(preset))),
-                                    };
+                                    let name = ui.push_text(Hex(preset, alpha.then_some(preset.a)));
                                     let access = ui.describe(id, node, accesskit::Role::Button);
                                     access.label = name;
                                 }

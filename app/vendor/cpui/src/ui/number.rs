@@ -1,6 +1,6 @@
 //! Number input and number types.
 
-use std::fmt::Write as _;
+use std::fmt;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
@@ -55,7 +55,7 @@ pub trait Num: Copy + PartialOrd + sealed::Sealed {
     fn parse(text: &str) -> Option<Self>;
     /// Floats keep `decimals` places.
     #[doc(hidden)]
-    fn write_to(self, decimals: usize, out: &mut String);
+    fn write_to(self, decimals: usize, out: &mut dyn fmt::Write);
     /// Two NaNs are equal, or a widget bound to NaN would report a change every frame.
     #[doc(hidden)]
     fn same(self, other: Self) -> bool;
@@ -111,7 +111,7 @@ macro_rules! integers {
                     value.is_finite().then(|| Self::from_f64(value))
                 })
             }
-            fn write_to(self, _decimals: usize, out: &mut String) {
+            fn write_to(self, _decimals: usize, out: &mut dyn fmt::Write) {
                 let _ = write!(out, "{self}");
             }
             fn same(self, other: Self) -> bool {
@@ -170,7 +170,7 @@ macro_rules! floats {
             fn parse(text: &str) -> Option<Self> {
                 text.parse::<$t>().ok().filter(|value| value.is_finite())
             }
-            fn write_to(self, decimals: usize, out: &mut String) {
+            fn write_to(self, decimals: usize, out: &mut dyn fmt::Write) {
                 let _ = write!(out, "{self:.decimals$}");
             }
             fn same(self, other: Self) -> bool {
@@ -417,11 +417,14 @@ impl<N: Num> Widget for NumberInput<'_, N> {
         let gap = ui.ctx.theme.spacing / 2.0;
         // Room for the widest value, up to about ten digits, so that the field stays readable in
         // a row sized to its content. A fixed width is kept as given.
-        let ends = [lo, hi].map(|end| {
-            let mut text = String::new();
-            end.write_to(decimals, &mut text);
-            text
-        });
+        struct End<N>(N, usize);
+        impl<N: Num> fmt::Display for End<N> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.write_to(self.1, f);
+                Ok(())
+            }
+        }
+        let ends = [End(lo, decimals), End(hi, decimals)];
         let font = size.font(&ui.ctx.theme);
         let widest = match width {
             Sizing::Fixed(_) => 0.0,

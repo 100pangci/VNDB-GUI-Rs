@@ -133,7 +133,7 @@ impl Theme {
             foreground: Color::hex(0x18181b),
             surface: Color::hex(0xffffff),
             muted: Color::hex(0xf4f4f5),
-            muted_foreground: Color::hex(0x71717a),
+            muted_foreground: Color::hex(0x6d6d76),
             border: Color::hex(0xe4e4e7),
             border_strong: Color::hex(0xc4c4cc),
             accent: Color::hex(0x2563eb),
@@ -147,9 +147,9 @@ impl Theme {
             danger_active: Color::hex(0x991b1b),
             danger_foreground: Color::hex(0xffffff),
             success: Color::hex(0x16a34a),
-            success_foreground: Color::hex(0xffffff),
+            success_foreground: Color::hex(0x052e16),
             warning: Color::hex(0xd97706),
-            warning_foreground: Color::hex(0xffffff),
+            warning_foreground: Color::hex(0x451a03),
             ring: Color::hex(0x2563eb).alpha(0.28),
             shadow: Color::hex(0x000000).alpha(0.07),
             scrim: Color::hex(0x000000).alpha(0.32),
@@ -182,13 +182,13 @@ impl Theme {
             accent: Color::hex(0x3b82f6),
             accent_hover: Color::hex(0x5b95f7),
             accent_active: Color::hex(0x2563eb),
-            accent_foreground: Color::hex(0xffffff),
+            accent_foreground: Color::hex(0x000000),
             secondary: Color::hex(0x333337),
             secondary_foreground: Color::hex(0xf4f4f5),
             danger: Color::hex(0xef4444),
             danger_hover: Color::hex(0xf26363),
             danger_active: Color::hex(0xdc2626),
-            danger_foreground: Color::hex(0xffffff),
+            danger_foreground: Color::hex(0x000000),
             success: Color::hex(0x22c55e),
             success_foreground: Color::hex(0x052e16),
             warning: Color::hex(0xf59e0b),
@@ -376,7 +376,8 @@ impl Theme {
         }
     }
 
-    /// Sets the accent and derives its state, ring, selection and black or white text colors.
+    /// Sets the accent and derives its states, ring and selection, and the color of text on it:
+    /// white or black, whichever reads better, so that it reaches the 4.5:1 contrast of WCAG.
     ///
     /// # Examples
     ///
@@ -385,7 +386,7 @@ impl Theme {
     ///
     /// let green = Theme::light().with_accent(Color::hex(0x16a34a));
     /// assert_eq!(green.accent, Color::hex(0x16a34a));
-    /// assert_eq!(green.accent_foreground, Color::hex(0xffffff));
+    /// assert_eq!(green.accent_foreground, Color::hex(0x000000));
     /// assert_ne!(green.accent_hover, green.accent);
     /// ```
     #[must_use]
@@ -396,10 +397,10 @@ impl Theme {
         } else {
             (accent.mix(black, 0.14), accent.mix(black, 0.28))
         };
-        let accent_foreground = if luminance(accent) > 0.6 {
-            black
-        } else {
+        let accent_foreground = if contrast(accent, white) >= contrast(accent, black) {
             white
+        } else {
+            black
         };
         Theme {
             accent,
@@ -519,20 +520,10 @@ impl Theme {
         if scale == 1.0 {
             return self;
         }
-        // Coarser than the scaled sizes, so that their rounding comes back out.
-        let (body, base) = (self.font_size, snap(self.font_size / scale, 64.0));
+        let (body, base) = (self.font_size, self.base_font_size());
         let size = |v: f32| match v <= body {
             true => snap(v / scale, 64.0),
             false => snap(v - (body - base), 64.0),
-        };
-        let more = taller_by(base, body);
-        // Scaled heights are even: take the even height that grows to them, as heights at 1 are.
-        let height = |h: f32| {
-            let below = ((h - more) / 2.0).floor() * 2.0;
-            [below, below + 2.0]
-                .into_iter()
-                .find(|&base| even(base + more) == h)
-                .unwrap_or(snap(h - more, 64.0))
         };
         Theme {
             font_size: base,
@@ -540,11 +531,28 @@ impl Theme {
             font_size_heading: size(self.font_size_heading),
             font_size_title: size(self.font_size_title),
             text_scale: 1.0,
-            ..self.with_heights(|h| match more == 0.0 {
-                true => h,
-                false => height(h),
-            })
+            ..self.with_heights(|h| self.base_height(h))
         }
+    }
+
+    /// The body text size at a text scale of 1. Coarser than the scaled sizes, so that their
+    /// rounding comes back out.
+    fn base_font_size(&self) -> f32 {
+        snap(self.font_size / self.text_scale, 64.0)
+    }
+
+    /// The control or row height at a text scale of 1 that grew to `height`.
+    fn base_height(&self, height: f32) -> f32 {
+        let more = taller_by(self.base_font_size(), self.font_size);
+        if more == 0.0 {
+            return height;
+        }
+        // Scaled heights are even: take the even height that grows to them, as heights at 1 are.
+        let below = ((height - more) / 2.0).floor() * 2.0;
+        [below, below + 2.0]
+            .into_iter()
+            .find(|&base| even(base + more) == height)
+            .unwrap_or(snap(height - more, 64.0))
     }
 
     /// The control and row heights mapped by `f`.
@@ -579,14 +587,14 @@ impl Theme {
         if scale == 1.0 {
             return size;
         }
-        scale_size(size, (self.unscaled().font_size, self.font_size), scale)
+        scale_size(size, (self.base_font_size(), self.font_size), scale)
     }
 
     /// `height`, made for a line of text at a text scale of 1, grown as control heights grow.
     pub(crate) fn taller(&self, height: f32) -> f32 {
         match self.text_scale == 1.0 {
             true => height,
-            false => even(height + taller_by(self.unscaled().font_size, self.font_size)),
+            false => even(height + taller_by(self.base_font_size(), self.font_size)),
         }
     }
 
@@ -594,7 +602,21 @@ impl Theme {
     pub(crate) fn taller_rows(&self, height: f32) -> f32 {
         match self.text_scale == 1.0 {
             true => height,
-            false => even(height * self.row_height / self.unscaled().row_height),
+            false => even(height * self.row_height / self.base_height(self.row_height)),
+        }
+    }
+
+    /// The theme for content on a tooltip: its grays lie between the tooltip's two colors, so
+    /// that muted text, key caps and separators show on it as they do on the window.
+    pub(crate) fn on_tooltip(&self) -> Theme {
+        let (surface, text) = (self.tooltip, self.tooltip_foreground);
+        Theme {
+            background: surface,
+            foreground: text,
+            muted: surface.mix(text, 0.1),
+            muted_foreground: surface.mix(text, 0.6),
+            border: surface.mix(text, 0.15),
+            ..*self
         }
     }
 
@@ -603,7 +625,7 @@ impl Theme {
     pub(crate) fn wider(&self, width: f32) -> f32 {
         match self.text_scale == 1.0 {
             true => width,
-            false => even(width * self.font_size / self.unscaled().font_size),
+            false => even(width * self.font_size / self.base_font_size()),
         }
     }
 
@@ -794,3 +816,6 @@ impl BaseColor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

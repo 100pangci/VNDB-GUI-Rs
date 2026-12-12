@@ -365,7 +365,11 @@ impl Widget for TimeInput<'_> {
             let set = ui.ctx.access_value.take_if(|(to, _)| *to == part(segment));
             if let Some(number) = set.and_then(|(_, text)| text.trim().parse::<u8>().ok()) {
                 match segment {
-                    Segment::Hour if number < 24 => entry.set_hour(number),
+                    // As the segment reads: on the 12-hour clock, of the morning or afternoon.
+                    Segment::Hour if twelve && (1..=12).contains(&number) => {
+                        entry.set_hour(number % 12 + 12 * u8::from(entry.afternoon));
+                    }
+                    Segment::Hour if !twelve && number < 24 => entry.set_hour(number),
                     Segment::Minute if number < 60 => entry.minute = Some(number),
                     _ => continue,
                 }

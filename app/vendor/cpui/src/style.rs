@@ -2086,9 +2086,9 @@ pub(crate) const ITEM_PADDING: f32 = 8.0;
 
 impl Style {
     /// Adds the theme's focus ring at strength `t` from 0 to 1, as every focusable widget shows
-    /// it. The ring follows the corner radius, and goes inside the box where the window's edge
-    /// would cut it, as around a window button in a corner. Give it the strength from
-    /// [`Response::focus_ring`](crate::Response::focus_ring), which fades in.
+    /// it. The ring follows the corner radius, and goes inside the box where the window's edge or
+    /// a scroll area's would cut it, as around a window button in a corner. Give it the strength
+    /// from [`Response::focus_ring`](crate::Response::focus_ring), which fades in.
     ///
     /// # Examples
     ///

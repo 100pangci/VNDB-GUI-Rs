@@ -715,11 +715,19 @@ impl<'a, T: PartialEq + Hash> TreeItem<'_, '_, 'a, T> {
                     }
                     expanded.contains(&value)
                 }
-                None => {
-                    let entry = ui.ctx.toggles.entry(id).or_insert((default_open, frame));
-                    entry.1 = frame;
-                    entry.0
-                }
+                None => match ui.ctx.toggles.get_mut(&id) {
+                    Some(entry) => {
+                        entry.1 = frame;
+                        entry.0
+                    }
+                    None => {
+                        ui.ctx.toggles.insert(id, (default_open, frame));
+                        if let Some(outer) = tree.parent {
+                            ui.ctx.inside.insert(id, outer);
+                        }
+                        default_open
+                    }
+                },
             };
         let disabled = ui.disabled;
         let mut response = ui.respond(id);

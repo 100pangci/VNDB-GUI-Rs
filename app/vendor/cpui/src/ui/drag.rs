@@ -4,6 +4,7 @@ use std::any::Any;
 
 use super::{Response, Ui};
 use crate::context::Context;
+use crate::drag_out::{DragEnd, DragOut};
 use crate::id::Id;
 use crate::input::{Key, TOUCH_SLOP};
 use crate::layout::Place;
@@ -154,6 +155,7 @@ impl Context {
     /// Follows the drag at the start of a frame: Escape cancels it, a release drops it, and near
     /// the edge of a scroll area it scrolls.
     pub(crate) fn drag_begin(&mut self, window: (f32, f32)) {
+        self.drag_out_over = self.input.drag_ended.is_some();
         let Some(drag) = &mut self.drag else {
             // A touch that turned into scrolling, or a release, ends a press that could drag.
             if self.input.cancel || !self.input.down {
@@ -186,6 +188,11 @@ impl Context {
     }
 
     pub(crate) fn drag_end_frame(&mut self) {
+        // Its source reads how a drag out ended in the frame it did; a source that is gone by
+        // then does not keep the next drag out from starting.
+        if std::mem::take(&mut self.drag_out_over) {
+            self.drag_out_source = None;
+        }
         if self.drag.as_ref().is_some_and(|d| d.dropped) {
             self.drag = None;
         }
@@ -215,7 +222,8 @@ impl<'a> Ui<'a> {
     ///
     /// The value can be dropped on a [`drop_target`](Self::drop_target) in the same window, or
     /// outside it ([`take_dropped_outside`](Self::take_dropped_outside)). Escape cancels the drag.
-    /// Files dragged in from other applications arrive in [`dropped_files`](Self::dropped_files).
+    /// Files, and on Windows and macOS text, dragged in from other applications arrive in
+    /// [`dropped_files`](Self::dropped_files) and [`dropped_text`](Self::dropped_text).
     ///
     /// # Examples
     ///
@@ -237,26 +245,13 @@ impl<'a> Ui<'a> {
             return false;
         }
         let id = response.id;
-        let ctx = &mut *self.ctx;
-        if let Some(drag) = &ctx.drag {
+        if let Some(drag) = &self.ctx.drag {
             return drag.source == id && !drag.dropped;
         }
-        let input = &ctx.input;
-        let pressed =
-            (input.pressed && ctx.active == Some(id)) || (input.touch && ctx.secondary == Some(id));
-        if pressed && let Some(origin) = input.pointer {
-            ctx.pending_drag = Some(PendingDrag { source: id, origin });
-        }
-        let slop = if input.touch { TOUCH_SLOP } else { MOUSE_SLOP };
-        let far = |(x, y): (f32, f32), (ox, oy): (f32, f32)| (x - ox).hypot(y - oy) >= slop;
-        let started = ctx.pending_drag.is_some_and(|pending| {
-            pending.source == id
-                && input.down
-                && input.pointer.is_some_and(|at| far(at, pending.origin))
-        });
-        if !started {
+        if !self.pressed_far(id) {
             return false;
         }
+        let input = &self.ctx.input;
         let outside = is_outside(input.pointer, self.renderer.logical_size());
         let ctx = &mut *self.ctx;
         // The source is not clicked as the drag ends, and a menu opened by a long press closes.
@@ -272,6 +267,78 @@ impl<'a> Ui<'a> {
         });
         ctx.settle = true;
         true
+    }
+
+    /// Whether a press on the widget `id` has moved far enough to be a drag: a few pixels of a
+    /// mouse, or any move after the long press of a finger.
+    fn pressed_far(&mut self, id: Id) -> bool {
+        let ctx = &mut *self.ctx;
+        let input = &ctx.input;
+        let pressed =
+            (input.pressed && ctx.active == Some(id)) || (input.touch && ctx.secondary == Some(id));
+        if pressed && let Some(origin) = input.pointer {
+            ctx.pending_drag = Some(PendingDrag { source: id, origin });
+        }
+        let slop = if input.touch { TOUCH_SLOP } else { MOUSE_SLOP };
+        let far = |(x, y): (f32, f32), (ox, oy): (f32, f32)| (x - ox).hypot(y - oy) >= slop;
+        ctx.pending_drag.is_some_and(|pending| {
+            pending.source == id
+                && input.down
+                && input.pointer.is_some_and(|at| far(at, pending.origin))
+        })
+    }
+
+    /// Makes the widget of `response` a source of text or files for other programs, and returns
+    /// how a drag from it ended, on the frame after it did.
+    ///
+    /// A drag starts as it does for [`drag_source`](Self::drag_source), and the system takes it
+    /// over until it is released: the user can drop it on another program, or on this window,
+    /// where it arrives in [`dropped_text`](Self::dropped_text) or
+    /// [`dropped_files`](Self::dropped_files). Programs get a copy, so the app keeps what it
+    /// has. `payload` is called once, as the drag starts, and a drag of nothing does not start.
+    /// On Windows and macOS only: elsewhere the drag ends as cancelled at once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{DragEnd, DragOut};
+    ///
+    /// # cpui::doctest::show(move |ui| {
+    /// let link = ui.button("https://example.com").link().response();
+    /// if ui.drag_out(&link, || DragOut::text("https://example.com")) == Some(DragEnd::Dropped) {
+    ///     // Dropped on another program.
+    /// }
+    /// # });
+    /// ```
+    pub fn drag_out(
+        &mut self,
+        response: &Response,
+        payload: impl FnOnce() -> DragOut,
+    ) -> Option<DragEnd> {
+        if self.disabled {
+            return None;
+        }
+        let id = response.id;
+        let ctx = &mut *self.ctx;
+        if ctx.drag_out_source == Some(id)
+            && let Some(end) = ctx.input.drag_ended.take()
+        {
+            ctx.drag_out_source = None;
+            return Some(end);
+        }
+        if ctx.drag.is_some() || ctx.drag_out_source.is_some() || !self.pressed_far(id) {
+            return None;
+        }
+        let ctx = &mut *self.ctx;
+        // The source is not clicked as the drag ends, and a menu opened by a long press closes.
+        (ctx.pending_drag, ctx.active, ctx.touched) = (None, None, None);
+        ctx.menus.clear();
+        let out = payload();
+        if !out.is_empty() {
+            (ctx.drag_out, ctx.drag_out_source) = (Some(out), Some(id));
+            ctx.settle = true;
+        }
+        None
     }
 
     /// Whether a drag is in progress.

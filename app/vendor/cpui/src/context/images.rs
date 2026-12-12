@@ -1,12 +1,11 @@
 //! Images drawn smaller than their bitmaps: averaged once per size and kept while shown, so that
 //! a redraw copies pixels instead of averaging the source again.
 
-use std::collections::HashMap;
-
 use cpui_render::Rect;
 
 use super::Context;
 use crate::element::Content;
+use crate::id::IdMap;
 use crate::paint::round_half_up;
 use crate::ui::Bitmap;
 
@@ -14,12 +13,12 @@ use crate::ui::Bitmap;
 #[derive(Default)]
 pub(crate) struct Images {
     /// Copies at the sizes drawn, and whether a node showed each this frame.
-    copies: HashMap<(u64, (u32, u32)), (Bitmap, bool)>,
+    copies: IdMap<(u64, (u32, u32)), (Bitmap, bool)>,
     /// A copy of each bitmap twice or more as large as it is drawn, halved while it stays at least
     /// as large, which its copies are made from: a window being resized changes the size every
     /// frame, and averaging the whole bitmap each time would be slow. Kept while its bitmap is
     /// shown.
-    halved: HashMap<u64, (Bitmap, bool)>,
+    halved: IdMap<u64, (Bitmap, bool)>,
 }
 
 impl Images {

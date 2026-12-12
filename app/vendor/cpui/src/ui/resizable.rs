@@ -384,6 +384,8 @@ fn pane(vertical: bool, size: Option<f32>) -> Style {
 /// Closes the split without a second pane too, or later widgets would land inside it.
 impl Drop for ResizableSecond<'_, '_> {
     fn drop(&mut self) {
-        self.close();
+        if !std::thread::panicking() {
+            self.close();
+        }
     }
 }

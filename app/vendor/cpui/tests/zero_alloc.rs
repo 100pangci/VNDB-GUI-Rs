@@ -88,6 +88,7 @@ struct Everything {
     count: u32,
     agree: bool,
     mode: u8,
+    page: usize,
     name: String,
     input: Rect,
     frames: u64,
@@ -100,6 +101,9 @@ struct Everything {
     card: cpui_render::Capture,
     path: Path,
     time: Option<cpui::Time>,
+    amount: i32,
+    /// Longer than most: its dots are kept from frame to frame.
+    secret: String,
 }
 
 const CITIES: [(usize, &str); 4] = [(0, "北京"), (1, "Berlin"), (2, "Lisbon"), (3, "Oslo")];
@@ -181,6 +185,15 @@ impl App for Everything {
                 refresh.icon_only().tooltip("刷新");
                 ui.button("保存").action(Command::Save);
                 ui.button("重新扫描").action(Command::Rescan);
+                ui.pagination(&mut self.page, 10);
+                ui.breadcrumb().children(|path| {
+                    path.item("主页");
+                    path.current("设置");
+                });
+                ui.steps(1).children(|steps| {
+                    steps.item("账户");
+                    steps.item("资料").description("姓名和头像");
+                });
                 ui.spacer();
             });
             let t = ui.theme();
@@ -214,7 +227,10 @@ impl App for Everything {
             cities.disabled_options(&[CITIES[1].0]);
             let mut closed = None;
             ui.tabs(&mut self.city, &CITIES).closable(&mut closed);
+            ui.badge("Design").success().closable().closed();
             ui.time_input(&mut self.time);
+            ui.number_input(&mut self.amount, 0..=100);
+            ui.text_input(&mut self.secret).password();
         });
         ui.custom_area(7, Sizing::Fixed(200.0), Sizing::Fixed(80.0)).opaque();
         ui.scroll().style(Style::column().w_fill().h(120.0)).children(|ui| {
@@ -257,6 +273,7 @@ fn steady_frames_do_not_allocate() {
         selected: Some(2),
         picked: [2, 3].into_iter().collect(),
         sort: Some(cpui::Sort::descending(1)),
+        secret: "x".repeat(80),
         ..Everything::default()
     };
 
@@ -310,6 +327,44 @@ fn steady_frames_do_not_allocate() {
         allocations, 0,
         "{allocations} allocations in 16 frames after settling"
     );
+}
+
+/// More lines of text than the renderer keeps shaped at once.
+struct Lines(u32);
+
+impl App for Lines {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0 += 1;
+        // A background that changes makes every frame draw all of the text.
+        let bg = Color::hex(if self.0.is_multiple_of(2) {
+            0xffffff
+        } else {
+            0xfefefe
+        });
+        ui.row().flex_wrap().w_fill().bg(bg).children(|ui| {
+            for i in 0..700 {
+                ui.text(format_args!("n{i}"));
+            }
+        });
+    }
+}
+
+#[test]
+fn drawing_more_lines_than_are_kept_shaped_does_not_allocate() {
+    let mut renderer = Offscreen::new(1600.0, 1200.0, 1.0).unwrap();
+    let mut ctx = Context::new(Theme::light());
+    let mut app = Lines(0);
+    for _ in 0..8 {
+        ctx.frame(&mut renderer, &mut app);
+    }
+    ALLOCATIONS.with(|n| n.set(0));
+    COUNTING.with(|on| on.set(true));
+    for _ in 0..8 {
+        ctx.frame(&mut renderer, &mut app);
+    }
+    COUNTING.with(|on| on.set(false));
+    let allocations = ALLOCATIONS.with(Cell::get);
+    assert_eq!(allocations, 0, "{allocations} allocations in 8 frames");
 }
 
 /// A combobox with its list open on a typed query.

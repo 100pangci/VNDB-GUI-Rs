@@ -65,7 +65,6 @@ fn socket_of(address: &str) -> Option<Socket> {
     })
 }
 
-/// Decodes `%XX` escapes.
 /// Decodes `%XX` escapes, as in bus addresses and file URIs.
 pub(super) fn unescape(value: &str) -> Vec<u8> {
     let bytes = value.as_bytes();
@@ -104,7 +103,6 @@ fn connect_abstract(_: &str) -> Option<UnixStream> {
     None
 }
 
-/// A method call being written: little endian, offsets from the message start.
 /// D-Bus values being written, little endian, aligned from the start of what is written: a
 /// message body, which starts aligned in its message.
 #[derive(Default)]
@@ -265,7 +263,6 @@ pub(super) enum Kind {
     Other,
 }
 
-/// The parts of a received message used here.
 /// The parts of a received message used here.
 #[derive(Debug)]
 pub(super) struct Message {

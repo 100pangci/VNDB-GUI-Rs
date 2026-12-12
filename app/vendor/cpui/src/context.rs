@@ -2,6 +2,7 @@
 
 mod damage;
 mod focus;
+mod glide;
 mod images;
 mod labels;
 mod pointer;
@@ -36,7 +37,7 @@ use crate::offscreen::Offscreen;
 use crate::paint::{Ink, Pixels, clip_pixels, paint, round_half_up};
 use crate::style::{Align, Style};
 use crate::theme::Theme;
-use crate::ui::list::{ListRows, RowRequest};
+use crate::ui::list::{ListRows, RowGoal, RowRequest};
 use crate::ui::text_input::{Followed, TextRequest};
 use crate::ui::tree::TreeLine;
 use crate::ui::{ScrollMetrics, Ui};
@@ -262,6 +263,10 @@ pub struct FrameOutput {
     pub window_menu: Option<(f32, f32)>,
     /// Move the window with the pointer, which is held down, until it is released.
     pub drag_window: bool,
+    /// Hand the pointer, which is held down, to the system to drag this out of the window to
+    /// another program, until it is released. Report how it ended in
+    /// [`Input::drag_ended`](crate::Input::drag_ended).
+    pub drag_out: Option<crate::DragOut>,
     /// Do what a double click on the title bar does: zoom, minimize or nothing on macOS, as set in
     /// System Settings, and maximize or restore elsewhere.
     pub title_bar_double_click: bool,
@@ -390,9 +395,13 @@ pub struct Context {
     pub(crate) menus: IdMap<Id, ((f32, f32), u64)>,
     /// Open dialogs and the frame last declared.
     pub(crate) dialogs: IdMap<Id, u64>,
+    /// Dialogs the user closed in this pass: Escape, the scrim, a drag or a cancel.
+    pub(crate) dismissed: Vec<Id>,
     /// Of each open dialog: the focus before it showed, and whether its ring was visible.
     pub(crate) dialog_focus: IdMap<Id, (Option<Id>, bool)>,
     pub(crate) toggles: IdMap<Id, (bool, u64)>,
+    /// Of a tree's branch declared inside another: that other.
+    pub(crate) inside: IdMap<Id, Id>,
     pub(crate) forms: IdMap<Id, (f32, u64)>,
     /// State of `Ui::local`.
     pub(crate) locals: IdMap<Id, (Box<dyn std::any::Any>, u64)>,
@@ -442,6 +451,13 @@ pub struct Context {
     pub(crate) attention: Option<Option<Attention>>,
     pub(crate) badge: Shown,
     pub(crate) drag_window: bool,
+    pub(crate) drag_out: Option<crate::DragOut>,
+    /// The widget a drag out of the window started from, until it reports how it ended.
+    pub(crate) drag_out_source: Option<Id>,
+    /// A drag out ended before this frame, so the widget it started from has had its say.
+    pub(crate) drag_out_over: bool,
+    /// The press that is held moves the window once the pointer goes further than a click moves.
+    pub(crate) moves_window: bool,
     pub(crate) window_menu: Option<(f32, f32)>,
     pub(crate) title_bar_double_click: bool,
     pub(crate) file_dialog: Option<(Id, FileDialog)>,
@@ -583,6 +599,12 @@ pub struct Context {
     /// A finger rests on it, or tapped it a moment ago: it looks pressed.
     pub(crate) touched: Option<Id>,
     pub(crate) clicked: Option<Id>,
+    /// The widget a mouse press began on, in the first pass of the frame; a touch sets none.
+    pub(crate) press_started: Option<Id>,
+    /// The trigger of a menu that the press of the primary button has just opened or closed,
+    /// until the button is let go. Rows of the menu are chosen by letting go on them, and the
+    /// release on the trigger is not a click that toggles the menu again.
+    pub(crate) menu_held: Option<Id>,
     /// The widget whose press ended this pass.
     pub(crate) released: Option<Id>,
     /// The widgets that reported the keyboard in this pass, and those that did in the one
@@ -601,6 +623,8 @@ pub struct Context {
     pub(crate) reveal_caret: Option<(Id, Rect)>,
     /// Rows to scroll lists to, with `Ui::scroll_to_row` and `Ui::set_top_row`.
     pub(crate) row_requests: Vec<RowRequest>,
+    /// Rows lists glide to, which go on after the frame that asked.
+    pub(crate) row_goals: Vec<RowGoal>,
     /// Focus came from the keyboard: show the focus ring.
     pub(crate) focus_visible: bool,
     /// Widget just focused with Tab; an input selects all.
@@ -688,7 +712,7 @@ pub struct Context {
     /// A dismissing dialog restored focus before the next pass removes its scrim.
     pub(crate) modal_focus_restored: bool,
     last_time: Option<Instant>,
-    /// Origin of continuous animations.
+    /// Origin of continuous animations: the time of the first frame.
     pub(crate) epoch: Instant,
     /// Seconds since the previous frame, in the first pass; 0 in later passes.
     dt: f32,
@@ -749,8 +773,10 @@ impl Context {
             row_scopes: Vec::new(),
             widths: IdMap::default(),
             dialogs: IdMap::default(),
+            dismissed: Vec::new(),
             dialog_focus: IdMap::default(),
             toggles: IdMap::default(),
+            inside: IdMap::default(),
             forms: IdMap::default(),
             locals: IdMap::default(),
             pending_drag: None,
@@ -784,6 +810,10 @@ impl Context {
             attention: None,
             badge: Shown::default(),
             drag_window: false,
+            drag_out: None,
+            drag_out_source: None,
+            drag_out_over: false,
+            moves_window: false,
             window_menu: None,
             title_bar_double_click: false,
             file_dialog: None,
@@ -861,6 +891,8 @@ impl Context {
             active: None,
             touched: None,
             clicked: None,
+            press_started: None,
+            menu_held: None,
             released: None,
             focus_holders: Vec::new(),
             focus_held: Vec::new(),
@@ -871,6 +903,7 @@ impl Context {
             reveal: None,
             reveal_caret: None,
             row_requests: Vec::new(),
+            row_goals: Vec::new(),
             focus_visible: false,
             tabbed: None,
             focusables: Vec::new(),
@@ -967,11 +1000,16 @@ impl Context {
         self.draw(&mut target.renderer, app)
     }
 
-    pub(crate) fn draw<A: App>(&mut self, renderer: &mut Renderer, app: &mut A) -> FrameOutput {
-        if renderer.zoom() != self.zoom {
-            renderer.set_zoom(self.zoom);
-        }
+    /// Gives the renderer the zoom asked for and takes its scale; whether the zoom changed.
+    fn sync_zoom(&mut self, renderer: &mut Renderer) -> bool {
+        let changed = renderer.zoom() != self.zoom;
+        renderer.set_zoom(self.zoom);
         self.scale = renderer.scale();
+        changed
+    }
+
+    pub(crate) fn draw<A: App>(&mut self, renderer: &mut Renderer, app: &mut A) -> FrameOutput {
+        self.sync_zoom(renderer);
         let ime_area = self.run_passes(renderer, app);
         self.sync_renderer(renderer);
         self.declare_hints(renderer);
@@ -1005,6 +1043,8 @@ impl Context {
         // Input that has to follow a key's effect waits for a later pass, as do requests from
         // assistive technology after the first.
         let mut held = self.input.hold_later();
+        // The input that ends a press is gone after the first pass; the menu it held is not.
+        let ends_press = self.input.released || self.input.cancel;
         self.begin();
         self.drag_begin(renderer.logical_size());
         let mut ime_area = self.pass(renderer, app);
@@ -1019,20 +1059,18 @@ impl Context {
                 self.settle = true;
             }
             self.settle |= self.apply_access_request();
-            if renderer.zoom() != self.zoom {
-                renderer.set_zoom(self.zoom);
-                self.scale = renderer.scale();
-            }
+            self.sync_zoom(renderer);
             ime_area = self.pass(renderer, app);
             passes += 1;
         }
-        if renderer.zoom() != self.zoom {
-            renderer.set_zoom(self.zoom);
-            self.scale = renderer.scale();
-            self.repaint = true;
+        self.repaint |= self.sync_zoom(renderer);
+        if ends_press {
+            self.menu_held = None;
         }
         // A row, end or offset request for an area that was not declared expires with the frame.
         self.row_requests.clear();
+        // One that did not arrive was moved by something else, one that did is settled.
+        self.row_goals.retain(|goal| self.inertia[0].left_of(goal.list()).is_some());
         self.end_requests.clear();
         self.offset_requests.clear();
         self.text_requests.clear();
@@ -1074,6 +1112,7 @@ impl Context {
             attention: self.attention.take(),
             badge: self.badge.take_change(),
             drag_window: std::mem::take(&mut self.drag_window),
+            drag_out: self.drag_out.take(),
             window_menu: self.window_menu.take(),
             title_bar_double_click: std::mem::take(&mut self.title_bar_double_click),
             quit: std::mem::take(&mut self.quit),
@@ -1128,6 +1167,19 @@ impl Context {
         self.settle || self.relayout || self.hover_changed() || !self.triggering.is_empty()
     }
 
+    /// Forgets what the pass before reported: every pass finds these anew.
+    fn reset_pass(&mut self) {
+        self.wake = None;
+        self.cursor = CursorIcon::Default;
+        (self.clicked, self.released) = (None, None);
+        self.dismissed.clear();
+        self.press_started = None;
+        self.access_value = None;
+        self.middle_clicked = None;
+        self.focus_claimed = false;
+        self.ime = None;
+    }
+
     /// Later passes: input is consumed, hover is recomputed, transitions do not advance.
     fn resume(&mut self) {
         let (hot, decoration, hot_scroll, hot_edge) = self.under_pointer();
@@ -1138,14 +1190,8 @@ impl Context {
         (self.hot, self.hot_decoration) = (hot, decoration);
         (self.hot_scroll, self.hot_edge) = (hot_scroll, hot_edge);
         self.dt = 0.0;
-        self.wake = None;
-        self.cursor = CursorIcon::Default;
-        (self.clicked, self.released) = (None, None);
-        self.access_value = None;
+        self.reset_pass();
         self.secondary = None;
-        self.middle_clicked = None;
-        self.focus_claimed = false;
-        self.ime = None;
         // Scrolling by a drag at an edge goes on, as a fling does.
         self.repaint = self.inertia.iter().any(Inertia::active)
             || self.drag.as_ref().is_some_and(|d| d.scrolls);
@@ -1160,6 +1206,10 @@ impl Context {
             self.set_locale(locale);
         }
         let now = self.input.time.unwrap_or_else(Instant::now);
+        // From the first frame, whose time a host may give: the same in every run of a test.
+        if self.last_time.is_none() {
+            self.epoch = now;
+        }
         // While transitions run, they advance by the time between frames, at most a 15 Hz
         // frame. After an idle spell, such as before a click, by one 60 Hz frame, so that a
         // transition starts at its beginning.
@@ -1184,15 +1234,9 @@ impl Context {
         self.tooltip_pressed |= hot.is_some() && self.input.pressed;
         (self.hot, self.hot_decoration) = (hot, decoration);
         (self.hot_scroll, self.hot_edge) = (hot_scroll, hot_edge);
-        self.wake = None;
-        self.cursor = CursorIcon::Default;
-        (self.clicked, self.released) = (None, None);
-        self.access_value = None;
+        self.reset_pass();
         self.secondary = self.hot.filter(|_| self.input.secondary);
-        self.middle_clicked = None;
         self.touch_begin();
-        self.focus_claimed = false;
-        self.ime = None;
         self.repaint = false;
         self.relayout = false;
         self.fade_theme();
@@ -1211,6 +1255,8 @@ impl Context {
             || !input.text.is_empty()
             || !input.shortcuts.is_empty()
             || !input.dropped.is_empty()
+            || input.dropped_text.is_some()
+            || input.drag_ended.is_some()
             || input.file_dialog.is_some()
             || input.file_dialog_unavailable.is_some()
             || input.pinch.is_some();
@@ -1225,10 +1271,12 @@ impl Context {
             self.inertia.iter_mut().for_each(Inertia::settle);
         }
         if self.input.pressed {
+            self.moves_window = false;
             self.count_click(now);
             // A press that stops a fling is not a click.
             let caught = self.catch_fling();
             self.active = self.hot.filter(|_| !caught);
+            self.press_started = self.active.filter(|_| !self.input.touch);
         }
         if self.input.cancel {
             self.released = self.active;
@@ -1237,6 +1285,7 @@ impl Context {
         if self.input.released && !release_first {
             self.release();
         }
+        self.start_window_drag();
         // The middle button clicks as the primary one does: released on the widget pressed.
         let middle_release_first =
             self.input.middle_pressed && self.input.middle_released && self.input.middle_down;
@@ -1365,6 +1414,19 @@ impl Context {
         self.scope_of(i).map(|s| &s.ink)
     }
 
+    /// Whether the branch `id` of a tree was not declared because a branch around it is closed:
+    /// it then keeps whether it is open for when that one opens again.
+    fn inside_closed_branch(&self, mut id: Id, frame: u64) -> bool {
+        while let Some(&outer) = self.inside.get(&id) {
+            match self.toggles.get(&outer) {
+                Some(&(open, seen)) if seen == frame => return !open,
+                Some(_) => id = outer,
+                None => break,
+            }
+        }
+        false
+    }
+
     fn after_layout(&mut self) -> Option<Rect> {
         let n = self.tree.nodes.len();
         let scale = self.scale;
@@ -1432,7 +1494,17 @@ impl Context {
         // A dialog may not be declared on the frame it opens: keep it one more.
         self.dialogs.retain(|_, seen| *seen + 1 >= frame);
         self.dialog_focus.retain(|id, _| self.dialogs.contains_key(id));
-        self.toggles.retain(|_, &mut (_, seen)| seen == frame);
+        // Allocates only when something goes.
+        let mut gone = Vec::new();
+        for (&id, &(_, seen)) in &self.toggles {
+            if seen != frame && !self.inside_closed_branch(id, frame) {
+                gone.push(id);
+            }
+        }
+        for id in gone {
+            self.toggles.remove(&id);
+            self.inside.remove(&id);
+        }
         self.forms.retain(|_, &mut (_, seen)| seen == frame);
         // `Drop` does the cleanup.
         self.locals.retain(|_, (_, seen)| *seen == frame);

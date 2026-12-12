@@ -2,7 +2,8 @@
 //! outside what the window shows, so that content reaches those edges and takes presses there.
 //!
 //! winit gives all of such a window to its content and takes the size of the content for the
-//! window's, so this puts the frame back and adds it to the sizes winit sets.
+//! window's, so this puts the frame back and adds it to the sizes winit sets. The size winit sets
+//! for a new scale takes it in `rescale`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,7 +13,7 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWL_STYLE, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed, MINMAXINFO,
     NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WS_THICKFRAME,
+    SetWindowPos, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WS_THICKFRAME,
 };
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::window::Window;
@@ -36,6 +37,28 @@ fn added(hwnd: HWND) -> (i32, i32) {
     border.filter(|_| framed).map_or((0, 0), |border| (2 * border, border))
 }
 
+/// What the frame adds to the size of a window's content at the scale the window has now, which
+/// the system has not laid it out at yet: nothing for a window that keeps none.
+pub(super) fn added_now(hwnd: HWND) -> (i32, i32) {
+    if added(hwnd) == (0, 0) {
+        return (0, 0);
+    }
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: a valid out parameter for a live window.
+    unsafe { GetWindowRect(hwnd, &mut r) };
+    let left = r.left;
+    // SAFETY: without `wparam`, `lparam` is the rectangle of the window, which the system makes
+    // that of its client area; nothing of the window changes.
+    unsafe { DefWindowProcW(hwnd, WM_NCCALCSIZE, 0, (&raw mut r) as LPARAM) };
+    let border = r.left - left;
+    (2 * border, border)
+}
+
 /// The size of the window, frame included.
 fn size(hwnd: HWND) -> (i32, i32) {
     let mut r = RECT {
@@ -49,7 +72,7 @@ fn size(hwnd: HWND) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-fn set_pos(hwnd: HWND, r: RECT, flags: u32) {
+pub(super) fn set_pos(hwnd: HWND, r: RECT, flags: u32) {
     let (width, height) = (r.right - r.left, r.bottom - r.top);
     let flags = flags | SWP_NOZORDER | SWP_NOACTIVATE;
     // SAFETY: moves or sizes a live window of this thread.
@@ -82,9 +105,12 @@ fn grow(hwnd: HWND) {
 /// Keeps the system's sizing frame around the content of `window`, which has no decorations,
 /// leaving the content its size. Not while the window fills the screen.
 pub(crate) fn keep_sizing_frame(window: &Window) {
-    let Some(hwnd) = hwnd(window) else {
-        return;
-    };
+    if let Some(hwnd) = hwnd(window) {
+        keep(hwnd);
+    }
+}
+
+pub(super) fn keep(hwnd: HWND) {
     // SAFETY: `hwnd` is a live window of this thread; the subclass keeps no data of its own.
     if unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, 0) } == 0 {
         return;
@@ -147,18 +173,6 @@ unsafe extern "system" fn subclass(
             for limit in [&mut limits.ptMinTrackSize, &mut limits.ptMaxTrackSize] {
                 limit.x = limit.x.saturating_add(w);
                 limit.y = limit.y.saturating_add(h);
-            }
-            result
-        }
-        WM_DPICHANGED => {
-            let before = size(hwnd);
-            let result = next();
-            // SAFETY: a query of a live window.
-            if unsafe { IsZoomed(hwnd) } != 0 {
-                // SAFETY: `lparam` is the rectangle the system suggests, which fits the screen.
-                set_pos(hwnd, unsafe { *(lparam as *const RECT) }, 0);
-            } else if size(hwnd) != before {
-                grow(hwnd);
             }
             result
         }

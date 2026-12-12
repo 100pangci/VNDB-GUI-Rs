@@ -6,6 +6,7 @@
 
 mod accordion;
 mod avatar;
+mod breadcrumb;
 mod button;
 mod calendar;
 mod canvas;
@@ -16,6 +17,7 @@ mod combobox;
 mod container;
 pub(crate) mod drag;
 mod feedback;
+mod floating_panel;
 mod form;
 mod icon;
 mod image;
@@ -23,6 +25,7 @@ pub(crate) mod list;
 mod menu;
 mod menu_bar;
 mod number;
+mod pagination;
 mod painter;
 mod popup;
 mod popup_button;
@@ -35,6 +38,7 @@ mod segmented;
 mod select;
 mod sidebar;
 mod slider;
+mod steps;
 mod switch;
 mod table;
 mod tabs;
@@ -51,6 +55,7 @@ mod widget;
 
 pub use accordion::{Accordion, AccordionItem, AccordionUi};
 pub use avatar::{Avatar, AvatarGroup};
+pub use breadcrumb::{Breadcrumb, BreadcrumbItem, BreadcrumbUi};
 pub use button::{Button, ButtonVariant};
 pub use calendar::{Calendar, CalendarRange, DatePicker, DateRangePicker};
 pub use canvas::{Canvas, CustomArea, Ime};
@@ -61,6 +66,7 @@ pub use combobox::Combobox;
 pub use container::Container;
 pub use drag::DropTarget;
 pub use feedback::{Alert, Badge, Empty, Kbd, Spinner, Tone};
+pub use floating_panel::FloatingPanel;
 pub use form::{Field, Form};
 pub(crate) use icon::Shapes;
 pub use icon::{Icon, IconCategory, IconName, IconSource};
@@ -72,11 +78,12 @@ pub use list::{KeyedList, List};
 pub use menu::{MenuItem, Submenu};
 pub use menu_bar::{Menu, MenuBar};
 pub use number::{Num, NumberInput};
+pub use pagination::Pagination;
 pub use painter::Painter;
 pub use popup::{
-    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popover, Sheet,
+    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popover, Sheet, Tooltip,
 };
-pub use radio::Radio;
+pub use radio::{Radio, RadioGroup, RadioGroupUi, RadioItem};
 pub use reorderable::Reorderable;
 pub use resizable::{Resizable, ResizableSecond};
 pub use rich_text::{RichText, RichTextUi, TextRun};
@@ -86,6 +93,7 @@ pub use segmented::{Segmented, SegmentedItem, SegmentedUi};
 pub use select::Select;
 pub use sidebar::SidebarItem;
 pub use slider::{Progress, RangeSlider, Slider};
+pub use steps::{StepItem, Steps, StepsUi};
 pub use switch::Switch;
 pub use table::{Sort, SortDirection, Table, TableColumn, TableResponse, TableRow};
 pub use tabs::Tabs;
@@ -115,7 +123,7 @@ use crate::context::{Context, ThemeScope};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeyCode, KeySet, Shortcut};
-use crate::layout::{NONE, Place};
+use crate::layout::{NONE, Place, Side};
 use crate::motion::Motion;
 use crate::paint::Ink;
 use crate::style::{Align, Sizing, Style};
@@ -151,9 +159,11 @@ enum Kind {
     Field,
     Widget,
     Accordion,
+    Pagination,
 }
 
-const KINDS: usize = 26;
+/// How many kinds there are: one past the last.
+const KINDS: usize = Kind::Pagination as usize + 1;
 
 /// The animation slot of the focus ring, apart from those widgets use for themselves.
 const RING_SLOT: u8 = u8::MAX;
@@ -246,6 +256,8 @@ pub struct Ui<'a> {
     line_height: Option<f32>,
     /// Digits of one width in text inside.
     tabular_nums: bool,
+    /// Weight, slant and family that containers give text inside.
+    font: text::InheritedFont,
     /// Form label column: last frame's width and this frame's widest so far.
     form: Option<(f32, f32)>,
     /// The popover being built, by trigger id.
@@ -277,6 +289,7 @@ impl<'a> Ui<'a> {
             text_size: None,
             line_height: None,
             tabular_nums: false,
+            font: text::InheritedFont::default(),
             form: None,
             popover: None,
             tooltip_pending: false,
@@ -906,6 +919,46 @@ impl<'a> Ui<'a> {
         self.ctx.input.file_hover
     }
 
+    /// Returns the text dropped onto the window from another program this frame, such as a
+    /// selection or a link. On Windows and macOS only: elsewhere it is `None`.
+    ///
+    /// Where it was dropped is where the pointer is: a widget with
+    /// [`hovered`](Response::hovered) is the one it landed on. A [`text_input`](Self::text_input)
+    /// takes dropped text at the place it was dropped, and the text is still returned here.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut note = String::new();
+    /// # cpui::doctest::show(move |ui| {
+    /// let zone = ui.button("Drop a link here").outline().response();
+    /// if zone.hovered()
+    ///     && let Some(text) = ui.dropped_text()
+    /// {
+    ///     note = text.trim().to_owned();
+    /// }
+    /// # });
+    /// ```
+    pub fn dropped_text(&self) -> Option<&str> {
+        self.ctx.input.dropped_text.as_deref()
+    }
+
+    /// Returns whether text is being dragged over the window from another program, for a drop
+    /// hint. On Windows and macOS only: elsewhere it is false.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.text_hovering() {
+    ///     ui.text("Release to insert the text").muted();
+    /// }
+    /// # });
+    /// ```
+    pub fn text_hovering(&self) -> bool {
+        self.ctx.input.text_hover
+    }
+
     /// Sets the window title. Setting the same title again, as every frame may, costs nothing.
     ///
     /// # Examples
@@ -977,8 +1030,8 @@ impl<'a> Ui<'a> {
         self.renderer.font_system()
     }
 
-    /// Returns the time since the interface started, as of this frame. A clock for animations
-    /// that also works in the browser, where `std::time::Instant` does not.
+    /// Returns the time since the first frame of the interface, as of this frame. A clock for
+    /// animations that also works in the browser, where `std::time::Instant` does not.
     ///
     /// # Examples
     ///
@@ -1100,6 +1153,7 @@ impl<'a> Ui<'a> {
             self.text_size.take(),
             self.line_height.take(),
             std::mem::take(&mut self.tabular_nums),
+            std::mem::take(&mut self.font),
             std::mem::take(&mut self.single_line),
         );
         let result = self.nested(id, f);
@@ -1108,6 +1162,7 @@ impl<'a> Ui<'a> {
             self.text_size,
             self.line_height,
             self.tabular_nums,
+            self.font,
             self.single_line,
         ) = inherited;
         self.ctx.tree.close();
@@ -1184,6 +1239,29 @@ impl<'a> Ui<'a> {
     pub fn spacer(&mut self) {
         self.next_id(Kind::Spacer);
         self.leaf(Style::default().fill(), (0.0, 0.0), Content::Box);
+    }
+
+    /// Starts a new line in a wrapping row, such as [`flow`](Self::flow): what follows goes to the
+    /// next line, which the row's gap sets apart from the one above, as a line break does in text.
+    /// A break where a line begins adds no empty line, and in a [`grid`](Self::grid) or a container
+    /// that does not wrap it does nothing. A child that fills with `w_fill` takes only the rest of
+    /// its own line.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.flow().w_fill().gap(8).children(|ui| {
+    ///     ui.text("First line");
+    ///     ui.line_break();
+    ///     ui.text("Second line");
+    /// });
+    /// # });
+    /// ```
+    pub fn line_break(&mut self) {
+        self.next_id(Kind::Spacer);
+        let node = self.leaf(Style::default().absolute(), (0.0, 0.0), Content::Box);
+        self.ctx.tree.nodes[node as usize].breaks = true;
     }
 
     /// Adds a full-width horizontal divider.
@@ -1678,7 +1756,8 @@ impl<'a> Ui<'a> {
 
     /// Shows the tooltip `text` once the pointer rests on the widget of `response`, as
     /// [`Element::tooltip`] does. Use it when the text depends on where the pointer is, such as
-    /// the value under it in a chart.
+    /// the value under it in a chart. For another side, alignment or delay, use
+    /// [`tooltip_with`](Ui::tooltip_with).
     ///
     /// # Examples
     ///
@@ -1693,7 +1772,28 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn tooltip(&mut self, response: &Response, text: impl Display) {
         let text = self.push_text(text);
-        self.tooltip_range(response, text, None);
+        self.tooltip_range(response, text, None, Side::Bottom, Align::Start, None);
+    }
+
+    /// Shows the tooltip `text` as [`tooltip`](Ui::tooltip) does, on the side of the widget, with
+    /// the alignment and after the delay that the returned [`Tooltip`] is given.
+    ///
+    /// The tooltip shows when the returned value is dropped, so chain the settings in one
+    /// statement: [`side`](Tooltip::side), [`align`](Tooltip::align) and
+    /// [`delay`](Tooltip::delay).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Side;
+    /// # cpui::doctest::show(move |ui| {
+    /// let save = ui.button("Save").response();
+    /// ui.tooltip_with(&save, "Writes the file").side(Side::Top);
+    /// # });
+    /// ```
+    pub fn tooltip_with(&mut self, response: &Response, text: impl Display) -> Tooltip<'_, 'a> {
+        let text = self.push_text(text);
+        Tooltip::new(self, *response, text)
     }
 
     /// Returns whether `key` was pressed and not handled by the focused widget or an open popup.
@@ -1783,6 +1883,7 @@ impl<'a> Ui<'a> {
             hovered: live && (ctx.hovered() == Some(id) || ctx.hovered_decoration() == Some(id)),
             pressed: live && (ctx.active == Some(id) || ctx.touched == Some(id)),
             clicked,
+            press_started: live && ctx.press_started == Some(id),
             clicks: if clicked { ctx.clicks.max(1) } else { 0 },
             secondary_clicked: live && ctx.secondary == Some(id),
             middle_clicked: live && ctx.middle_clicked == Some(id),

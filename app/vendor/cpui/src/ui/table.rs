@@ -14,6 +14,7 @@ use crate::context::{across, scroll_px};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeySet};
+use crate::layout::Side;
 use crate::style::{Align, Length, Sizing, Style};
 
 /// A table column's sort direction.
@@ -859,9 +860,11 @@ impl<'u, 'a> Table<'u, 'a> {
         let mut anchor = ui.local((table, "anchor"), || None::<usize>).filter(|&row| row < rows);
         let mut selection_changed = false;
         if let Some(set) = selection.as_deref_mut() {
-            let count = set.len();
-            set.retain(|&row| row < rows);
-            selection_changed |= set.len() != count;
+            // Rows that are gone are at the end: found without a walk of every selected row.
+            if set.last().is_some_and(|&last| last >= rows) {
+                set.split_off(&rows);
+                selection_changed = true;
+            }
             if let Some(row) = moved {
                 let from = if shift { anchor.unwrap_or(row) } else { row };
                 selection_changed |= select_range(set, from.min(row)..=from.max(row));
@@ -913,10 +916,8 @@ impl<'u, 'a> Table<'u, 'a> {
                 && let Some(state) = ui.ctx.scroll.get_mut(&table)
             {
                 let top = row as f32 * row_height;
-                let lowest = top + row_height - state.viewport;
-                // Align the top when the row is taller than the viewport. A fling or wheel glide
-                // would carry it off.
-                let offset = state.offset.max(lowest).min(top);
+                let offset = super::list::reveal(state.offset, state.viewport, top, row_height);
+                // A fling or wheel glide would carry it off.
                 if offset != state.offset {
                     state.offset = offset;
                     ui.ctx.stop_scrolling(table);
@@ -1415,7 +1416,7 @@ impl<'a> TableRow<'_, 'a> {
         if self.hit.hovered {
             let range = self.ui.push_text(text);
             let hit = self.hit;
-            self.ui.tooltip_range(&hit, range, None);
+            self.ui.tooltip_range(&hit, range, None, Side::Bottom, Align::Start, None);
         }
     }
 

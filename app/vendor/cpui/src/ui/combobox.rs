@@ -45,6 +45,7 @@ pub struct Combobox<'v, V, T> {
     width: Option<Sizing>,
     size: Size,
     off: (u32, u32),
+    created: Option<&'v mut Option<String>>,
 }
 
 /// What the application keeps: one value, or several in the order they were chosen.
@@ -71,6 +72,10 @@ struct State {
     matches: Vec<(usize, Range<u32>)>,
     needle: String,
     lower: String,
+    /// Some option's text is the typed text, ignoring case and the spaces around it.
+    exact: bool,
+    /// The text of the row that creates the typed text, while there is one.
+    create: Option<Range<u32>>,
 }
 
 impl State {
@@ -88,9 +93,15 @@ impl State {
     ) {
         self.needle.clear();
         self.needle.extend(self.query.chars().flat_map(char::to_lowercase));
+        self.exact = false;
         let han = han_anchor(&self.needle);
         // Text of Han characters alone matches as it is.
         let han_only = han.is_some_and(|han| han.len() == self.needle.len());
+        let (start, end) = {
+            let trimmed = self.needle.trim();
+            let start = self.needle.len() - self.needle.trim_start().len();
+            (start, start + trimmed.len())
+        };
         for (i, (_, label)) in options.iter().enumerate() {
             let range = ui.push_text(label);
             let text = &ui.ctx.strings[range.start as usize..range.end as usize];
@@ -99,9 +110,12 @@ impl State {
             }
             if !han_only {
                 lowercase_into(&mut self.lower, text);
+                self.exact |= self.lower == self.needle[start..end];
                 if !self.lower.contains(self.needle.as_str()) {
                     continue;
                 }
+            } else {
+                self.exact |= text == &self.needle[start..end];
             }
             matches.push((i, range));
         }
@@ -206,8 +220,41 @@ impl<'a> Ui<'a> {
             width: None,
             size: Size::Medium,
             off: (0, 0),
+            created: None,
         };
         Element::new(self, combobox)
+    }
+}
+
+impl<'v, V: PartialEq + Clone, T: Display> Element<'_, '_, Combobox<'v, V, T>> {
+    /// Lets the user create an option from the text they typed. While the text is not the text
+    /// of an option, ignoring case and the spaces around it, the list ends with a row that
+    /// creates it: Enter on that row, or a click on it, writes the text without those spaces to
+    /// `created`, empties the field, and for a single choice closes the list. Enter chooses the
+    /// highlighted option first, so the row is reached with the arrow keys, or is the only one
+    /// when nothing matches. It stays in `created` until the app takes it.
+    ///
+    /// The combobox changes neither its options nor its values: what a new option is, as an id
+    /// from a database, is the app's to say. Add the option and choose it, if that is what the
+    /// user expects: a value with no option shows nothing. The frame is built again, so the
+    /// field already shows it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut tags = vec!["bug".to_owned()];
+    /// # cpui::doctest::show(move |ui| {
+    /// let mut known = vec![("bug".to_owned(), "Bug".to_owned())];
+    /// let mut created = None;
+    /// ui.multi_combobox(&mut tags, &known).placeholder("Add tags").creatable(&mut created);
+    /// if let Some(name) = created.take() {
+    ///     known.push((name.clone(), name.clone()));
+    ///     tags.push(name);
+    /// }
+    /// # });
+    /// ```
+    pub fn creatable(self, created: &'v mut Option<String>) -> Self {
+        self.with(|c| c.created = Some(created))
     }
 }
 
@@ -320,6 +367,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
             width,
             size,
             off,
+            mut created,
         } = self;
         let id = ui.next_id(Kind::Select);
         let (t, disabled, frame) = (ui.ctx.theme, ui.disabled, ui.ctx.frames);
@@ -379,10 +427,20 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
         } else {
             matches.len()
         };
-        state.active = state.active.min(count.saturating_sub(1));
-        // Whether the option in the `n`th row can be chosen.
+        // The row after the options that creates the typed text.
+        let creates = |state: &State, filtered: bool| {
+            created.is_some() && filtered && !state.exact && !state.query.trim().is_empty()
+        };
+        let mut create = creates(&state, filtered);
+        state.active = state.active.min((count + usize::from(create)).saturating_sub(1));
+        // Whether the row `n` can be chosen: every option but a disabled one, and the creating row.
         let on = |ui: &Ui<'_>, matches: &[(usize, Range<u32>)], filtered: bool, n: usize| {
-            !ui.is_off(off, if filtered { matches[n].0 } else { n })
+            let len = if filtered {
+                matches.len()
+            } else {
+                options.len()
+            };
+            n >= len || !ui.is_off(off, if filtered { matches[n].0 } else { n })
         };
 
         // Arrows and Enter are handled here: the input would move its caret on Up and Down.
@@ -394,8 +452,9 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
                 match key {
                     Key::Up | Key::Down if !open => (open, opened) = (true, true),
                     Key::Down => {
+                        let rows = count + usize::from(create);
                         let next =
-                            (state.active + 1..count).find(|&n| on(ui, &matches, filtered, n));
+                            (state.active + 1..rows).find(|&n| on(ui, &matches, filtered, n));
                         state.active = next.unwrap_or(state.active);
                     }
                     Key::Up => {
@@ -408,7 +467,10 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
                         } else {
                             (state.active < options.len()).then_some(state.active)
                         };
-                        chosen = i.filter(|&i| !ui.is_off(off, i));
+                        chosen = i.filter(|&i| !ui.is_off(off, i)).map(Row::Option);
+                        if create && state.active == count {
+                            chosen = Some(Row::Create);
+                        }
                     }
                     // Backspace with nothing typed removes the last chosen option that can be.
                     Key::Backspace if state.query.is_empty() => {
@@ -561,6 +623,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
             if !matches_built && state.filters() {
                 state.collect_matches(ui, options, &mut matches);
                 filtered = true;
+                create = creates(&state, filtered);
             }
             let (pointer, moved);
             (pointer, moved) = (ui.ctx.input.pointer, ui.ctx.input.pointer != state.pointer);
@@ -571,8 +634,9 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
             } else {
                 options.len()
             };
-            if state.active < count && !on(ui, &matches, filtered, state.active) {
-                let mut after = (state.active..count).chain(0..state.active);
+            let rows = count + usize::from(create);
+            if state.active < rows && !on(ui, &matches, filtered, state.active) {
+                let mut after = (state.active..rows).chain(0..state.active);
                 let next = after.find(|&n| on(ui, &matches, filtered, n));
                 state.active = next.unwrap_or(state.active);
             }
@@ -580,6 +644,14 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
                 Chosen::One(v) => options[i].0 == **v,
                 Chosen::Many(values) => values.contains(&options[i].0),
             };
+            // The text of the creating row: only a list that is shown needs it.
+            state.create = create.then(|| {
+                let locale = ui.ctx.locale;
+                ui.push_text(Create {
+                    pattern: locale.create,
+                    text: state.query.trim(),
+                })
+            });
             let clicked = panel(
                 ui,
                 anchor,
@@ -591,7 +663,19 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
             );
             chosen = chosen.or(clicked);
         }
-        if let Some(i) = chosen {
+        if chosen == Some(Row::Create) {
+            if let Some(created) = created.take() {
+                *created = Some(state.query.trim().to_owned());
+            }
+            // The app adds the option; the field waits, empty, for it.
+            state.query.clear();
+            (state.typed, state.active) = (false, 0);
+            if !multiple {
+                open = false;
+                ui.ctx.tabbed = Some(input);
+            }
+            ui.ctx.relayout = true;
+        } else if let Some(Row::Option(i)) = chosen {
             let option = &options[i].0;
             match &mut value {
                 Chosen::One(v) => {
@@ -670,9 +754,31 @@ fn chip_of(
     response.clicked && !disabled
 }
 
+/// A row of the list that is chosen: an option by its index, or the row creating the typed text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Option(usize),
+    Create,
+}
+
+/// The text of the row creating the typed text, from a pattern with `{text}`.
+struct Create<'t> {
+    pattern: &'static str,
+    text: &'t str,
+}
+
+impl Display for Create<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.pattern.split_once("{text}") {
+            Some((before, after)) => write!(f, "{before}{}{after}", self.text),
+            None => write!(f, "{} {}", self.pattern, self.text),
+        }
+    }
+}
+
 /// The options under the field: `matches` when the typed text filters them, else all of
-/// `options`, shown by `shown` and taking no input once closed. Returns the option clicked this
-/// frame.
+/// `options`, and after them the row creating the typed text if `state` has its text, shown by
+/// `shown` and taking no input once closed. Returns the row clicked this frame.
 fn panel<V, T: Display>(
     ui: &mut Ui<'_>,
     anchor: crate::Rect,
@@ -681,11 +787,13 @@ fn panel<V, T: Display>(
     state: &mut State,
     (moved, open, shown, off): (bool, bool, f32, (u32, u32)),
     is_chosen: impl Fn(usize) -> bool,
-) -> Option<usize> {
+) -> Option<Row> {
     let t = ui.ctx.theme;
     let locale = ui.ctx.locale;
     let mut chosen = None;
     let count = matches.map_or(options.len(), <[_]>::len);
+    let create = state.create.clone();
+    let rows_len = count + usize::from(create.is_some());
     let style = ui.panel_style(0.0).gap(0).w(anchor.w).rounded(t.radius).opacity(shown);
     // An option is a row tall, or its text's line if taller.
     let height = t.row_height.max(ui.glyph_height(t.font_size));
@@ -697,9 +805,9 @@ fn panel<V, T: Display>(
                 && scroll.viewport > 0.0
             {
                 let top = state.active as f32 * height;
-                let lowest = top + height + 2.0 * PAD - scroll.viewport;
-                // Its top if it is taller than the view. A fling or wheel glide would carry it off.
-                let offset = scroll.offset.max(lowest).min(top).max(0.0);
+                let offset =
+                    super::list::reveal(scroll.offset, scroll.viewport, top, height + 2.0 * PAD);
+                // A fling or wheel glide would carry it off.
                 if offset != scroll.offset {
                     scroll.offset = offset;
                     ui.ctx.stop_scrolling(list);
@@ -709,14 +817,27 @@ fn panel<V, T: Display>(
             let tallest = ui.ctx.theme.taller_rows(LIST_MAX);
             let area = Style::column().w_fill().max_h(tallest).p(PAD).gap(0);
             ui.scroll_area(area, false, ScrollSetup::default(), |ui| {
-                if count == 0 {
+                if rows_len == 0 {
                     ui.open(Style::row().w_fill().py(12).center(), Content::Box);
                     ui.widget_text(locale.no_results).text_sm().muted();
                     ui.ctx.tree.close();
                 }
                 let mut rows = ui.begin_culled(list.with("rows"), height);
-                for n in 0..count {
+                for n in 0..rows_len {
                     if !ui.culled_row(&mut rows, n == state.active) {
+                        continue;
+                    }
+                    if let (true, Some(text)) = (n == count, &create) {
+                        // The row after the options is under a key no option has.
+                        let lit = n == state.active;
+                        let row = ui.key(options.len(), |ui| option(ui, text.clone(), false, lit));
+                        ui.set_position(n);
+                        if row.clicked {
+                            chosen = Some(Row::Create);
+                        }
+                        if row.hovered && moved {
+                            state.active = n;
+                        }
                         continue;
                     }
                     let (i, text) = match matches {
@@ -730,7 +851,7 @@ fn panel<V, T: Display>(
                     ui.disabled = outer;
                     ui.set_position(n);
                     if row.clicked {
-                        chosen = Some(i);
+                        chosen = Some(Row::Option(i));
                     }
                     if row.hovered && moved {
                         state.active = n;
@@ -745,7 +866,7 @@ fn panel<V, T: Display>(
         return None;
     }
     ui.describe(overlay, node, accesskit::Role::ListBox);
-    ui.set_size(count);
+    ui.set_size(rows_len);
     chosen
 }
 

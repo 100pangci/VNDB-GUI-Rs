@@ -10,6 +10,10 @@ use crate::style::{Sizing, Style};
 const THUMB: f32 = 16.0;
 /// Thickness of slider tracks and progress bars.
 const TRACK: f32 = 6.0;
+/// The share of a progress bar that moves along it while the length of the work is unknown.
+const SWEEP: f32 = 0.4;
+/// The seconds that part takes to cross the bar.
+const SWEEP_SECONDS: f32 = 1.5;
 /// The keys a focused thumb claims; see [`nudged`].
 const KEYS: KeySet = KeySet::of(&[
     Key::Left,
@@ -74,6 +78,10 @@ impl<'a> Ui<'a> {
     /// A progress bar filled to `fraction` (0–1), taking the remaining width by default. It eases
     /// to a new value, and a press on it goes to what it is in, such as a clickable row.
     ///
+    /// `None` is for work whose length is not known yet, such as a download before its size
+    /// arrives: a part of the bar moves along it, redrawing continuously, until there is a
+    /// fraction to fill it to.
+    ///
     /// # Examples
     ///
     /// ```
@@ -82,13 +90,20 @@ impl<'a> Ui<'a> {
     /// ui.progress(done as f64 / total as f64);
     /// # });
     /// ```
-    pub fn progress(&mut self, fraction: f64) -> Element<'_, 'a, Progress> {
+    ///
+    /// ```
+    /// # let (received, size) = (512.0, None::<f64>);
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.progress(size.map(|size| received / size));
+    /// # });
+    /// ```
+    pub fn progress(&mut self, fraction: impl Into<Option<f64>>) -> Element<'_, 'a, Progress> {
+        let fraction = fraction.into().map(|fraction| match fraction.is_nan() {
+            true => 0.0,
+            false => fraction.clamp(0.0, 1.0),
+        });
         let progress = Progress {
-            fraction: if fraction.is_nan() {
-                0.0
-            } else {
-                fraction.clamp(0.0, 1.0)
-            },
+            fraction,
             width: Sizing::FILL,
         };
         Element::new(self, progress)
@@ -153,7 +168,8 @@ impl<N: Num> Element<'_, '_, Slider<'_, N>> {
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct Progress {
-    fraction: f64,
+    /// `None` while the length of the work is unknown.
+    fraction: Option<f64>,
     width: Sizing,
 }
 
@@ -192,20 +208,32 @@ impl Element<'_, '_, Progress> {
 impl Widget for Progress {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let fraction = self.fraction;
-        // Eases to a new value.
-        let filled = ui.ctx.animate(ui.peek_id(Kind::Canvas), 0, fraction as f32);
+        // Eases to a new value, from nothing once the length is known.
+        let filled = (ui.ctx).animate(ui.peek_id(Kind::Canvas), 0, fraction.unwrap_or(0.0) as f32);
+        // Where the moving part starts and ends, as shares of the bar.
+        let (start, end) = match fraction {
+            Some(_) => (0.0, filled),
+            None => {
+                let elapsed = (ui.ctx.now()).saturating_duration_since(ui.ctx.epoch).as_secs_f32();
+                let start = (elapsed / SWEEP_SECONDS).fract() * (1.0 + SWEEP) - SWEEP;
+                ui.ctx.repaint = true;
+                (start.max(0.0), (start + SWEEP).min(1.0))
+            }
+        };
         let response = ui.canvas(self.width, TRACK).decoration().paint(|p| {
             let (w, h) = p.size();
             let theme = *p.theme();
             p.rounded(Rect::new(0.0, 0.0, w, h), h / 2.0, theme.muted);
-            if filled > 0.0 {
-                let fill = (w * filled).max(h);
-                p.rounded(Rect::new(0.0, 0.0, fill, h), h / 2.0, theme.accent);
+            if end > start {
+                // No narrower than its round ends, and within the bar.
+                let fill = (w * (end - start)).max(h);
+                let bar = Rect::new((w * start).min(w - fill).max(0.0), 0.0, fill, h);
+                p.rounded(bar, h / 2.0, theme.accent);
             }
         });
         if let Some(&(id, node)) = ui.ctx.widgets.last() {
             let access = ui.describe(id, node, accesskit::Role::ProgressIndicator);
-            access.numeric = Some((fraction, 0.0, 1.0, None));
+            access.numeric = fraction.map(|fraction| (fraction, 0.0, 1.0, None));
         }
         response
     }

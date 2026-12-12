@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::ops::Range;
 
 use rows::{Aim, Places, RowScope};
-pub(crate) use rows::{ListRows, RowHeight, RowRequest};
+pub(crate) use rows::{ListRows, RowGoal, RowHeight, RowRequest};
 
 use super::scroll::{ScrollSetup, Scrollbar};
 use super::{Kind, Response, Ui};
@@ -17,7 +17,7 @@ use crate::style::{Align, Length, Sizing, Style};
 
 /// The least scroll from `offset` that shows a row `height` tall at `top`, or its top if it is
 /// taller than `viewport`. The layout clamps it to the end.
-fn reveal(offset: f32, viewport: f32, top: f32, height: f32) -> f32 {
+pub(super) fn reveal(offset: f32, viewport: f32, top: f32, height: f32) -> f32 {
     offset.max(top + height - viewport).min(top).max(0.0)
 }
 
@@ -166,7 +166,8 @@ impl<'a> Ui<'a> {
     ///
     /// Takes effect this frame, and the rows far from the view are still not declared. A row past
     /// the end shows the last row. A row already shown asks for nothing, so calling this every
-    /// frame to keep a selected row in view lets the window idle.
+    /// frame to keep a selected row in view lets the window idle. A list made with
+    /// [`scroll_smooth`](List::scroll_smooth) glides there instead.
     ///
     /// # Examples
     ///
@@ -223,9 +224,10 @@ impl<'a> Ui<'a> {
     /// that row `row` is at its top with `offset` logical pixels of it above, as far as the
     /// content allows: to open it where the user left off, or to jump to a row.
     ///
-    /// Takes effect this frame and stops a fling. A row past the end is the last, and an offset
-    /// past the row is its height. A list that sticks to its end follows again once scrolled back
-    /// there. Asked every frame, it lets the window idle while nothing moves.
+    /// Takes effect this frame and stops a fling, or in a list made with
+    /// [`scroll_smooth`](List::scroll_smooth) starts a glide. A row past the end is the last, and
+    /// an offset past the row is its height. A list that sticks to its end follows again once
+    /// scrolled back there. Asked every frame, it lets the window idle while nothing moves.
     ///
     /// # Examples
     ///
@@ -285,6 +287,40 @@ impl<'a> Ui<'a> {
         self.ctx.relayout = true;
     }
 
+    /// Takes up the row that the list `id` glides to from a frame before, when nothing asked for
+    /// another this frame and nothing but the glide has moved it since. Returns whether it did.
+    fn resume_goal(&mut self, id: Id, smooth: bool) -> bool {
+        let asked = self.ctx.row_requests.iter().any(|r| r.list == id);
+        let Some(at) = self.ctx.row_goals.iter().position(|g| g.list() == id) else {
+            return false;
+        };
+        // The goal is set again while the glide goes on.
+        let goal = self.ctx.row_goals.swap_remove(at);
+        let offset = self.ctx.scroll.get(&id).map_or(0.0, |state| state.offset);
+        let here = offset + self.ctx.glide_left(id).unwrap_or(0.0);
+        // Asked again, it is a new goal; moved by the wheel or a press, it is no longer one.
+        if asked || !smooth || !self.ctx.same_place(here, goal.aimed) {
+            return false;
+        }
+        self.ctx.row_requests.push(goal.request);
+        true
+    }
+
+    /// Glides the list of `request` toward offset `to`, and keeps the row as its goal while it
+    /// does, for rows measured on the way move it. Returns whether to set the offset at once
+    /// instead: when it is there already, or has glided as far as it goes, `resumed` from a frame
+    /// before.
+    fn glide_to_row(&mut self, request: RowRequest, to: f32, resumed: bool) -> bool {
+        let id = request.list;
+        let gliding = self.ctx.glide_left(id).is_some();
+        let offset = self.ctx.scroll.get(&id).map_or(0.0, |state| state.offset);
+        if !gliding && (resumed || self.ctx.same_place(to, offset)) || !self.ctx.glide_to(id, to) {
+            return true;
+        }
+        self.ctx.row_goals.push(RowGoal { request, aimed: to });
+        false
+    }
+
     /// Calls `row` for visible rows only. With `hit`, the list takes the pointer below its rows.
     /// Returns the list's id and the start of the row widgets in `widgets`.
     pub(crate) fn virtual_list(
@@ -342,6 +378,8 @@ impl<'a> Ui<'a> {
         };
         let places = kept.as_ref().map_or(even, ListRows::places);
 
+        let smooth = setup.smooth && self.ctx.theme.motion > 0.0;
+        let resumed = self.resume_goal(id, smooth);
         let mut target = None;
         if let Some(at) = self.ctx.row_requests.iter().position(|r| r.list == id) {
             let RowRequest { row, aim, .. } = self.ctx.row_requests[at];
@@ -374,16 +412,21 @@ impl<'a> Ui<'a> {
                     }
                 }
             };
+            let request = self.ctx.row_requests[at];
             // Rows not measured are only estimated, so those lists look again each pass.
             if fixed {
                 self.ctx.row_requests.swap_remove(at);
             }
-            // A fling or wheel glide would carry it off.
-            if offset != state.offset {
-                state.offset = offset;
-                self.ctx.stop_scrolling(id);
+            // A glide goes there instead of jumping, and the row is held only once it is there.
+            if !smooth || self.glide_to_row(request, offset, resumed) {
+                let state = self.ctx.scroll.entry(id).or_default();
+                // A fling or wheel glide would carry it off.
+                if offset != state.offset {
+                    state.offset = offset;
+                    self.ctx.stop_scrolling(id);
+                }
+                target = (count > 0).then_some(index);
             }
-            target = (count > 0).then_some(index);
         }
         self.ctx.scroll.entry(id).or_default().row = if fixed { each } else { 0.0 };
         let state = self.scroll_state(id, self.has_corner(id));
@@ -813,6 +856,35 @@ impl<'u, 'a> List<'u, 'a> {
     /// ```
     pub fn snap_end(mut self) -> Self {
         self.setup.snap = Some(Align::End);
+        self
+    }
+
+    /// Makes the list glide to a row that code scrolls it to, with [`Ui::scroll_to_row`] or
+    /// [`Ui::set_top_row`], instead of jumping, as `scroll-smooth` does. The wheel, a touch and
+    /// the scrollbar still take it at once, and a window whose theme has no motion jumps.
+    ///
+    /// In a list with [estimated heights](List::estimated_row_height) the glide aims at where the
+    /// row is expected, follows it as rows on the way are measured, and ends with the row in
+    /// place.
+    ///
+    /// One list glides at a time, as one wheel does: a list that is scrolled while another glides
+    /// jumps.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut jump = Some(90_000);
+    /// # cpui::doctest::show(move |ui| {
+    /// let list = ui.list(100_000).row_height(24).h(240).scroll_smooth().show(|ui, row| {
+    ///     ui.text(format_args!("Row {row}"));
+    /// });
+    /// if let Some(row) = jump.take() {
+    ///     ui.scroll_to_row(&list, row);
+    /// }
+    /// # });
+    /// ```
+    pub fn scroll_smooth(mut self) -> Self {
+        self.setup.smooth = true;
         self
     }
 

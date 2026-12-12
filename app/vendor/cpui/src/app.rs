@@ -593,6 +593,8 @@ pub struct Options {
     pub resizable: bool,
     /// Start in full screen.
     pub fullscreen: bool,
+    /// Open maximized. See [`Options::maximized`].
+    pub maximized: bool,
     /// Keep above other windows. See [`Options::always_on_top`].
     pub always_on_top: bool,
     /// The system's title bar and border. See [`Options::decorations`].
@@ -645,6 +647,7 @@ impl Default for Options {
             max_size: None,
             resizable: true,
             fullscreen: false,
+            maximized: false,
             always_on_top: false,
             decorations: true,
             transparent: false,
@@ -829,6 +832,38 @@ impl Options {
         self
     }
 
+    /// Sets whether to open the window maximized, or on macOS zoomed, with [`size`](Self::size)
+    /// and [`position`](Self::position) as the place it returns to when restored. Keep
+    /// [`Ui::window_maximized`](crate::Ui::window_maximized) with the window's position and size
+    /// to open it as it was left.
+    ///
+    /// Full screen takes precedence over it, and it leaves [`centered`](Self::centered) nothing
+    /// to do: a window restored is where the system places it, unless it has a position.
+    /// Ignored on the web and mobile.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Options;
+    ///
+    /// let options = Options::new("Editor").size(960, 640).maximized(true);
+    /// assert!(options.maximized);
+    /// ```
+    #[must_use]
+    pub fn maximized(mut self, maximized: bool) -> Options {
+        self.maximized = maximized;
+        self
+    }
+
+    /// Whether the window opens maximized: not in full screen, nor where the system has no such
+    /// state.
+    pub(crate) fn fills_screen(&self) -> bool {
+        self.maximized
+            && !self.fullscreen
+            && !crate::platform::MOBILE
+            && cfg!(not(target_arch = "wasm32"))
+    }
+
     /// Sets whether to keep the window above other windows. Change it later with
     /// [`Ui::set_always_on_top`](crate::Ui::set_always_on_top).
     ///
@@ -885,7 +920,7 @@ impl Options {
     /// costs about as much as an opaque one; a frame without a change is not drawn. On Windows
     /// the window has no [decorations](Self::decorations), and the pointer goes through fully
     /// transparent pixels to what is behind. X11 needs a compositing manager. Without one, and
-    /// on Wayland, the web and mobile, the window stays opaque, with the theme's background.
+    /// on the web and mobile, the window stays opaque, with the theme's background.
     ///
     /// # Examples
     ///
