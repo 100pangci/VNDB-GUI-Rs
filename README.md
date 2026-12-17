@@ -1,5 +1,11 @@
 # VNDB-GUI (Rust + CPUI 原生重写版)
 
+<a name="project-top"></a>
+
+<p align="center"><img src=".github/readme-banner.svg" width="100%" alt="Desktop / Rust — From VNDB to filename"></p>
+
+<p align="center"><a href="#guide-1">功能特点</a> &nbsp; · &nbsp; <a href="#guide-2">文件名格式</a> &nbsp; · &nbsp; <a href="#guide-3">开发与运行</a></p>
+
 > VNDB 视觉小说文件名生成器 — 基于 [VNDB API v2 (kana)](https://api.vndb.org/kana) 的桌面工具，自动生成标准化的文件名。
 > 本仓库为原 [VNDB-GUI](https://github.com/100pangci/VNDB-GUI)（Python + customtkinter）的 **Rust + CPUI 0.1.3** 原生桌面重写版，功能完全复刻。
 
@@ -7,6 +13,8 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey)
 
 ---
+
+<a name="guide-1"></a>
 
 ## ✨ 功能特点
 
@@ -35,6 +43,8 @@
 - **💾 配置持久化** — 主题偏好和自定义格式模板自动保存到 `~/.vndb-gui/config.json`，重启后恢复
 - **⛔ 错误处理** — 网络超时、连接失败、未找到、请求频率限制等均有友好提示
 
+<a name="guide-2"></a>
+
 ## 📁 文件名格式
 
 ```
@@ -48,6 +58,8 @@
 ```
 
 当缺失信息时，对应字段显示 `[NO DATA]`。
+
+<a name="guide-3"></a>
 
 ## 🚀 开发与运行
 
@@ -199,3 +211,7 @@ VNDB API 返回的平台代码（如 `win`）自动映射为完整名称：`win 
 本项目使用 [Mozilla Public License Version 2.0](https://mozilla.org/MPL/2.0/) (MPL-2.0) 开源协议。
 
 桌面界面框架 [CPUI](https://github.com/DEEIX-AI/cpui) 0.1.3 使用 Apache-2.0 许可；分发二进制时请保留其 `LICENSE` / `NOTICE` 中的版权与许可声明。
+
+---
+
+<p align="center"><a href="https://github.com/100pangci">100pangci</a> &nbsp; · &nbsp; <a href="#project-top">↑ VNDB-GUI-Rs</a></p>
