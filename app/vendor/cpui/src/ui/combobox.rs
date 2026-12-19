@@ -448,7 +448,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
         if focused {
             let keys = [Key::Up, Key::Down, Key::Enter];
             let taken = if open { &keys[..] } else { &keys[..2] };
-            for &key in &ui.ctx.input.keys {
+            for &key in ui.ctx.input.widget_keys() {
                 match key {
                     Key::Up | Key::Down if !open => (open, opened) = (true, true),
                     Key::Down => {
@@ -490,7 +490,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
                 }
                 state.reveal = true;
             }
-            ui.ctx.input.keys.retain(|key| !taken.contains(key));
+            ui.ctx.input.widget_keys_mut().retain(|key| !taken.contains(key));
             ui.ctx.claim_keys(KeySet::of(taken));
         }
         if opened {
@@ -521,7 +521,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
         let hover = ui.ctx.animate(id, 0, if hovered { 1.0 } else { 0.0 });
         let ring = ui.ctx.animate(id, 1, if focused { 1.0 } else { 0.0 });
         // As the chosen options wrap onto another line the field grows smoothly, not at once.
-        let natural = ui.ctx.full_rect_of(chosen_box).map(|r| r.h.max(height));
+        let natural = ui.ctx.local_rect_of(chosen_box).map(|r| r.h.max(height));
         let eased = natural.map(|h| (h, ui.ctx.animate_length(id, 2, h, REVEAL)));
         // Always the eased height once it is known: the frame an option is added draws the old
         // height, and the next ones ease to the new.
@@ -654,7 +654,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
             });
             let clicked = panel(
                 ui,
-                anchor,
+                response,
                 filtered.then_some(matches.as_slice()),
                 options,
                 &mut state,
@@ -781,13 +781,14 @@ impl Display for Create<'_> {
 /// `shown` and taking no input once closed. Returns the row clicked this frame.
 fn panel<V, T: Display>(
     ui: &mut Ui<'_>,
-    anchor: crate::Rect,
+    response: Response,
     matches: Option<&[(usize, Range<u32>)]>,
     options: &[(V, T)],
     state: &mut State,
     (moved, open, shown, off): (bool, bool, f32, (u32, u32)),
     is_chosen: impl Fn(usize) -> bool,
 ) -> Option<Row> {
+    let anchor = response.last_rect;
     let t = ui.ctx.theme;
     let locale = ui.ctx.locale;
     let mut chosen = None;
@@ -798,7 +799,8 @@ fn panel<V, T: Display>(
     // An option is a row tall, or its text's line if taller.
     let height = t.row_height.max(ui.glyph_height(t.font_size));
     let layer = |ui: &mut Ui<'_>| {
-        ui.float_layer(Place::Below(anchor), style, true, |ui| {
+        let place = Place::Below(anchor).following(response.id);
+        ui.float_layer(place, style, true, |ui| {
             let list = ui.peek_id(Kind::Scroll);
             if state.reveal
                 && let Some(scroll) = ui.ctx.scroll.get_mut(&list)

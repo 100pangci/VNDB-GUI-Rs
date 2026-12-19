@@ -4,8 +4,9 @@ use std::fmt::Display;
 use std::ops::Range;
 
 use super::{Bitmap, Element, Kind, Response, Ui, Widget};
+use crate::Color;
 use crate::element::Content;
-use crate::style::{Length, Style};
+use crate::style::{Gradient, Length, Style};
 
 /// How much of each avatar in a group the next one covers, as a part of its size.
 const OVERLAP: f32 = 0.25;
@@ -26,6 +27,9 @@ pub struct Avatar<'v> {
     name: Range<u32>,
     image: Option<&'v Bitmap>,
     size: f32,
+    background: Color,
+    gradient: Option<Gradient>,
+    text_color: Color,
 }
 
 /// The avatars of a group being declared: how many to show, and how many there have been.
@@ -49,6 +53,9 @@ impl<'a> Ui<'a> {
     /// two characters instead, the given name people there go by: "小明" for "王小明", and "张伟"
     /// whole. Other names in one word show their first letter.
     ///
+    /// Without a picture, the avatar uses the theme's muted colors. Set the initials' appearance
+    /// with `bg`, `bg_gradient`, and `text_color`.
+    ///
     /// # Examples
     ///
     /// ```
@@ -61,11 +68,14 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn avatar<'u>(&'u mut self, name: impl Display) -> Element<'u, 'a, Avatar<'u>> {
         let name = self.push_text(name);
-        let size = self.ctx.theme.control_height;
+        let theme = self.ctx.theme;
         let avatar = Avatar {
             name,
             image: None,
-            size,
+            size: theme.control_height,
+            background: theme.muted,
+            gradient: None,
+            text_color: theme.muted_foreground,
         };
         Element::new(self, avatar)
     }
@@ -108,6 +118,49 @@ impl<'u> Element<'u, '_, Avatar<'u>> {
     /// ```
     pub fn image(self, bitmap: &'u Bitmap) -> Self {
         self.with(|a| a.image = Some(bitmap))
+    }
+
+    /// Sets the background color behind the initials, by default the theme's muted color.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let theme = ui.theme();
+    /// ui.avatar("Ada Lovelace").bg(theme.accent).text_color(theme.accent_foreground);
+    /// # });
+    /// ```
+    pub fn bg(self, color: Color) -> Self {
+        self.with(|a| a.background = color)
+    }
+
+    /// Paints a gradient over the initials' background color, inside the circle.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{Color, Gradient};
+    /// # cpui::doctest::show(move |ui| {
+    /// let gradient = Gradient::linear(135.0, Color::hex(0x1d4ed8), Color::hex(0x6d28d9));
+    /// ui.avatar("Ada Lovelace").bg_gradient(gradient).text_color(Color::hex(0xffffff));
+    /// # });
+    /// ```
+    pub fn bg_gradient(self, gradient: Gradient) -> Self {
+        self.with(|a| a.gradient = Some(gradient))
+    }
+
+    /// Sets the color of the initials, by default the theme's muted foreground color.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let foreground = ui.theme().foreground;
+    /// ui.avatar("Ada Lovelace").text_color(foreground);
+    /// # });
+    /// ```
+    pub fn text_color(self, color: Color) -> Self {
+        self.with(|a| a.text_color = color)
     }
 
     /// The small size, as high as a small control.
@@ -193,12 +246,13 @@ impl Display for Initials {
 /// clear outside the circle with a soft edge.
 fn circle(source: &Bitmap, side: u32) -> Option<Bitmap> {
     let (width, height) = source.size();
-    if width == 0 || height == 0 || side == 0 {
+    let crop = width.min(height);
+    if crop == 0 {
         return None;
     }
-    let crop = width.min(height);
     let (left, top) = ((width - crop) / 2, (height - crop) / 2);
-    let mut rgba = source.scaled((left, top, crop, crop), (side, side)).rgba().to_vec();
+    let mut rgba =
+        cpui_render::scale_rgba(source.rgba(), width, (left, top, crop, crop), (side, side));
     let radius = side as f32 / 2.0;
     for (at, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = ((at as u32 % side) as f32, (at as u32 / side) as f32);
@@ -218,7 +272,6 @@ impl Widget for Avatar<'_> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let id = ui.next_id(Kind::Image);
         let response = ui.respond(id);
-        let t = ui.ctx.theme;
         let size = self.size;
         // In a group: counted, shown only up to the group's limit, and ringed.
         let grouped = ui.avatars.as_mut().map(|group| {
@@ -231,7 +284,7 @@ impl Widget for Avatar<'_> {
             return response;
         }
         let outer = match grouped {
-            Some(_) => disc(size + 2.0 * RING).bg(t.background),
+            Some(_) => disc(size + 2.0 * RING).bg(ui.ctx.theme.background),
             None => disc(size),
         };
         let node = ui.open(outer, Content::Box);
@@ -259,11 +312,17 @@ impl Widget for Avatar<'_> {
                 ui.leaf(inner, (size, size), Content::Image(round));
             }
             None => {
-                ui.open(inner.bg(t.muted), Content::Box);
+                let style = Style {
+                    gradient: self.gradient,
+                    ..inner.bg(self.background)
+                };
+                ui.open(style, Content::Box);
                 let name = &ui.ctx.strings[self.name.start as usize..self.name.end as usize];
                 let letters = Initials(initials(name));
-                let text = ui.widget_text(letters).text_px(size * 0.4).font_medium();
-                text.text_color(t.muted_foreground);
+                ui.widget_text(letters)
+                    .text_px(size * 0.4)
+                    .font_medium()
+                    .text_color(self.text_color);
                 ui.ctx.tree.close();
             }
         }

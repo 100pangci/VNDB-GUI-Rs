@@ -245,7 +245,8 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
                 }
             }
         }
-        let origin = ui.ctx.full_rect_of(id).map(|r| (r.x, r.y));
+        let transform = ui.ctx.widget_transform(id);
+        let origin = ui.ctx.local_rect_of(id).map(|r| (r.x, r.y));
         let along = |(x, y): (f32, f32)| if row { x } else { y };
         // Each item as last laid out, under the id its key gives and keeps wherever it is; kept
         // while the pointer carries it.
@@ -255,7 +256,7 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
             let item = id.with(("item", key(entry)));
             ui.ctx.check_key(item);
             let carried = order.lift.is_some_and(|l| l.item == item);
-            laid.push(match (ui.ctx.full_rect_of(item), origin) {
+            laid.push(match (ui.ctx.local_rect_of(item), origin) {
                 (Some(r), Some((x, y))) if !carried => match row {
                     true => Laid {
                         item,
@@ -292,7 +293,7 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
         // Where the carried item goes: past the middle of the next item, or before the middle of
         // the previous, so that it does not swap back and forth between two.
         if let (Some(lift), Some(pointer), Some(o)) =
-            (order.lift.as_mut(), ui.ctx.input.pointer, origin)
+            (order.lift.as_mut(), ui.ctx.local_pointer_for(id), origin)
         {
             let others = || laid.iter().filter(|l| l.item != lift.item).map(|l| l.size);
             let count = others().count();
@@ -405,7 +406,7 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
             // The pointer picks it up, holding it where it pressed.
             let press_at = (ui.ctx.pending_drag)
                 .filter(|pending| pending.source == item)
-                .map(|pending| pending.origin);
+                .map(|pending| transform.inverse_point(pending.origin));
             if order.lift.is_none() && ui.drag_source(&response, || Lifted(id)) {
                 let grab = press_at.zip(origin).map_or(0.0, |(p, o)| along(p) - along(o) - slot);
                 let (from, to) = (index, index);
@@ -434,14 +435,22 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
                 cross,
                 width,
             } = laid[index];
-            let place = match row {
-                true => Place::At(x + at, y + cross),
-                false => Place::At(x + cross, y + at),
+            let (px, py) = match row {
+                true => transform.point((x + at, y + cross)),
+                false => transform.point((x + cross, y + at)),
             };
+            let place = Place::At(px, py);
             let (w, h) = if row { (size, width) } else { (width, size) };
+            let (sw, sh) = (w * transform.scale, h * transform.scale);
             let response = ui.respond(item);
-            let (_, _, node) = ui.float_layer(place, Style::column().w(w).h(h), false, |ui| {
-                ui.nested(item, |ui| f(ui, &mut items[index], &response));
+            let (_, _, node) = ui.float_layer(place, Style::column().w(sw).h(sh), false, |ui| {
+                if transform.is_identity() {
+                    ui.nested(item, |ui| f(ui, &mut items[index], &response));
+                } else {
+                    ui.column().w(sw).h(sh).scale(transform.scale).children(|ui| {
+                        ui.nested(item, |ui| f(ui, &mut items[index], &response));
+                    });
+                }
             });
             ui.describe(item, node, accesskit::Role::ListItem).position_in_set = Some(shown_at);
             // A shadow raises the item as drawn, shaped by its surface: the first part of it with

@@ -1,6 +1,6 @@
 //! Label text: line wrapping, selection, copying and position mapping.
 
-use cpui_render::{Font, Rect, Renderer};
+use cpui_render::{Direction, Font, FontSystem, Rect, Renderer};
 
 use super::Context;
 use super::touch::{End, move_end};
@@ -52,7 +52,7 @@ impl Context {
             let node = &self.tree.nodes[i];
             let width = node.rect.w - node.style.padding.left - node.style.padding.right;
             let s = &self.strings[range.start as usize..range.end as usize];
-            let mut width_of = |t: &str| renderer.font_system().measure(face, t);
+            let mut width_of = crate::wrap::LabelMeasure::new(renderer.font_system(), face, s);
             let room = || renderer.font_system().measure(face, crate::wrap::ELLIPSIS);
             let start = self.lines.len() as u32;
             let lines = &mut self.lines;
@@ -212,9 +212,10 @@ impl Context {
             return None;
         }
         let (clip, layer) = (self.clips[node as usize], self.layers[node as usize]);
+        let t = self.tree.transform_of(node as usize);
         for k in laid.pieces.clone() {
             if let Some((id, full)) = self.link_piece(&laid, k) {
-                self.hits.push((id, clip.intersect(full), layer));
+                self.hits.push((id, clip.intersect(t.rect(full)), layer));
             }
         }
         // The paragraph's links are its last widgets.
@@ -230,10 +231,12 @@ impl Context {
                 continue;
             };
             let clip = self.clips[node as usize];
+            let t = self.tree.transform_of(node as usize);
             for k in laid.pieces.clone() {
                 let Some((id, full)) = self.link_piece(&laid, k) else {
                     continue;
                 };
+                let full = t.rect(full);
                 let seen = clip.intersect(full);
                 let seen = (seen.w > 0.0 && seen.h > 0.0).then_some(seen);
                 let both = self.rects.entry(id).or_insert((Rect::new(0.0, 0.0, 0.0, 0.0), full));
@@ -260,13 +263,19 @@ impl Context {
         }
     }
 
-    /// Returns whether the link or tag `id` of the paragraph at `node` shows on screen, as a
-    /// widget does when part of its node does.
-    pub(crate) fn link_shown(&self, id: Id, node: u32) -> bool {
-        if !matches!(self.elements[node as usize], Content::Rich { .. }) {
-            return true;
+    /// The visible (window) and full (node-local) bounds of a focus target, using the link's
+    /// bounds for rich text.
+    pub(super) fn focus_rects(&self, id: Id, node: u32) -> Option<(Rect, Rect)> {
+        let i = node as usize;
+        let t = self.tree.transform_of(i);
+        if matches!(self.elements[i], Content::Rich { .. }) {
+            // Offscreen links have full bounds; a link removed by ellipsis has none.
+            let (seen, full) = self.rects.get(&id).copied()?;
+            Some((seen, t.inverse_rect(full)))
+        } else {
+            let local = self.tree.nodes[i].rect;
+            Some((self.clips[i].intersect(t.rect(local)), local))
         }
-        (self.rects.get(&id)).is_some_and(|(seen, _)| seen.w > 0.0 && seen.h > 0.0)
     }
 
     /// Where the links and tags of the paragraph at `node` are; `None` without any.
@@ -306,16 +315,6 @@ impl Context {
             links[found].0,
             Rect::new(laid.left + x0, y, x1 - x0, m.glyphs),
         ))
-    }
-
-    /// Scrolls to the link or tag `id` of the paragraph at `node`, else to the node.
-    pub(super) fn reveal_link_or_node(&mut self, id: Id, node: u32) {
-        let link = match self.elements[node as usize] {
-            Content::Rich { .. } => self.rects.get(&id).map(|&(_, full)| full),
-            _ => None,
-        };
-        let rect = link.unwrap_or(self.tree.nodes[node as usize].rect);
-        self.reveal_rect(node, rect);
     }
 
     /// The box inside the padding of `node`.
@@ -475,37 +474,37 @@ impl Context {
     /// Window x, line top and bottom of a byte position. At a line break, `end` picks the earlier
     /// line.
     fn text_point(&self, renderer: &Renderer, node: u32, pos: usize, end: bool) -> End {
-        if let Some(laid) = self.laid(node) {
-            return laid.point(renderer.font_system(), pos, end);
-        }
-        let Some(rows) = self.text_rows(node) else {
+        let t = self.tree.transform_of(node as usize);
+        let (x, top, bottom) = if let Some(laid) = self.laid(node) {
+            laid.point(renderer.font_system(), pos, end)
+        } else if let Some(rows) = self.text_rows(node) {
+            let lines = rows.lines();
+            let at = rows.start + pos;
+            let index = (lines.iter())
+                .position(|&(_, b)| {
+                    if end {
+                        at <= b as usize
+                    } else {
+                        at < b as usize
+                    }
+                })
+                .unwrap_or(lines.len() - 1);
+            let x = rows.row(renderer, index).caret_x(renderer.font_system(), at);
+            let y = rows.top + index as f32 * rows.advance;
+            (x, y, y + rows.line)
+        } else {
             return (0.0, 0.0, 0.0);
         };
-        let lines = rows.lines();
-        let at = rows.start + pos;
-        let row = (lines.iter())
-            .position(|&(_, b)| {
-                if end {
-                    at <= b as usize
-                } else {
-                    at < b as usize
-                }
-            })
-            .unwrap_or(lines.len() - 1);
-        let (a, b, dir, start) = rows.row(renderer, row);
-        let x = start
-            + renderer.font_system().caret_x(
-                rows.face,
-                &self.strings[a..b],
-                dir,
-                at.clamp(a, b) - a,
-            );
-        let y = rows.top + row as f32 * rows.advance;
-        (x, y, y + rows.line)
+        (
+            t.x + x * t.scale,
+            t.y + top * t.scale,
+            t.y + bottom * t.scale,
+        )
     }
 
     /// Nearest byte position to a window point.
-    fn text_offset(&self, renderer: &Renderer, node: u32, (x, y): (f32, f32)) -> usize {
+    fn text_offset(&self, renderer: &Renderer, node: u32, at: (f32, f32)) -> usize {
+        let (x, y) = self.tree.transform_of(node as usize).inverse_point(at);
         if let Some(laid) = self.laid(node) {
             return laid.offset(renderer.font_system(), (x, y));
         }
@@ -514,10 +513,8 @@ impl Context {
         };
         // Negative becomes 0: above the top is the first line.
         let last = rows.lines().len() - 1;
-        let row = (((y - rows.top) / rows.advance).floor() as usize).min(last);
-        let (a, b, dir, start) = rows.row(renderer, row);
-        let pos = renderer.font_system().index_at(rows.face, &self.strings[a..b], dir, x - start);
-        a + pos - rows.start
+        let index = (((y - rows.top) / rows.advance).floor() as usize).min(last);
+        rows.row(renderer, index).offset(renderer.font_system(), x) - rows.start
     }
 
     /// `None` if not a text node.
@@ -528,6 +525,7 @@ impl Context {
             lines,
             metrics,
             align,
+            ellipsis,
             ..
         } = &self.elements[node as usize]
         else {
@@ -542,6 +540,7 @@ impl Context {
             lines: &self.lines[lines.start as usize..lines.end as usize],
             face,
             align: *align,
+            ellipsis: *ellipsis,
             left: n.rect.x + n.style.padding.left,
             top: n.rect.y + n.style.padding.top,
             inner: n.rect.w - n.style.padding.left - n.style.padding.right,
@@ -562,6 +561,7 @@ struct TextRows<'c> {
     lines: &'c [(u32, u32)],
     face: Font,
     align: crate::style::Align,
+    ellipsis: bool,
     /// Content top left and width, in window coordinates.
     left: f32,
     top: f32,
@@ -581,19 +581,108 @@ impl TextRows<'_> {
     }
 
     /// A row's range in `strings`, direction and starting x.
-    fn row(&self, renderer: &Renderer, row: usize) -> (usize, usize, cpui_render::Direction, f32) {
+    fn row(&self, renderer: &Renderer, row: usize) -> Row<'_> {
         let (a, b) = self.lines()[row];
         let (a, b) = (a as usize, b as usize);
         let whole_end = self.whole.1 as usize;
-        let dir = crate::wrap::paragraph_dir(&self.strings[self.start..whole_end], a - self.start);
-        let free =
-            (self.inner - renderer.font_system().measure(self.face, &self.strings[a..b])).max(0.0);
-        (
+        let text = &self.strings[self.start..whole_end];
+        let mut paragraphs = crate::wrap::Paragraphs::new(text);
+        let prose = paragraphs.range(a - self.start);
+        let dir = paragraphs.dir(a - self.start);
+        let prose = self.start + prose.start..self.start + prose.end;
+        let fonts = renderer.font_system();
+        let shaped =
+            a >= prose.start && b <= prose.end && prose.len() <= crate::wrap::PARAGRAPH_LIMIT;
+        let marker = match self.ellipsis && row + 1 == self.lines().len() {
+            true => fonts.measure(self.face, crate::wrap::ELLIPSIS),
+            false => 0.0,
+        };
+        let (_, offset) = crate::wrap::label_offsets(
+            self.align,
+            self.inner,
+            dir,
+            || match shaped {
+                true => {
+                    let text = &self.strings[prose.clone()];
+                    fonts.measure_row(self.face, text, a - prose.start..b - prose.start, dir)
+                }
+                false => match (self.face.letter_spacing != 0.0).then_some(dir) {
+                    Some(dir) => fonts.measure_line(self.face, &self.strings[a..b], dir),
+                    None => fonts.measure(self.face, &self.strings[a..b]),
+                },
+            },
+            marker,
+        );
+        Row {
+            strings: self.strings,
             a,
             b,
             dir,
-            self.left + crate::wrap::align_offset(self.align, free, dir),
-        )
+            x: self.left + offset,
+            face: self.face,
+            start: prose.start,
+            end: prose.end,
+            shaped,
+        }
+    }
+}
+
+/// A row of a text node, and the paragraph it is drawn in.
+struct Row<'s> {
+    /// All the strings the text is in.
+    strings: &'s str,
+    /// The row's byte range in the strings.
+    a: usize,
+    b: usize,
+    dir: Direction,
+    /// Window x of the row's left edge.
+    x: f32,
+    face: Font,
+    /// The range of the paragraph the row belongs to, in the strings.
+    start: usize,
+    end: usize,
+    /// Whether the paragraph is shaped as one line for its rows.
+    shaped: bool,
+}
+
+impl Row<'_> {
+    /// The window x of byte `at`, cut to the row.
+    fn caret_x(&self, fonts: &FontSystem, at: usize) -> f32 {
+        let at = at.clamp(self.a, self.b);
+        let x = match self.shaped {
+            true => {
+                let text = &self.strings[self.start..self.end];
+                let range = self.a - self.start..self.b - self.start;
+                fonts.caret_x_row(self.face, text, range, self.dir, at - self.start)
+            }
+            false => fonts.caret_x(
+                self.face,
+                &self.strings[self.a..self.b],
+                self.dir,
+                at - self.a,
+            ),
+        };
+        self.x + x
+    }
+
+    /// The byte nearest to window x, in the row's part of the strings.
+    fn offset(&self, fonts: &FontSystem, x: f32) -> usize {
+        match self.shaped {
+            true => {
+                let text = &self.strings[self.start..self.end];
+                let range = self.a - self.start..self.b - self.start;
+                self.start + fonts.index_at_row(self.face, text, range, self.dir, x - self.x)
+            }
+            false => {
+                self.a
+                    + fonts.index_at(
+                        self.face,
+                        &self.strings[self.a..self.b],
+                        self.dir,
+                        x - self.x,
+                    )
+            }
+        }
     }
 }
 

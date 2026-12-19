@@ -124,6 +124,7 @@ fn key(font: Font, text: &str) -> Id {
         font.weight,
         font.italic,
         font.tabular_nums,
+        font.letter_spacing.to_bits(),
     );
     Id::ROOT.with(("label", font, text))
 }

@@ -171,10 +171,14 @@ impl KeySet {
         self.0 & (1 << key as u64) != 0
     }
 
+    pub(crate) fn claims_text(self) -> bool {
+        self.0 & TEXT != 0
+    }
+
     /// The editing key is in the set, or the set has text and `shortcut` types text.
     pub(crate) fn covers(self, shortcut: Shortcut) -> bool {
         shortcut.editing().is_some_and(|key| self.contains(key))
-            || (self.0 & TEXT != 0 && shortcut.types_text())
+            || (self.claims_text() && shortcut.types_text())
     }
 }
 
@@ -822,6 +826,31 @@ pub struct Input {
     /// Text and keys held back for a later pass, as in `text` and `key_text`.
     held_text: String,
     held_keys: Vec<(Key, usize)>,
+    /// The current keyboard input held while a programmatic focus request is validated.
+    held_focus: HeldFocusInput,
+}
+
+#[derive(Debug, Default)]
+struct HeldFocusInput {
+    text: String,
+    keys: Vec<Key>,
+    paste: bool,
+    phase: FocusInputPhase,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FocusInputPhase {
+    #[default]
+    Ready,
+    Held,
+    Replaying,
+    Spent,
+}
+
+impl FocusInputPhase {
+    fn for_widget<T>(self, live: T, held: T) -> T {
+        if self == Self::Replaying { held } else { live }
+    }
 }
 
 impl Input {
@@ -881,8 +910,7 @@ impl Input {
 
     /// Holds back what arrived after the first key that later input has to follow: a key with
     /// text after it, or Tab with anything after it. Space is not one, as its text comes with it.
-    /// Returns whether anything was held.
-    pub(crate) fn hold_later(&mut self) -> bool {
+    pub(crate) fn hold_later(&mut self) {
         let (text, recorded) = (&self.text, &self.key_text);
         let split = recorded.iter().enumerate().position(|(n, &(key, at))| {
             if key == Key::Space {
@@ -893,7 +921,7 @@ impl Input {
             next > at || (key == Key::Tab && (!later.is_empty() || at < text.len()))
         });
         let Some(n) = split else {
-            return false;
+            return;
         };
         let at = self.key_text[n].1;
         let later = &self.key_text[n + 1..];
@@ -909,12 +937,79 @@ impl Input {
         self.key_text.truncate(n + 1);
         self.held_text.push_str(&self.text[at..]);
         self.text.truncate(at);
+    }
+
+    /// Holds the current keyboard input (but not the shortcut that asked for focus). It is
+    /// restored before input that was already held for a later action such as Tab.
+    pub(crate) fn hold_for_focus(&mut self, claimed: KeySet) -> bool {
+        if self.held_focus.phase != FocusInputPhase::Ready {
+            return false;
+        }
+        let paste = self.shortcuts.iter().any(|shortcut| shortcut.pastes());
+        let has_text = !self.text.is_empty() || paste;
+        // Do not replay input that an earlier widget in this build already took.
+        if (!has_text && self.keys.is_empty())
+            || (has_text && claimed.claims_text())
+            || self.keys.iter().any(|&key| claimed.contains(key))
+        {
+            return false;
+        }
+        std::mem::swap(&mut self.text, &mut self.held_focus.text);
+        std::mem::swap(&mut self.keys, &mut self.held_focus.keys);
+        self.key_text.clear();
+        self.shortcuts.retain(|shortcut| !shortcut.pastes());
+        self.held_focus.paste = paste;
+        self.held_focus.phase = FocusInputPhase::Held;
         true
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        self.has_held_focus() || !self.held_text.is_empty() || !self.held_keys.is_empty()
+    }
+
+    pub(crate) fn has_held_focus(&self) -> bool {
+        self.held_focus.phase == FocusInputPhase::Held
+    }
+
+    // Focus replay is delivered only to the keyboard handler, not to the app's event stream.
+    pub(crate) fn widget_keys(&self) -> &[Key] {
+        self.held_focus.phase.for_widget(&self.keys, &self.held_focus.keys)
+    }
+
+    pub(crate) fn widget_keys_mut(&mut self) -> &mut Vec<Key> {
+        self.held_focus.phase.for_widget(&mut self.keys, &mut self.held_focus.keys)
+    }
+
+    pub(crate) fn widget_text(&self) -> &str {
+        self.held_focus.phase.for_widget(&self.text, &self.held_focus.text)
+    }
+
+    pub(crate) fn widget_text_mut(&mut self) -> &mut String {
+        self.held_focus.phase.for_widget(&mut self.text, &mut self.held_focus.text)
+    }
+
+    pub(crate) fn widget_pasted(&self) -> bool {
+        if self.held_focus.phase == FocusInputPhase::Replaying {
+            self.held_focus.paste
+        } else {
+            self.shortcuts.iter().any(|shortcut| shortcut.pastes())
+        }
+    }
+
+    pub(crate) fn keyboard_origin(&self) -> bool {
+        !self.shortcuts.is_empty()
+            || !self.keys.is_empty()
+            || !self.held_focus.keys.is_empty()
+            || self.held_focus.paste
     }
 
     /// Restores the input held back by [`hold_later`](Self::hold_later), after
     /// [`end_frame`](Self::end_frame). Returns whether there was any.
     pub(crate) fn release_held(&mut self) -> bool {
+        if self.has_held_focus() {
+            self.held_focus.phase = FocusInputPhase::Replaying;
+            return true;
+        }
         if self.held_text.is_empty() && self.held_keys.is_empty() {
             return false;
         }
@@ -926,6 +1021,12 @@ impl Input {
 
     /// Clears per-frame events. Keeps the pointer position, held state and preedit.
     pub(crate) fn end_frame(&mut self) {
+        if self.held_focus.phase == FocusInputPhase::Replaying {
+            self.held_focus.phase = FocusInputPhase::Spent;
+            self.held_focus.text.clear();
+            self.held_focus.keys.clear();
+            self.held_focus.paste = false;
+        }
         (self.pressed, self.released, self.cancel) = (false, false, false);
         self.secondary = false;
         (self.middle_pressed, self.middle_released) = (false, false);
@@ -941,6 +1042,15 @@ impl Input {
         self.drag_ended = None;
         self.shortcuts.clear();
         self.text.clear();
+    }
+
+    /// Resets the focus hold for the next frame, unless validation is still pending.
+    pub(crate) fn finish_frame(&mut self) {
+        self.end_frame();
+        if !self.has_held_focus() {
+            self.held_focus.phase = FocusInputPhase::Ready;
+            self.release_held();
+        }
     }
 }
 

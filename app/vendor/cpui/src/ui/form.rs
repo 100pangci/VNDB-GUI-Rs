@@ -294,8 +294,12 @@ impl<'a> Field<'_, 'a> {
             };
             // A press on the label focuses that control, if it can be used.
             let target = at.map_or(stop, |at| Some(declared[at].id));
-            let usable = |id: &Id| ui.ctx.focusables[focusables..].iter().any(|(s, _)| s == id);
-            if clicked && let Some(target) = target.filter(usable) {
+            let usable =
+                |id: &Id| ui.ctx.focusables[focusables..].iter().any(|(stop, _)| stop == id);
+            if clicked
+                && at.is_none_or(|i| !declared[i].disabled)
+                && let Some(target) = target.filter(usable)
+            {
                 ui.ctx.focus = Some(target);
                 ui.ctx.focus_visible = true;
             }
@@ -338,22 +342,28 @@ impl Ui<'_> {
         self.open(Style::row().gap(STAR_GAP), Content::Box);
         let node = self.label_leaf(text, size);
         let star = self.push_text("*");
-        self.label_text(star, size, danger);
+        self.label_text(star, size, danger, false);
         self.ctx.tree.close();
         node
     }
 
     fn label_leaf(&mut self, text: Range<u32>, size: f32) -> u32 {
         let color = self.text_color.unwrap_or(self.ctx.theme.foreground);
-        self.label_text(text, size, color)
+        self.label_text(text, size, color, false)
     }
 
-    fn label_text(&mut self, text: Range<u32>, size: f32, color: Color) -> u32 {
+    pub(super) fn label_text(
+        &mut self,
+        text: Range<u32>,
+        size: f32,
+        color: Color,
+        wrap: bool,
+    ) -> u32 {
         self.text_node(TextSpec {
             text,
             font: label_font(size),
             color,
-            wrap: false,
+            wrap,
             line_clamp: None,
             shrink: false,
             line_height: None,

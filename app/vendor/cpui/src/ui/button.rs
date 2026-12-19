@@ -64,6 +64,7 @@ pub struct Button {
     icon_end: Option<IconSource>,
     icon_only: bool,
     loading: bool,
+    focusable_when_disabled: bool,
     /// The action triggered on click and its first key.
     action: Option<(ActionKey, Option<Shortcut>)>,
 }
@@ -98,6 +99,7 @@ impl<'a> Ui<'a> {
             icon_end: None,
             icon_only: false,
             loading: false,
+            focusable_when_disabled: false,
             action: None,
         };
         Element::new(self, button)
@@ -306,6 +308,25 @@ impl Element<'_, '_, Button> {
         self.with(|b| b.loading = loading).disabled(loading)
     }
 
+    /// Keeps this button focusable while disabled, without allowing activation. Use this when
+    /// the user needs to find an unavailable action and read its explanation. A tooltip still
+    /// shows on keyboard focus, and [`tab_stop(false)`](Element::tab_stop) still skips it.
+    /// A disabled enclosing container still prevents focus.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.button("Stop reading")
+    ///     .disabled(true)
+    ///     .focusable_when_disabled(true)
+    ///     .tooltip("Nothing is playing");
+    /// # });
+    /// ```
+    pub fn focusable_when_disabled(self, on: bool) -> Self {
+        self.with(|button| button.focusable_when_disabled = on)
+    }
+
     /// Triggers `action` on click; handle it in [`Ui::action`], together with the action's keys.
     /// The button is disabled while the action is ([`Ui::set_action_enabled`]).
     ///
@@ -345,9 +366,14 @@ impl Widget for Button {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let id = ui.next_id(Kind::Button);
         let disabled = ui.disabled;
-        let mut response = ui.respond(id);
-        let (focused, ring) = ui.take_focus(id, KeySet::ACTIVATE);
-        if ui.activated(focused) {
+        let focus_only = disabled && !ui.disabled_by_parent && self.focusable_when_disabled;
+        let mut response = ui.respond_with_focus(id, !disabled || focus_only);
+        let (focused, ring) = if focus_only {
+            ui.focus_state(id, KeySet::ACTIVATE)
+        } else {
+            ui.take_focus(id, KeySet::ACTIVATE)
+        };
+        if !disabled && ui.activated(focused) {
             response.activate();
         }
         if response.clicked
@@ -445,6 +471,10 @@ impl Widget for Button {
         }
         let node = ui.open(style, Content::Box);
         ui.interactive(id, node);
+        if focus_only {
+            ui.widget(id, node, true);
+            ui.ctx.focusables.push((id, node));
+        }
         if self.loading {
             ui.spinner_leaf(icon_size, text);
         } else if let Some(icon) = icon {
@@ -459,6 +489,7 @@ impl Widget for Button {
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::Button);
         (access.label, access.disabled) = (self.text, disabled);
+        access.focus_only = focus_only;
         access.shortcut = self.action.and_then(|(_, key)| key);
         response
     }

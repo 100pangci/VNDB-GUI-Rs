@@ -441,7 +441,7 @@ impl<N: Num> Widget for NumberInput<'_, N> {
             let focused = enabled && ui.ctx.focus == Some(field);
             let mut stepped = false;
             if focused {
-                ui.ctx.input.keys.retain(|key| {
+                ui.ctx.input.widget_keys_mut().retain(|key| {
                     let up = match key {
                         Key::Up => true,
                         Key::Down => false,

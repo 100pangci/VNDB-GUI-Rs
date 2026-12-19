@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use crate::context::Context;
+use crate::id::Id;
 use crate::input::{Input, TOUCH_SLOP};
 use crate::platform::Instant;
 
@@ -17,6 +18,7 @@ const TAP_TIME: Duration = Duration::from_millis(100);
 struct Finger {
     id: u64,
     start: (f32, f32),
+    target: Option<Id>,
     last: (f32, f32),
     since: Instant,
     dragging: bool,
@@ -27,10 +29,14 @@ struct Finger {
     held: bool,
     /// Touch down stopped an active fling: lifting without dragging is not a tap.
     caught: bool,
-    /// The widget under it looks pressed.
-    shown: bool,
     /// A second finger came down: the two pinch, and it no longer taps, scrolls or presses.
     pinched: bool,
+}
+
+impl Finger {
+    fn past_slop(&self, (x, y): (f32, f32)) -> bool {
+        (x - self.start.0).hypot(y - self.start.1) > TOUCH_SLOP
+    }
 }
 
 /// The first two fingers are tracked: one taps, scrolls and presses, two pinch.
@@ -57,7 +63,8 @@ impl Touch {
             ctx.touched = None;
         }
         ctx.input.pointer = Some(at);
-        let grabbed = ctx.pointer_grabbed();
+        let (target, _) = ctx.pointer_hit(at);
+        let grabbed = target.is_some_and(|id| ctx.grabbers.contains(&id));
         let caught = ctx.catch_fling();
         let input = &mut ctx.input;
         input.down = true;
@@ -70,13 +77,13 @@ impl Touch {
         self.finger = Some(Finger {
             id,
             start: at,
+            target,
             last: at,
             since: now,
             dragging: false,
             grabbed,
             held: false,
             caught,
-            shown: false,
             pinched: false,
         });
     }
@@ -109,14 +116,14 @@ impl Touch {
         if finger.id != id {
             return;
         }
-        let travelled = (at.0 - finger.start.0).hypot(at.1 - finger.start.1);
-        if !finger.dragging && !finger.grabbed && !finger.held && travelled > TOUCH_SLOP {
+        let past_slop = finger.past_slop(at);
+        if !finger.dragging && !finger.grabbed && !finger.held && past_slop {
             finger.dragging = true;
             input.cancel = true;
         }
         // A grabbed widget dragged past the slop is no longer a caught tap: its lift is not
         // cancelled.
-        if finger.grabbed && travelled > TOUCH_SLOP {
+        if finger.grabbed && past_slop {
             finger.caught = false;
         }
         if finger.dragging {
@@ -144,14 +151,18 @@ impl Touch {
         let Some(finger) = self.finger.filter(|f| f.id == id) else {
             return false;
         };
-        let tap = !(cancelled || finger.dragging || finger.held || finger.caught || finger.pinched);
-        if tap && !finger.grabbed {
-            (ctx.input.pressed, ctx.touched) = (true, ctx.hot);
+        // A tap is delivered on lift, but cannot move its press to a different control.
+        let missed = !finger.grabbed
+            && !finger.held
+            && (finger.past_slop(at) || ctx.pointer_hit(at).0 != finger.target);
+        let cancel = cancelled || finger.dragging || finger.caught || finger.pinched || missed;
+        if !(cancel || finger.grabbed || finger.held) {
+            (ctx.input.pressed, ctx.touched) = (true, finger.target);
             self.tapped = Some(now + TAP_TIME);
         }
         let input = &mut ctx.input;
         // A long press cancelled its press already; lifting from it drops what it dragged.
-        input.cancel |= cancelled || finger.dragging || finger.caught || finger.pinched;
+        input.cancel |= cancel;
         (input.pointer, input.released, input.down) = (Some(at), true, false);
         self.finger = None;
         true
@@ -176,15 +187,18 @@ impl Touch {
             return (changed, next);
         }
         let rested = finger.since + TAP_TIME;
-        if !finger.shown && now < rested {
+        if now < rested {
             at(rested);
-        } else if !finger.shown {
-            (finger.shown, ctx.touched, changed) = (true, ctx.hot, true);
+            return (changed, next);
         }
+        let on_target = ctx.pointer_hit(finger.last).0 == finger.target;
+        let pressed = finger.target.filter(|_| on_target);
+        changed |= ctx.touched != pressed;
+        ctx.touched = pressed;
         let due = finger.since + LONG_PRESS;
         if now < due {
             at(due);
-        } else {
+        } else if on_target {
             finger.held = true;
             (ctx.input.secondary, ctx.input.cancel, changed) = (true, true, true);
         }

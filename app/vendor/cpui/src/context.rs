@@ -18,6 +18,7 @@ pub(crate) use settings::zoom_within;
 use crate::platform::Instant;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cpui_render::{Color, Rect, Renderer, TextAntialias};
 
@@ -30,7 +31,8 @@ use crate::file_dialog::FileDialog;
 use crate::id::{Id, IdMap, IdSet};
 use crate::inertia::Inertia;
 use crate::input::{CursorIcon, Input, Key, KeySet};
-use crate::layout::{NONE, Tree};
+use crate::inspect::{FOCUS_LOG, FocusChange, FocusVia, FrameTiming, TIMINGS};
+use crate::layout::{NONE, Place, Transform, Tree};
 use crate::locale::Locale;
 use crate::motion::{Easing, Motion};
 use crate::offscreen::Offscreen;
@@ -65,6 +67,17 @@ pub(crate) struct ImeTarget {
     pub(crate) node: u32,
     pub(crate) caret: Rect,
 }
+
+/// The focused text input whose caret blinks, and when its shown half began.
+#[derive(Clone, Copy)]
+struct Blink {
+    id: Id,
+    /// From the start of the half it shows in.
+    since: Instant,
+}
+
+/// How long a focused text input's caret shows, and then how long it hides.
+const BLINK: Duration = Duration::from_millis(530);
 
 /// Text the app shows on its window or icon, such as the title: kept, so that setting the same
 /// text again, as every frame may, neither allocates nor reaches the system.
@@ -109,6 +122,31 @@ fn writes(text: impl std::fmt::Display, shown: &str) -> bool {
 /// can leave it a fraction short.
 const END_SLACK: f32 = 1.0;
 
+#[derive(Clone, Copy)]
+struct FocusRequest {
+    id: Id,
+    keyboard: bool,
+}
+
+pub(crate) struct DialogState {
+    pub(crate) seen: u64,
+    /// The click count of the press that opened it: a later click of that double click lands
+    /// on the scrim and leaves it open, as `dialog_open` tells.
+    pub(crate) clicks: u32,
+    /// Keyboard origin while entry focus is still available for this opening.
+    pub(crate) opening: Option<bool>,
+    /// The previous focus, captured once when the dialog is first declared.
+    pub(crate) restore: Option<(Option<Id>, bool)>,
+}
+
+pub(crate) struct DialogFocus {
+    pub(crate) dialog: Id,
+    pub(crate) target: Id,
+    pub(crate) scrim: u32,
+    pub(crate) panel: u32,
+    pub(crate) keyboard: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ScrollState {
     /// Scrolled distance along the scroll axis, in logical pixels.
@@ -118,6 +156,13 @@ pub(crate) struct ScrollState {
     /// Content length in the previous frame.
     pub(crate) extent: f32,
     pub(crate) frame: Rect,
+    /// Local-to-window transform of the scroll area's node.
+    pub(crate) transform: Transform,
+    /// The scroll area's own clip, before adding any header that also takes wheel input.
+    pub(crate) clip: Rect,
+    /// Which caller read the clip for the last layout, and which is asking in this pass.
+    pub(crate) viewport_reader: Option<Id>,
+    pub(crate) viewport_query: Option<Id>,
     /// While dragging the scrollbar: press position relative to the thumb start.
     pub(crate) grab: f32,
     pub(crate) horizontal: bool,
@@ -144,6 +189,12 @@ impl ScrollState {
     /// Whether a layout has measured it.
     pub(crate) fn laid_out(&self) -> bool {
         self.seen > 0
+    }
+
+    /// The last layout's clip when it belongs to this reader.
+    pub(crate) fn viewport_for(&self, area: Id, owner: Id) -> Option<Rect> {
+        (self.laid_out() && (area == owner || self.viewport_reader == Some(owner)))
+            .then_some(self.clip)
     }
 
     /// Its offset within what its content allows, its viewport and its extent.
@@ -375,11 +426,12 @@ pub struct Context {
     /// Whether the hovered widget was pressed: its tooltip stays hidden until the pointer
     /// leaves it, so that it does not cover the popup the press opened.
     pub(crate) tooltip_pressed: bool,
-    /// The widget whose tooltip Escape or activating it closed: hidden until both the pointer and
-    /// the keyboard focus leave it.
+    /// Identity of the tooltip Escape or activation closed, until hover and focus leave.
     pub(crate) tooltip_hidden: Option<Id>,
     /// Earliest timed redraw.
     pub(crate) wake: Option<Instant>,
+    /// The input whose caret blinks, if one has focus.
+    caret_blink: Option<Blink>,
     /// Widgets with an open menu or panel, and the frame last seen.
     pub(crate) popups: IdMap<Id, u64>,
     /// Containers whose available width was queried this frame.
@@ -393,12 +445,11 @@ pub struct Context {
     pub(crate) widths: IdMap<Id, (f32, u64)>,
     /// Context menus: position and frame last seen.
     pub(crate) menus: IdMap<Id, ((f32, f32), u64)>,
-    /// Open dialogs and the frame last declared.
-    pub(crate) dialogs: IdMap<Id, u64>,
+    /// Dialogs that are open, by application key.
+    pub(crate) dialogs: IdMap<Id, DialogState>,
+    pub(crate) entry_focus: Option<DialogFocus>,
     /// Dialogs the user closed in this pass: Escape, the scrim, a drag or a cancel.
     pub(crate) dismissed: Vec<Id>,
-    /// Of each open dialog: the focus before it showed, and whether its ring was visible.
-    pub(crate) dialog_focus: IdMap<Id, (Option<Id>, bool)>,
     pub(crate) toggles: IdMap<Id, (bool, u64)>,
     /// Of a tree's branch declared inside another: that other.
     pub(crate) inside: IdMap<Id, Id>,
@@ -473,6 +524,8 @@ pub struct Context {
     /// Those of them that only show something, such as images and icons, whose presses go to a
     /// widget they are in.
     pub(crate) decorations: Vec<(Id, u32)>,
+    /// Labels registered for tooltip hover only, not for pointer presses.
+    pub(crate) tooltip_labels: Vec<(Id, u32)>,
     /// Those of them the pointer passes through: laid out, but never hit.
     pub(crate) passive: IdSet<Id>,
     /// By the last layout: the widget each decoration's presses go to.
@@ -522,6 +575,9 @@ pub struct Context {
     pub(crate) end_requests: Vec<Id>,
     /// Offsets asked for through `Ui::set_scroll_offset` this frame.
     pub(crate) offset_requests: Vec<(Id, f32)>,
+    /// Focus reveals can refine an app's offset for the rest of this frame.
+    focus_offsets: Vec<(Id, f32)>,
+    reveal_offsets: Vec<(Id, f32)>,
     /// Edits asked for through `Ui::replace_text` and `Ui::select_text` this frame, in order.
     pub(crate) text_requests: Vec<(Id, TextRequest)>,
     /// Canvas nodes declared to fill themselves with an opaque color.
@@ -549,6 +605,10 @@ pub struct Context {
     hits: Vec<(Id, Rect, u16)>,
     /// Previous frame: visible and full rects.
     rects: IdMap<Id, (Rect, Rect)>,
+    /// Previous frame: local full rect and transform for widgets inside transformed subtrees.
+    local_rects: IdMap<Id, (Rect, Transform)>,
+    /// Previous-pass overlay anchors: by id, with or without a visibility requirement.
+    overlay_anchors: Vec<(Id, bool, Option<Rect>)>,
     /// Previous frame: vertical scroll areas.
     scroll_hits: Vec<(Id, Rect, u16)>,
     /// Previous frame: horizontal scroll areas.
@@ -591,10 +651,18 @@ pub struct Context {
     pub(crate) hot: Option<Id>,
     /// The decoration the pointer hovers in `hot`, which takes its presses.
     pub(crate) hot_decoration: Option<Id>,
+    pub(crate) hot_tooltip: Option<Id>,
+    /// The focused widget that handled an activation key this pass.
+    pub(crate) keyboard_activation: Option<Id>,
     /// Topmost vertical and horizontal scroll areas the mouse pointer hovers. A touch hovers none.
     pub(crate) hot_scroll: [Option<Id>; 2],
     /// Those of them at whose scrollbar's edge the pointer is.
     pub(crate) hot_edge: [Option<Id>; 2],
+    /// Whether the pointer left the window while a press held it: its last point still tells a
+    /// drag where the pointer is, but nothing is hovered past the edge.
+    pub(crate) pointer_outside: bool,
+    /// A canvas or custom area under the pointer that asks for a frame on every move in it.
+    pub(crate) pointer_tracked: bool,
     pub(crate) active: Option<Id>,
     /// A finger rests on it, or tapped it a moment ago: it looks pressed.
     pub(crate) touched: Option<Id>,
@@ -621,6 +689,17 @@ pub struct Context {
     pub(crate) reveal: Option<Id>,
     /// The caret of a growing text input to scroll into view after layout: the input and where.
     pub(crate) reveal_caret: Option<(Id, Rect)>,
+    /// Whether frames are timed, and the last ones timed, oldest first.
+    timing: bool,
+    timings: Vec<FrameTiming>,
+    /// Whether the focused widget is outlined, and the focus changes kept while it is.
+    inspect: bool,
+    focus_log: Vec<FocusChange>,
+    /// The widget focus was with when last recorded, what moved it there, and whether the
+    /// inspector drew the last frame.
+    focused_seen: Option<Id>,
+    focus_via: FocusVia,
+    inspected: bool,
     /// Rows to scroll lists to, with `Ui::scroll_to_row` and `Ui::set_top_row`.
     pub(crate) row_requests: Vec<RowRequest>,
     /// Rows lists glide to, which go on after the frame that asked.
@@ -632,6 +711,8 @@ pub struct Context {
     pub(crate) focusables: Vec<(Id, u32)>,
     /// Those of them that Tab passes over, focused only by the pointer or the app.
     pub(crate) tab_skipped: IdSet<Id>,
+    /// Programmatic requests, newest last. A valid request can wait behind a modal.
+    focus_requests: Vec<FocusRequest>,
     /// The deferred focus target last given another pass to be built.
     pub(crate) sought_focus: Option<Id>,
     /// The Tab stops of each widget made of parts, as (widget, stop), the one that stands for it
@@ -650,6 +731,8 @@ pub struct Context {
     pub(crate) images: images::Images,
     /// Requests from assistive technology, applied in order, one per pass.
     pub(crate) access_requests: VecDeque<(Id, AccessRequest)>,
+    /// The assistive focus target to check against this pass's layout.
+    pub(crate) assistive_focus: Option<Id>,
     /// Input text set by assistive technology for its target to take this pass.
     pub(crate) access_value: Option<(Id, String)>,
     pub(crate) ime: Option<ImeTarget>,
@@ -707,8 +790,6 @@ pub struct Context {
     actions_off: Vec<ActionKey>,
     pub(crate) actions_set: Vec<(ActionKey, bool)>,
     pub(crate) modal_before: bool,
-    /// A widget's focus request waiting for the modal layer to allow it.
-    pub(crate) deferred_focus: Option<Id>,
     /// A dismissing dialog restored focus before the next pass removes its scrim.
     pub(crate) modal_focus_restored: bool,
     last_time: Option<Instant>,
@@ -739,6 +820,13 @@ impl Context {
             locale: Locale::en(),
             zoom: 1.0,
             themes: [theme; 2],
+            timing: false,
+            timings: Vec::new(),
+            inspect: false,
+            focus_log: Vec::new(),
+            focused_seen: None,
+            focus_via: FocusVia::Other,
+            inspected: false,
             appearance: Appearance::System,
             system_dark: false,
             text_scale: TextScale::System,
@@ -767,14 +855,15 @@ impl Context {
             tooltip_hidden: None,
             tooltip_at: None,
             wake: None,
+            caret_blink: None,
             popups: IdMap::default(),
             measured: Vec::new(),
             culled: Vec::new(),
             row_scopes: Vec::new(),
             widths: IdMap::default(),
             dialogs: IdMap::default(),
+            entry_focus: None,
             dismissed: Vec::new(),
-            dialog_focus: IdMap::default(),
             toggles: IdMap::default(),
             inside: IdMap::default(),
             forms: IdMap::default(),
@@ -826,6 +915,7 @@ impl Context {
             waker: Waker::new(|| {}),
             widgets: Vec::new(),
             decorations: Vec::new(),
+            tooltip_labels: Vec::new(),
             passive: IdSet::default(),
             pressed_through: IdMap::default(),
             node_widgets: Vec::new(),
@@ -850,6 +940,8 @@ impl Context {
             sticky: Vec::new(),
             end_requests: Vec::new(),
             offset_requests: Vec::new(),
+            focus_offsets: Vec::new(),
+            reveal_offsets: Vec::new(),
             text_requests: Vec::new(),
             opaque: Vec::new(),
             cmds: Vec::new(),
@@ -864,6 +956,8 @@ impl Context {
             warned: IdSet::default(),
             hits: Vec::new(),
             rects: IdMap::default(),
+            local_rects: IdMap::default(),
+            overlay_anchors: Vec::new(),
             scroll_hits: Vec::new(),
             scroll_hits_x: Vec::new(),
             scroll: IdMap::default(),
@@ -886,8 +980,12 @@ impl Context {
             followed: Default::default(),
             hot: None,
             hot_decoration: None,
+            hot_tooltip: None,
+            keyboard_activation: None,
             hot_scroll: [None; 2],
             hot_edge: [None; 2],
+            pointer_outside: false,
+            pointer_tracked: false,
             active: None,
             touched: None,
             clicked: None,
@@ -907,6 +1005,7 @@ impl Context {
             focus_visible: false,
             tabbed: None,
             focusables: Vec::new(),
+            focus_requests: Vec::new(),
             sought_focus: None,
             parts: Vec::new(),
             parts_before: Vec::new(),
@@ -917,6 +1016,7 @@ impl Context {
             scale: 1.0,
             images: images::Images::default(),
             access_requests: VecDeque::new(),
+            assistive_focus: None,
             access_value: None,
             ime: None,
             repaint: false,
@@ -950,7 +1050,6 @@ impl Context {
             actions_off: Vec::new(),
             actions_set: Vec::new(),
             modal_before: false,
-            deferred_focus: None,
             modal_focus_restored: false,
             last_time: None,
             epoch: Instant::now(),
@@ -997,7 +1096,7 @@ impl Context {
     /// # }
     /// ```
     pub fn frame<A: App>(&mut self, target: &mut Offscreen, app: &mut A) -> FrameOutput {
-        self.draw(&mut target.renderer, app)
+        self.draw(&mut target.renderer, app, false)
     }
 
     /// Gives the renderer the zoom asked for and takes its scale; whether the zoom changed.
@@ -1008,17 +1107,57 @@ impl Context {
         changed
     }
 
-    pub(crate) fn draw<A: App>(&mut self, renderer: &mut Renderer, app: &mut A) -> FrameOutput {
+    pub(crate) fn draw<A: App>(
+        &mut self,
+        renderer: &mut Renderer,
+        app: &mut A,
+        app_frame: bool,
+    ) -> FrameOutput {
+        let start = self.timing.then(Instant::now);
         self.sync_zoom(renderer);
-        let ime_area = self.run_passes(renderer, app);
+        // What moves focus this frame says how, unless the frame says otherwise.
+        self.focus_via = FocusVia::Other;
+        let passes = self.timing.then(Instant::now);
+        let (ime_area, input) = self.run_passes(renderer, app);
         self.sync_renderer(renderer);
         self.declare_hints(renderer);
         let damaged = self.declare_damage(renderer);
         self.shrink_images();
-        let drawn = renderer.draw(|frame| paint(self, frame, app));
+        let layout = passes.map(|passes| passes.elapsed().saturating_sub(input));
+        if self.inspect && self.focus != self.focused_seen {
+            self.focused_seen = self.focus;
+            if let Some(id) = self.focus {
+                if self.focus_log.len() >= FOCUS_LOG {
+                    self.focus_log.remove(0);
+                }
+                self.focus_log.push(FocusChange {
+                    id,
+                    via: self.focus_via,
+                });
+            }
+        }
+        let painted = self.timing.then(Instant::now);
+        let drawn = renderer.draw_frame(app_frame, |frame| {
+            paint(self, frame, app);
+            if self.inspect {
+                crate::paint::inspect(self, frame);
+            }
+        });
         if drawn {
             self.keep_paints(renderer.logical_size());
         }
+        if let (Some(start), Some(layout), Some(painted)) = (start, layout, painted) {
+            if self.timings.len() >= TIMINGS {
+                self.timings.remove(0);
+            }
+            self.timings.push(FrameTiming {
+                input,
+                layout,
+                paint: painted.elapsed(),
+                total: start.elapsed(),
+            });
+        }
+        self.inspected = self.inspect;
         self.finish_output(drawn, ime_area, damaged)
     }
 
@@ -1038,24 +1177,37 @@ impl Context {
         self.painted_with = Some((self.theme, size, self.scale));
     }
 
-    /// Rebuilds the interface until it is stable.
-    fn run_passes<A: App>(&mut self, renderer: &mut Renderer, app: &mut A) -> Option<Rect> {
+    /// Rebuilds the interface until it is stable, and returns the input method area with how
+    /// long routing the input took.
+    fn run_passes<A: App>(
+        &mut self,
+        renderer: &mut Renderer,
+        app: &mut A,
+    ) -> (Option<Rect>, Duration) {
         // Input that has to follow a key's effect waits for a later pass, as do requests from
         // assistive technology after the first.
-        let mut held = self.input.hold_later();
+        self.input.hold_later();
         // The input that ends a press is gone after the first pass; the menu it held is not.
         let ends_press = self.input.released || self.input.cancel;
+        let beginning = self.timing.then(Instant::now);
         self.begin();
         self.drag_begin(renderer.logical_size());
+        let input = beginning.map_or(Duration::ZERO, |beginning| beginning.elapsed());
         let mut ime_area = self.pass(renderer, app);
         // Rebuild until stable. A clicked action is true only in the next pass, so three is common.
         let mut passes = 1;
-        while (held || self.unsettled() || !self.access_requests.is_empty()) && passes < MAX_PASSES
+        while (self.input.has_held() || self.unsettled() || !self.access_requests.is_empty())
+            && passes < MAX_PASSES
         {
             self.input.end_frame();
             self.resume();
-            if self.input.release_held() {
-                held = self.input.hold_later();
+            let waiting_for_focus = self.input.has_held_focus()
+                && self
+                    .focus_requests
+                    .last()
+                    .is_some_and(|request| self.sought_focus == Some(request.id));
+            if !waiting_for_focus && self.input.release_held() {
+                self.input.hold_later();
                 self.settle = true;
             }
             self.settle |= self.apply_access_request();
@@ -1073,14 +1225,15 @@ impl Context {
         self.row_goals.retain(|goal| self.inertia[0].left_of(goal.list()).is_some());
         self.end_requests.clear();
         self.offset_requests.clear();
+        self.focus_offsets.clear();
         self.text_requests.clear();
         // Not stable at the limit, input or requests still waiting or a theme still fading:
         // continue next frame.
-        self.repaint |= held
+        self.repaint |= self.input.has_held()
             || self.unsettled()
             || !self.access_requests.is_empty()
             || self.theme_fade.is_some();
-        ime_area
+        (ime_area, input)
     }
 
     /// Collects the output of a drawn frame and clears the per-frame input.
@@ -1123,8 +1276,7 @@ impl Context {
             hide_window: std::mem::take(&mut self.hide_window),
         };
         self.drag_end_frame();
-        self.input.end_frame();
-        self.input.release_held();
+        self.input.finish_frame();
         output
     }
 
@@ -1178,16 +1330,17 @@ impl Context {
         self.middle_clicked = None;
         self.focus_claimed = false;
         self.ime = None;
+        self.keyboard_activation = None;
     }
 
     /// Later passes: input is consumed, hover is recomputed, transitions do not advance.
     fn resume(&mut self) {
-        let (hot, decoration, hot_scroll, hot_edge) = self.under_pointer();
-        if (hot, decoration) != (self.hot, self.hot_decoration) {
+        let (hot, decoration, tooltip, hot_scroll, hot_edge) = self.under_pointer();
+        if (hot, decoration, tooltip) != (self.hot, self.hot_decoration, self.hot_tooltip) {
             self.hot_since = self.last_time;
             self.tooltip_pressed = false;
         }
-        (self.hot, self.hot_decoration) = (hot, decoration);
+        (self.hot, self.hot_decoration, self.hot_tooltip) = (hot, decoration, tooltip);
         (self.hot_scroll, self.hot_edge) = (hot_scroll, hot_edge);
         self.dt = 0.0;
         self.reset_pass();
@@ -1200,6 +1353,7 @@ impl Context {
 
     fn begin(&mut self) {
         self.position_read.set(false);
+        self.pointer_tracked = false;
         // The framework's text follows the installed translations' language.
         #[cfg(feature = "i18n")]
         if let Some(locale) = crate::i18n::locale_since(&mut self.translations_seen) {
@@ -1223,16 +1377,16 @@ impl Context {
         self.touch_scrolling = self.input.touch_scroll
             || (self.input.down && self.inertia.iter().any(|i| i.dragging().is_some()));
         let top = self.topmost(&self.hits);
-        let (hot, decoration, hot_scroll, hot_edge) = self.under_pointer();
-        let moved = (hot, decoration) != (self.hot, self.hot_decoration);
+        let (hot, decoration, tooltip, hot_scroll, hot_edge) = self.under_pointer();
+        let moved = (hot, decoration, tooltip) != (self.hot, self.hot_decoration, self.hot_tooltip);
         if moved || self.hot_since.is_none() {
             self.hot_since = Some(now);
         }
         if moved {
             self.tooltip_pressed = false;
         }
-        self.tooltip_pressed |= hot.is_some() && self.input.pressed;
-        (self.hot, self.hot_decoration) = (hot, decoration);
+        self.tooltip_pressed |= (hot.is_some() || tooltip.is_some()) && self.input.pressed;
+        (self.hot, self.hot_decoration, self.hot_tooltip) = (hot, decoration, tooltip);
         (self.hot_scroll, self.hot_edge) = (hot_scroll, hot_edge);
         self.reset_pass();
         self.secondary = self.hot.filter(|_| self.input.secondary);
@@ -1325,7 +1479,9 @@ impl Context {
         self.elements.clear();
         self.strings.clear();
         self.widgets.clear();
+        self.overlay_anchors.clear();
         self.decorations.clear();
+        self.tooltip_labels.clear();
         self.passive.clear();
         self.selectables.clear();
         self.editables.clear();
@@ -1359,6 +1515,7 @@ impl Context {
         self.context_menu_targets.clear();
         self.modal_before = self.modal.is_some();
         self.modal = None;
+        self.entry_focus = None;
         self.access.clear();
         self.keys.clear();
         self.theme_scopes.clear();
@@ -1452,18 +1609,44 @@ impl Context {
                 (self.clips[p], self.clips_px[p], self.layers[p])
             };
             self.layers.push(layer);
-            let (clip, clip_px) = if node.style.clip {
-                // Where the node draws, so that its clip moves with it by whole pixels.
-                let ((x, y), (dx, dy)) = self.tree.drawn[i];
-                let own = clip_pixels(Rect::new(x, y, node.rect.w, node.rect.h), scale);
-                let own = (own.0 + dx, own.1 + dy, own.2 + dx, own.3 + dy);
-                let px = (
-                    parent_px.0.max(own.0),
-                    parent_px.1.max(own.1),
-                    parent_px.2.min(own.2),
-                    parent_px.3.min(own.3),
-                );
-                (parent.intersect(node.rect), px)
+            let t = self.tree.transform_of(i);
+            let (clip, clip_px) = if node.clips_x() {
+                if t.is_identity() {
+                    // Where the node draws, so that its clip moves with it by whole pixels.
+                    let ((x, y), (dx, dy)) = self.tree.drawn[i];
+                    let (left, top, right, bottom) =
+                        clip_pixels(Rect::new(x, y, node.rect.w, node.rect.h), scale);
+                    let mut px = (
+                        parent_px.0.max(left + dx),
+                        parent_px.1,
+                        parent_px.2.min(right + dx),
+                        parent_px.3,
+                    );
+                    if node.style.clip {
+                        px.1 = px.1.max(top + dy);
+                        px.3 = px.3.min(bottom + dy);
+                    }
+                    (node.clip_rect(parent), px)
+                } else {
+                    let win = t.rect(node.rect);
+                    let (left, top, right, bottom) = clip_pixels(win, scale);
+                    let mut px = (
+                        parent_px.0.max(left),
+                        parent_px.1,
+                        parent_px.2.min(right),
+                        parent_px.3,
+                    );
+                    if node.style.clip {
+                        px.1 = px.1.max(top);
+                        px.3 = px.3.min(bottom);
+                    }
+                    let clip = if node.style.clip {
+                        parent.intersect(win)
+                    } else {
+                        parent.intersect(Rect::new(win.x, parent.y, win.w, parent.h))
+                    };
+                    (clip, px)
+                }
             } else {
                 (parent, parent_px)
             };
@@ -1492,8 +1675,7 @@ impl Context {
         self.popups.retain(|_, seen| *seen == frame);
         self.menus.retain(|_, &mut (_, seen)| seen == frame);
         // A dialog may not be declared on the frame it opens: keep it one more.
-        self.dialogs.retain(|_, seen| *seen + 1 >= frame);
-        self.dialog_focus.retain(|id, _| self.dialogs.contains_key(id));
+        self.dialogs.retain(|_, state| state.seen + 1 >= frame);
         // Allocates only when something goes.
         let mut gone = Vec::new();
         for (&id, &(_, seen)) in &self.toggles {
@@ -1514,6 +1696,8 @@ impl Context {
         for &(id, node) in &self.measured {
             let n = &self.tree.nodes[node as usize];
             let inner = (n.rect.w - n.style.padding.left - n.style.padding.right).max(0.0);
+            let child_scale = self.tree.child_transform_of(node as usize).map_or(1.0, |t| t.scale);
+            let inner = inner / child_scale;
             let known = self.widths.insert(id, (inner, frame)).map_or(window, |(w, _)| w);
             self.relayout |= (known - inner).abs() > 0.5;
         }
@@ -1521,6 +1705,7 @@ impl Context {
 
         self.hits.clear();
         self.rects.clear();
+        self.local_rects.clear();
         let mut next = 0;
         while let Some(&(id, node)) = self.widgets.get(next) {
             next += 1;
@@ -1529,25 +1714,45 @@ impl Context {
                 next += count - 1;
                 continue;
             }
-            let full = self.tree.nodes[node as usize].rect;
+            let local = self.tree.nodes[node as usize].rect;
+            let t = self.tree.transform_of(node as usize);
+            let full = t.rect(local);
             let visible = self.clips[node as usize].intersect(full);
             if !self.passive.contains(&id) {
                 self.hits.push((id, visible, self.layers[node as usize]));
             }
             self.rects.insert(id, (visible, full));
+            if !t.is_identity() {
+                self.local_rects.insert(id, (local, t));
+            }
             // Canvas commands depend on the size known at build time.
             if let Content::Drawing { size, .. } = self.elements[node as usize]
-                && size != (full.w, full.h)
+                && size != (local.w, local.h)
             {
                 self.relayout = true;
             }
         }
         self.press_through_decorations();
+        for &(id, node) in &self.tooltip_labels {
+            let i = node as usize;
+            let full = self.tree.window_rect(i);
+            let visible = self.clips[i].intersect(full);
+            if self.opacities[i] > 0.0 {
+                self.rects.entry(id).or_insert((visible, full));
+            }
+        }
         for &(id, node, top, bottom) in &self.culled {
-            let full = self.tree.nodes[node as usize].rect;
-            let visible = self.clips[node as usize].intersect(full);
+            let i = node as usize;
+            let local = self.tree.nodes[i].rect;
+            let t = self.tree.transform_of(i);
+            let full = t.rect(local);
+            let visible = self.clips[i].intersect(full);
             self.rects.insert(id, (visible, full));
-            let (from, to) = (visible.y - full.y, visible.bottom() - full.y);
+            if !t.is_identity() {
+                self.local_rects.insert(id, (local, t));
+            }
+            let local_visible = t.inverse_rect(visible);
+            let (from, to) = (local_visible.y - local.y, local_visible.bottom() - local.y);
             self.relayout |= visible.h > 0.0 && (from < top - 0.5 || to > bottom + 0.5);
         }
         self.link_rects();
@@ -1600,28 +1805,38 @@ impl Context {
                 parent = self.scroll_nodes[at as usize][usize::from(horizontal)];
                 at = self.tree.nodes[at as usize].parent;
             }
-            let mut visible = self.clips[node as usize].intersect(n.rect);
+            let t = self.tree.transform_of(node as usize);
+            let win_rect = t.rect(n.rect);
+            let mut visible = self.clips[node as usize].intersect(win_rect);
+            let clip = visible.intersect(self.tree.nodes[0].rect);
+            // A scroll container can anchor an overlay without becoming a pointer target.
+            self.rects.entry(id).or_insert((clip, win_rect));
+            if !t.is_identity() {
+                self.local_rects.entry(id).or_insert((n.rect, t));
+            }
             // A header and the area under it are one place to the wheel and touch.
             let head = (self.followers.iter()).find(|f| f.0 == id || across(f.0) == id);
             if let Some(&(_, head)) = head {
-                let rect = self.tree.nodes[head as usize].rect;
+                let rect = self.tree.window_rect(head as usize);
                 let head = self.clips[head as usize].intersect(rect);
                 if head.w > 0.0 && head.h > 0.0 {
                     let bottom = visible.bottom().max(head.bottom());
                     visible = Rect::new(head.x, head.y, head.w, bottom - head.y);
                 }
             }
-            let scale = self.scale;
+            let scale = self.scale * t.scale;
             let state = self.scroll.entry(id).or_default();
-            let asked = (self.offset_requests.iter())
-                .find(|&&(area, _)| area == id)
-                .map(|&(_, offset)| offset);
+            let find_offset = |requests: &[(Id, f32)]| {
+                requests.iter().find(|&&(area, _)| area == id).map(|&(_, offset)| offset)
+            };
+            let focus_offset = find_offset(&self.focus_offsets);
+            let asked = focus_offset.or_else(|| find_offset(&self.offset_requests));
             // Where input, or code setting the offset, took it since the last layout.
             let wanted = asked.unwrap_or(state.offset);
             let first = state.seen == 0;
             let moved_away = !first && wanted < state.laid;
             let moved_toward = !first && wanted > state.laid;
-            let end_requested = self.end_requests.contains(&id);
+            let end_requested = focus_offset.is_none() && self.end_requests.contains(&id);
             // At the end before this layout: a sticky area stays there as its content grows,
             // unless it was moved away from the end.
             let to_end =
@@ -1651,11 +1866,18 @@ impl Context {
                 || (self.active == Some(id.with("thumb")) && state.frame != n.rect);
             // What was built for an overflow that is gone, as its bar, goes with another pass.
             let overflowed = state.overflows();
+            let viewport_reader = state.viewport_query.take();
+            self.relayout |=
+                viewport_reader.is_some_and(|owner| state.viewport_for(id, owner) != Some(clip));
             *state = ScrollState {
                 offset,
                 viewport,
                 extent,
                 frame: n.rect,
+                transform: t,
+                clip,
+                viewport_reader,
+                viewport_query: None,
                 grab: state.grab,
                 horizontal,
                 row: state.row,
@@ -1682,23 +1904,45 @@ impl Context {
         self.settle_snaps();
         self.lists.retain(|_, list| list.seen == frame);
         let inertia = &mut self.inertia;
+        let relayout = &mut self.relayout;
         self.scroll.retain(|&id, state| {
             let kept = state.seen == frame;
             if !kept {
                 inertia.iter_mut().for_each(|i| i.stop(id));
+                // A reader may still have used the last layout of an area that is now gone.
+                *relayout |= state
+                    .viewport_query
+                    .is_some_and(|owner| state.viewport_for(id, owner).is_some());
             }
             kept
         });
+        self.relayout = self.relayout
+            || self.overlay_anchors.iter().any(|&(id, visible, old)| {
+                let anchor = if visible {
+                    self.visible_anchor_rect(id)
+                } else {
+                    self.full_rect_of(id)
+                };
+                anchor != old
+            });
 
         self.focus_parts();
         self.contain_modal_focus();
-        self.apply_deferred_focus();
-        if self.input.keys.contains(&Key::Tab) {
-            self.move_focus();
-        }
+        let assistive_focus = self.apply_assistive_focus();
+        self.apply_focus_requests();
+        let entry_focus = self.apply_entry_focus();
+        let tab_focus = if self.input.widget_keys().contains(&Key::Tab) {
+            self.move_focus()
+        } else {
+            None
+        };
         self.move_in_menu();
         if std::mem::take(&mut self.reveal_focus) {
-            self.reveal_focused();
+            let override_scroll = tab_focus
+                .or(entry_focus)
+                .or(assistive_focus)
+                .is_some_and(|id| self.focus == Some(id));
+            self.reveal_focused(override_scroll);
         }
         if let Some(id) = self.reveal.take() {
             self.reveal_widget(id);
@@ -1706,17 +1950,22 @@ impl Context {
         if let Some((id, caret)) = self.reveal_caret.take()
             && let Some(&(_, node)) = self.widgets.iter().find(|&&(widget, _)| widget == id)
         {
-            self.reveal_rect(node, caret);
+            self.reveal_rect(node, caret, false);
         }
 
         let ImeTarget { node, caret, .. } = self.ime?;
-        let node = &self.tree.nodes[node as usize];
+        let node_idx = node as usize;
+        let node = &self.tree.nodes[node_idx];
         let (rect, padding) = (node.rect, node.style.padding);
         let (x, y) = (
             rect.x + padding.left + caret.x,
             rect.y + padding.top + caret.y,
         );
-        Some(Rect::new(x, y, caret.w, caret.h))
+        let caret_rect = self.tree.transform_of(node_idx).rect(Rect::new(x, y, caret.w, caret.h));
+        // Clip against the scroll area that contains the input, so the candidate window is not
+        // placed outside the viewport when the caret is scrolled out of view.
+        let visible = self.clips[node_idx].intersect(caret_rect);
+        (visible.w > 0.0 && visible.h > 0.0).then_some(caret_rect)
     }
 
     /// Eases a transition (0–1) toward `target`; a new widget starts there.
@@ -1805,6 +2054,85 @@ impl Context {
         self.wake = Some(self.wake.map_or(at, |w| w.min(at)));
     }
 
+    /// Keeps the caret of the focused input `id` blinking, showing it from the start when another
+    /// input's caret blinked before.
+    pub(crate) fn blink_caret(&mut self, id: Id) {
+        if self.caret_blink.is_none_or(|blink| blink.id != id) {
+            self.restart_caret(id);
+        }
+    }
+
+    /// Shows the caret of `id` again from the start of its shown half: it moved, or the input was
+    /// typed in, pressed, or composed in.
+    pub(crate) fn restart_caret(&mut self, id: Id) {
+        self.caret_blink = Some(Blink {
+            id,
+            since: self.now(),
+        });
+    }
+
+    /// Stops the caret of `id` blinking: its input, or its window, lost focus.
+    pub(crate) fn end_caret(&mut self, id: Id) {
+        if self.caret_blink.is_some_and(|blink| blink.id == id) {
+            self.caret_blink = None;
+        }
+    }
+
+    /// Whether the focused input shows its caret now.
+    pub(crate) fn caret_shown(&self) -> bool {
+        let Some(blink) = self.caret_blink else {
+            return false;
+        };
+        let elapsed = self.now().saturating_duration_since(blink.since);
+        (elapsed.as_millis() / BLINK.as_millis()).is_multiple_of(2)
+    }
+
+    /// When the focused input's caret next shows or hides.
+    pub(crate) fn caret_next(&self) -> Option<Instant> {
+        let blink = self.caret_blink?;
+        let elapsed = self.now().saturating_duration_since(blink.since);
+        let left = BLINK - Duration::from_millis((elapsed.as_millis() % BLINK.as_millis()) as u64);
+        self.now().checked_add(left)
+    }
+
+    /// Keeps the geometry an overlay used so that a change can request another layout pass.
+    pub(crate) fn track_overlay_anchor(&mut self, place: Place, widget: Option<Id>) {
+        if self.relayout {
+            return;
+        }
+        // A tooltip can already be tracking the same anchor with a visibility check.
+        if let Some(id) = widget {
+            if self.overlay_anchors.last().is_some_and(|&(anchor, _, _)| anchor == id) {
+                return;
+            }
+            self.overlay_anchors.push((id, false, self.full_rect_of(id)));
+        } else if let Place::Anchored { anchor, .. } | Place::Below(anchor) = place
+            && anchor.w > 0.0
+            && anchor.h > 0.0
+        {
+            // Legacy rect-only placement has no ID: match only exact previous full bounds.
+            self.overlay_anchors.extend(self.rects.iter().filter_map(|(&id, &(_, full))| {
+                (full == anchor).then_some((id, false, Some(full)))
+            }));
+        }
+    }
+
+    /// Uses the full bounds of a visible anchor, optionally tracking changes for a rebuild.
+    pub(crate) fn visible_anchor(&mut self, id: Id, track: bool) -> Option<Rect> {
+        let anchor = self.visible_anchor_rect(id);
+        if track && !self.relayout {
+            self.overlay_anchors.push((id, true, anchor));
+        }
+        anchor
+    }
+
+    fn visible_anchor_rect(&self, id: Id) -> Option<Rect> {
+        let (visible, full) = self.rects_of(id)?;
+        let (w, h) = self.built_size?;
+        let visible = visible.intersect(Rect::new(0.0, 0.0, w, h));
+        (visible.w > 0.0 && visible.h > 0.0).then_some(full)
+    }
+
     /// Full rect after the previous layout.
     pub(crate) fn full_rect_of(&self, id: Id) -> Option<Rect> {
         self.rects.get(&id).map(|&(_, full)| full)
@@ -1813,6 +2141,35 @@ impl Context {
     /// The previous pass's visible and full rects of `id`.
     pub(crate) fn rects_of(&self, id: Id) -> Option<(Rect, Rect)> {
         self.rects.get(&id).copied()
+    }
+
+    /// The previous pass's full rect of `id` in its own local coordinates.
+    pub(crate) fn local_rect_of(&self, id: Id) -> Option<Rect> {
+        self.local_rects
+            .get(&id)
+            .map(|&(rect, _)| rect)
+            .or_else(|| self.full_rect_of(id))
+    }
+
+    /// The previous pass's visible and full rects of `id` in its own local coordinates.
+    pub(crate) fn local_rects_of(&self, id: Id) -> Option<(Rect, Rect)> {
+        if let Some(&(local, t)) = self.local_rects.get(&id) {
+            let (visible, _) = self.rects.get(&id).copied()?;
+            Some((t.inverse_rect(visible), local))
+        } else {
+            self.rects_of(id)
+        }
+    }
+
+    /// The previous pass's local-to-window transform of `id`, or identity.
+    pub(crate) fn widget_transform(&self, id: Id) -> Transform {
+        self.local_rects.get(&id).map_or(Transform::IDENTITY, |&(_, t)| t)
+    }
+
+    /// The pointer mapped into `id`'s local coordinates from the previous pass.
+    pub(crate) fn local_pointer_for(&self, id: Id) -> Option<(f32, f32)> {
+        let at = self.input.pointer?;
+        Some(self.widget_transform(id).inverse_point(at))
     }
 
     /// Records a key and warns once about duplicates in debug builds.
@@ -1892,3 +2249,120 @@ pub(crate) fn scroll_px(offset: f32, scale: f32) -> i32 {
 
 #[cfg(test)]
 mod tests;
+
+impl Context {
+    /// Starts or stops timing frames, keeping the last 120 of them for
+    /// [`frame_times`](Self::frame_times) and [`frame_trace`](Self::frame_trace). Off by default,
+    /// and turning it off forgets the frames kept so far.
+    ///
+    /// The clock is read only while frames are timed, so timing starts with the next frame: the
+    /// one this is called in has already begun.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut ctx = cpui::Context::new(cpui::Theme::light());
+    /// ctx.profile_frames(true);
+    /// assert!(ctx.frame_times().is_empty());
+    /// ```
+    pub fn profile_frames(&mut self, on: bool) {
+        self.timing = on;
+        if !on {
+            self.timings.clear();
+        }
+    }
+
+    /// The frames timed since [`profile_frames`](Self::profile_frames) turned it on, oldest
+    /// first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let ctx = cpui::Context::new(cpui::Theme::light());
+    /// assert!(ctx.frame_times().is_empty());
+    /// ```
+    pub fn frame_times(&self) -> &[FrameTiming] {
+        &self.timings
+    }
+
+    /// The frames timed since [`profile_frames`](Self::profile_frames) turned it on, as JSON for a
+    /// profiler: `{"frames":[{"input":0.012,"layout":0.345,"paint":0.210,"total":0.601}]}`, each
+    /// phase in milliseconds, oldest first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # struct Counter(u32);
+    /// # impl cpui::App for Counter {
+    /// #     fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+    /// #         ui.profile_frames(true);
+    /// #         ui.text(format_args!("{}", self.0));
+    /// #     }
+    /// # }
+    /// # fn main() -> Result<(), cpui::Error> {
+    /// # let mut target = cpui::Offscreen::new(200.0, 100.0, 1.0)?;
+    /// # let mut ctx = cpui::Context::new(cpui::Theme::light());
+    /// # let mut app = Counter(0);
+    /// # ctx.frame(&mut target, &mut app);
+    /// # ctx.frame(&mut target, &mut app);
+    /// let trace = ctx.frame_trace();
+    /// assert!(trace.starts_with("{\"frames\":[{\"input\":"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn frame_trace(&self) -> String {
+        use std::fmt::Write;
+
+        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        let mut trace = String::with_capacity(self.timings.len() * 64 + 16);
+        trace.push_str("{\"frames\":[");
+        for (i, time) in self.timings.iter().enumerate() {
+            if i > 0 {
+                trace.push(',');
+            }
+            let _ = write!(
+                trace,
+                "{{\"input\":{:.3},\"layout\":{:.3},\"paint\":{:.3},\"total\":{:.3}}}",
+                ms(time.input),
+                ms(time.layout),
+                ms(time.paint),
+                ms(time.total)
+            );
+        }
+        trace.push_str("]}");
+        trace
+    }
+
+    /// Outlines the focused widget with its id, role and bounds, and keeps the focus changes for
+    /// [`focus_history`](Self::focus_history). Off by default, and turning it off forgets the
+    /// history kept so far. While it is on, the whole frame is redrawn each time it is drawn, so
+    /// that the outline leaves nothing behind.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut ctx = cpui::Context::new(cpui::Theme::light());
+    /// ctx.inspect_focus(true);
+    /// assert!(ctx.focus_history().is_empty());
+    /// ```
+    pub fn inspect_focus(&mut self, on: bool) {
+        self.inspect = on;
+        if !on {
+            self.focus_log.clear();
+            self.focused_seen = None;
+        }
+    }
+
+    /// The focus changes since [`inspect_focus`](Self::inspect_focus) turned it on, oldest first,
+    /// up to 32, each with the widget focused and what moved it there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let ctx = cpui::Context::new(cpui::Theme::light());
+    /// assert!(ctx.focus_history().is_empty());
+    /// ```
+    pub fn focus_history(&self) -> &[FocusChange] {
+        &self.focus_log
+    }
+}

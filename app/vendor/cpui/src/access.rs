@@ -51,6 +51,8 @@ pub(crate) struct Access {
     /// Announced when it appears or changes.
     pub(crate) live: Option<accesskit::Live>,
     pub(crate) disabled: bool,
+    /// A disabled control that still accepts focus, but no activation.
+    pub(crate) focus_only: bool,
     pub(crate) shortcut: Option<Shortcut>,
     pub(crate) sort: Option<accesskit::SortDirection>,
     /// Tree level, from 0 (accesskit is zero-based, unlike `aria-level`).
@@ -94,6 +96,7 @@ impl Access {
             read_only: false,
             live: None,
             disabled: false,
+            focus_only: false,
             shortcut: None,
             sort: None,
             level: None,
@@ -105,10 +108,10 @@ impl Access {
     }
 
     fn actions(&self) -> impl Iterator<Item = Action> + '_ {
-        actions(self.role)
-            .iter()
-            .copied()
-            .filter(|&action| !self.disabled && (!self.read_only || action != Action::SetValue))
+        actions(self.role).iter().copied().filter(|&action| {
+            (!self.disabled || self.focus_only && action == Action::Focus)
+                && (!self.read_only || action != Action::SetValue)
+        })
     }
 }
 
@@ -147,6 +150,28 @@ impl Context {
     /// It is left out: its text stays in the paragraph's, and nobody can act on what is unseen.
     fn cut(&self, a: &Access) -> bool {
         a.own_rect && self.rects_of(a.id).is_none()
+    }
+
+    fn access_target(&self, id: Id, action: Action) -> Option<&Access> {
+        let floor = self.modal_floor();
+        self.access
+            .iter()
+            .find(|a| a.id == id && self.layers[a.node as usize] >= floor && !self.cut(a))
+            .filter(|a| a.actions().any(|supported| supported == action))
+    }
+
+    /// Resolves assistive focus after the current layout has established availability and scope.
+    pub(super) fn apply_assistive_focus(&mut self) -> Option<Id> {
+        let id = self.assistive_focus.take()?;
+        self.access_target(id, Action::Focus)?;
+        self.request_focus(id, true);
+        // Like an explicit app request, validated assistive focus wins over dialog entry defaults.
+        self.entry_focus = None;
+        // An already focused target may have been scrolled away or focused by pointer.
+        self.settle |= !self.focus_visible;
+        self.focus_visible = true;
+        self.reveal_focus = true;
+        Some(id)
     }
 
     /// Returns this frame's accessibility tree as a full AccessKit tree update.
@@ -253,7 +278,7 @@ impl Context {
                 continue;
             }
             let mut node = Node::new(a.role);
-            let r = nodes[a.node as usize].rect;
+            let r = self.tree.window_rect(a.node as usize);
             let r = (self.rects_of(a.id).map(|(_, full)| full)).filter(|_| a.own_rect).unwrap_or(r);
             node.set_bounds(Rect {
                 x0: f64::from(r.x),
@@ -398,13 +423,7 @@ impl Context {
     /// # }
     /// ```
     pub fn accessibility_action(&mut self, request: ActionRequest) -> bool {
-        // Only supported actions; disabled widgets ignore them.
-        let floor = self.modal_floor();
-        let Some(target) = (self.access.iter())
-            .filter(|a| self.layers[a.node as usize] >= floor && !self.cut(a))
-            .find(|a| node_id(a.id) == request.target_node)
-            .filter(|a| a.actions().any(|action| action == request.action))
-        else {
+        let Some(target) = self.access_target(Id(request.target_node.0), request.action) else {
             return false;
         };
         let id = target.id;
@@ -441,17 +460,19 @@ impl Context {
     /// modal, unless this pass has typed input or a pointer click, which go first. Returns whether
     /// one was applied.
     pub(crate) fn apply_access_request(&mut self) -> bool {
-        if !self.input.keys.is_empty() || !self.input.text.is_empty() || self.clicked.is_some() {
+        if !self.input.widget_keys().is_empty()
+            || !self.input.widget_text().is_empty()
+            || self.input.widget_pasted()
+            || self.clicked.is_some()
+        {
             return false;
         }
         // An earlier request may have opened a modal or removed the target.
-        let floor = self.modal_floor();
         let (id, request) = loop {
             let Some((id, request)) = self.access_requests.pop_front() else {
                 return false;
             };
-            let mut access = self.access.iter();
-            if access.any(|a| a.id == id && self.layers[a.node as usize] >= floor) {
+            if self.access_target(id, request.action()).is_some() {
                 break (id, request);
             }
         };
@@ -460,10 +481,7 @@ impl Context {
                 // A single click, whatever the pointer counted last.
                 (self.clicked, self.clicks) = (Some(id), 1);
             }
-            AccessRequest::Focus => {
-                self.focus = Some(id);
-                self.focus_visible = true;
-            }
+            AccessRequest::Focus => self.assistive_focus = Some(id),
             AccessRequest::SetValue(text) => self.access_value = Some((id, text)),
             AccessRequest::Step(key) => {
                 self.focus = Some(id);
@@ -471,6 +489,18 @@ impl Context {
             }
         }
         true
+    }
+
+    /// The role of the record that describes widget `id`, itself or through the widget whose
+    /// part it is, if one does.
+    pub(crate) fn role_of(&self, id: Id) -> Option<Role> {
+        let role = |id| self.access.iter().find(|access| access.is_of(id)).map(|a| a.role);
+        role(id).or_else(|| {
+            let whole = (self.parts.iter().chain(&self.parts_before))
+                .find(|&&(_, part)| part == id)
+                .map(|&(whole, _)| whole)?;
+            role(whole)
+        })
     }
 }
 
@@ -481,6 +511,18 @@ pub(crate) enum AccessRequest {
     SetValue(String),
     /// A key the target steps with.
     Step(Key),
+}
+
+impl AccessRequest {
+    fn action(&self) -> Action {
+        match self {
+            Self::Click => Action::Click,
+            Self::Focus => Action::Focus,
+            Self::SetValue(_) => Action::SetValue,
+            Self::Step(Key::Up) => Action::Increment,
+            Self::Step(_) => Action::Decrement,
+        }
+    }
 }
 
 fn actions(role: Role) -> &'static [Action] {

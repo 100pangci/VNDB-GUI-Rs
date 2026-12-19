@@ -4,8 +4,8 @@
 mod picture;
 
 use cpui::{
-    Align, App, Bitmap, Color, Date, Font, Frame, Gradient, IconName, Place, Rect, Shortcut, Side,
-    Sort, SortDirection, Style, TableColumn, Time, ToastPosition, Ui,
+    Align, App, Bitmap, BoxShadow, Color, Date, Font, Frame, Gradient, IconName, Place, Rect,
+    Shortcut, Side, Sort, SortDirection, Style, TableColumn, Time, ToastPosition, Ui,
 };
 
 cpui::actions! {
@@ -529,6 +529,9 @@ impl Catalog {
         row(ui, "ui.heading", "Section heading", |ui| {
             ui.heading("Heading");
         });
+        row(ui, "ui.heading", "Letter spacing", |ui| {
+            ui.heading("PROJECT STATUS").letter_spacing(1);
+        });
         row(ui, "ui.title", "Page title", |ui| {
             ui.title("Title");
         });
@@ -584,9 +587,16 @@ impl Catalog {
                 let picture = self.picture.get_or_insert_with(picture::landscape);
                 ui.row().gap(12).children(|ui| {
                     ui.avatar("Ada Lovelace").image(picture);
-                    // Without a picture, the initials.
                     ui.avatar("Grace Hopper");
-                    ui.avatar("Linus");
+                    let theme = ui.theme();
+                    ui.avatar("Linus Torvalds")
+                        .bg(theme.accent)
+                        .text_color(theme.accent_foreground);
+                    let blue = Color::hex(0x1d4ed8);
+                    let violet = Color::hex(0x6d28d9);
+                    ui.avatar("Alan Turing")
+                        .bg_gradient(Gradient::linear(135.0, blue, violet))
+                        .text_color(Color::hex(0xffffff));
                 });
             },
         );
@@ -1583,6 +1593,22 @@ impl Catalog {
                 steps.item("Review");
             });
         });
+        row(
+            ui,
+            "ui.description_list",
+            "Read-only values beside their labels",
+            |ui| {
+                ui.description_list().children(|list| {
+                    list.item("Status").children(|ui| {
+                        ui.badge("Shipped").success();
+                    });
+                    list.item("Customer").children(|ui| {
+                        ui.button("Ada Lovelace").link();
+                    });
+                    list.item("Delivery address").text("12 St James's Square, London");
+                });
+            },
+        );
         row(ui, "ui.tree", "Tree: expanding, arrow keys", |ui| {
             ui.tree(&mut self.folder).children(|tree| {
                 tree.item(1, "src").icon(IconName::Folder).default_open(true).children(|tree| {
@@ -2208,10 +2234,10 @@ impl Catalog {
                 .rounded(12)
                 .border(1, t.accent)
                 .bg(t.surface)
-                .shadow(12, 2, t.shadow);
+                .box_shadow(BoxShadow::new(12, t.shadow).offset(6, 2).spread(-2));
             ui.container(style).children(|ui| {
                 ui.text("Custom styled container").font_bold();
-                ui.text("p(14) · rounded(12) · border · shadow").text_sm().muted();
+                ui.text("p(14) · rounded(12) · border · box_shadow").text_sm().muted();
             });
         });
         row(

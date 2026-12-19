@@ -198,7 +198,7 @@ impl<'a> MenuBar<'_, 'a> {
                     .find(|&i| i >= 64 || scope.disabled & (1 << i) == 0)
                     .unwrap_or(from)
             };
-            for &key in &ui.ctx.input.keys {
+            for &key in ui.ctx.input.widget_keys() {
                 match key {
                     Key::Left if !scope.left_consumed => open = next(open, true),
                     Key::Right if !scope.right_consumed => open = next(open, false),
@@ -259,7 +259,7 @@ impl<'a> Menu<'_, 'a> {
         let response = ui.respond(id);
         let keys = KeySet::of(&[Key::Space, Key::Enter, Key::Down]);
         let (focused, ring) = ui.take_focus(id, keys);
-        let down = focused && ui.ctx.input.keys.contains(&Key::Down);
+        let down = focused && ui.ctx.input.widget_keys().contains(&Key::Down);
         let was_open = scope.open == Some(index);
         // Not while the button is held: a click on another title would switch to it, then close it.
         let entered = response.hovered && !ui.ctx.input.down && scope.hovered_before != Some(index);
@@ -317,7 +317,7 @@ impl<'a> Menu<'_, 'a> {
             if open {
                 ui.ctx.claim_keys(KeySet::of(&[Key::Up, Key::Down]));
             }
-            let place = Place::Below(response.last_rect);
+            let place = Place::Below(response.last_rect).following(response.id);
             let style = |s: Style| s.min_w(MENU_MIN_WIDTH).opacity(shown);
             let outer = ui.menu_bar.take();
             let (value, outcome) = ui.inert_unless(open, |ui| {

@@ -7,7 +7,7 @@
 <p align="center"><a href="#guide-1">功能特点</a> &nbsp; · &nbsp; <a href="#guide-2">文件名格式</a> &nbsp; · &nbsp; <a href="#guide-3">开发与运行</a></p>
 
 > VNDB 视觉小说文件名生成器 — 基于 [VNDB API v2 (kana)](https://api.vndb.org/kana) 的桌面工具，自动生成标准化的文件名。
-> 本仓库为原 [VNDB-GUI](https://github.com/100pangci/VNDB-GUI)（Python + customtkinter）的 **Rust + CPUI 0.1.3** 原生桌面重写版，功能完全复刻。
+> 本仓库为原 [VNDB-GUI](https://github.com/100pangci/VNDB-GUI)（Python + customtkinter）的 **Rust + CPUI 0.4.0** 原生桌面重写版，功能完全复刻。
 
 ![License](https://img.shields.io/badge/License-MPL--2.0-orange)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey)
@@ -81,7 +81,7 @@ CPUI 使用原生窗口系统（X11 / Wayland）并在 CPU 上完成渲染，运
 
 中文界面需要可用的 CJK 字体（例如 `fonts-noto-cjk`，或发行版自带的中文字体）。若使用系统文件对话框，还需安装 `zenity` 或 `kdialog`（可选）；打开外部链接需要系统提供 `xdg-open`（通常来自 `xdg-utils`）。
 
-CPUI 0.1.3 的 Linux 剪贴板依赖 X11 / XWayland；在纯 Wayland 且未启用 XWayland 的会话中，复制 / 粘贴功能不可用。
+CPUI 的 Linux 剪贴板依赖 X11 / XWayland；在纯 Wayland 且未启用 XWayland 的会话中，复制 / 粘贴功能不可用。
 
 CPUI 官方支持基线为 glibc 2.28；在较新发行版上本地构建的产物会要求构建机自身的 glibc 版本。正式发布产物由 CI 在 AlmaLinux 8 容器中构建，以保持兼容基线。更多打包说明见 CPUI 官方[分发指南](https://cpui.io/guides/distribution/)。
 
@@ -158,15 +158,17 @@ VNDB-GUI-Rs/
 
 ### 内置 CPUI 与自动更新
 
-右键菜单需要读取输入框选区并触发剪切 / 复制 / 粘贴，而 CPUI 0.1.3 的公开接口没有暴露这些操作。项目因此把 CPUI 复制到 `app/vendor/cpui`，在 `app/vendor/patches/cpui-text-edit.patch` 中补充了最少的公共接口（`Ui::text_input_selection`、`Ui::edit_text_input`、`Ui::selected_label_text`），`Cargo.toml` 以 `path` 依赖引用这份副本。
+右键菜单需要读取输入框选区并触发剪切 / 复制 / 粘贴，而 CPUI 的公开接口没有暴露这些操作。项目因此把 CPUI 复制到 `app/vendor/cpui`，在 `app/vendor/patches/cpui-text-edit.patch` 中补充了最少的公共接口（`Ui::text_input_selection`、`Ui::edit_text_input`、`Ui::selected_label_text`），`Cargo.toml` 以 `path` 依赖引用这份副本。
 
-`.github/workflows/update-cpui.yml` 每天从 crates.io 检查新版本，由 `scripts/update_cpui.sh` 下载替换后逐个重放 `vendor/patches/` 下的补丁，通过 fmt / clippy / 测试后提交 PR。补丁无法应用时工作流会失败并提示人工更新补丁——合并前请重点审查补丁涉及的位置（`context.rs`、`ui.rs`、`ui/text_input*`）语义是否仍成立。
+`.github/workflows/update-cpui.yml` 每天检查 crates.io。更新脚本先在临时目录重放补丁；上下文变化时，以当前锁定的上游版本做三方合并。成功后会同步补丁基线和 `Cargo.lock`，通过 fmt、Clippy 和测试才开 PR。若补丁确实冲突，或编译、测试不通过，保留原版本、补丁和锁文件，并在日志指出失败位置。不跳过补丁，也不直接推默认分支。
+
+可用 `bash scripts/test_update_cpui.sh` 离线验证补丁重放和回滚。合并前仍请检查右键编辑、选区与剪贴板行为。
 
 ## 🏗️ 技术架构
 
 | 层 | 技术 | 职责 |
 |----|------|------|
-| 桌面界面 | CPUI 0.1.3（原生窗口 + CPU 软件渲染） | 窗口、输入、控件渲染、主题、剪贴板等系统集成 |
+| 桌面界面 | CPUI 0.4.0（原生窗口 + CPU 软件渲染） | 窗口、输入、控件渲染、主题、剪贴板等系统集成 |
 | 业务层 | Rust | VNDB API 请求、搜索与排序、文件名生成、配置持久化、打开外链 |
 
 界面与业务逻辑全部编译进同一个原生可执行文件，不包含 WebView、浏览器运行时或 Node.js 依赖。
@@ -210,7 +212,7 @@ VNDB API 返回的平台代码（如 `win`）自动映射为完整名称：`win 
 
 本项目使用 [Mozilla Public License Version 2.0](https://mozilla.org/MPL/2.0/) (MPL-2.0) 开源协议。
 
-桌面界面框架 [CPUI](https://github.com/DEEIX-AI/cpui) 0.1.3 使用 Apache-2.0 许可；分发二进制时请保留其 `LICENSE` / `NOTICE` 中的版权与许可声明。
+桌面界面框架 [CPUI](https://github.com/DEEIX-AI/cpui) 使用 Apache-2.0 许可；分发二进制时请保留其 `LICENSE` / `NOTICE` 中的版权与许可声明。
 
 ---
 

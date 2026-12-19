@@ -195,7 +195,7 @@ fn file(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
     }
     // SAFETY: a zeroed struct is a valid initial value; strings and buffers are valid for the call,
     // with true lengths.
-    let chosen = unsafe {
+    let (chosen, file_offset) = unsafe {
         let mut options: OPENFILENAMEW = std::mem::zeroed();
         options.lStructSize = size_of::<OPENFILENAMEW>() as u32;
         options.hwndOwner = owner;
@@ -208,16 +208,17 @@ fn file(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
         options.lpstrTitle = title.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
         options.lpstrInitialDir = directory.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
         options.Flags = flags;
-        if save {
+        let chosen = if save {
             GetSaveFileNameW(&mut options)
         } else {
             GetOpenFileNameW(&mut options)
-        }
+        };
+        (chosen, options.nFileOffset)
     };
     match chosen {
         0 if cancelled() => Some(Vec::new()),
         0 => None,
-        _ => Some(selected(&buffer)),
+        _ => Some(selected(&buffer, many, file_offset)),
     }
 }
 
@@ -227,9 +228,25 @@ fn cancelled() -> bool {
     unsafe { CommDlgExtendedError() == 0 }
 }
 
-/// Paths in the buffer: one full path, or a folder followed by file names, NUL-separated and ending
-/// with two NULs.
-fn selected(buffer: &[u16]) -> Vec<PathBuf> {
+/// Paths in the buffer: one full path, or with `many`, a folder followed by file names,
+/// NUL-separated and ending with two NULs.
+///
+/// Windows writes the rest of the buffer only for a multiple selection. A single path ends at the
+/// first NUL and keeps whatever the dialog's `file_name` left after it, so those parts are not
+/// names. `file_offset` is `nFileOffset`, where the name starts in a path: a multiple selection
+/// ends its folder with a NUL right there instead.
+fn selected(buffer: &[u16], many: bool, file_offset: u16) -> Vec<PathBuf> {
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let folder = many
+        && usize::from(file_offset) > 0
+        && buffer.get(usize::from(file_offset) - 1) == Some(&0);
+    if !folder {
+        return if end == 0 {
+            Vec::new()
+        } else {
+            vec![PathBuf::from(OsString::from_wide(&buffer[..end]))]
+        };
+    }
     let parts: Vec<PathBuf> = buffer
         .split(|&c| c == 0)
         .take_while(|part| !part.is_empty())
@@ -242,7 +259,6 @@ fn selected(buffer: &[u16]) -> Vec<PathBuf> {
         _ => parts,
     }
 }
-
 /// Selects the folder in `lpdata` on open.
 unsafe extern "system" fn select_initial(
     window: HWND,
@@ -287,5 +303,66 @@ fn folder(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
             true => vec![PathBuf::from(OsString::from_wide(&path[..length]))],
             false => Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    /// The buffer Windows leaves when `chosen` is shorter than the prefill: `chosen`, a NUL, then
+    /// the rest of the prefill still in the buffer.
+    fn buffer(chosen: &str, prefilled: &str) -> Vec<u16> {
+        let (chosen, mut buffer) = (utf16(chosen), utf16(prefilled));
+        buffer[..chosen.len()].copy_from_slice(&chosen);
+        buffer[chosen.len()] = 0;
+        buffer
+    }
+
+    #[test]
+    fn a_shorter_save_path_keeps_no_tail_of_the_prefilled_name() {
+        let chosen = "C:\\work\\invoice.pdf";
+        let prefilled = "C:\\work\\031002300111_58923412_invoice.pdf";
+        let buffer = buffer(chosen, prefilled);
+        // The name from before is still there, past the NUL that ends the chosen path.
+        assert!(buffer[chosen.len() + 1..].iter().any(|&c| c != 0));
+        assert_eq!(selected(&buffer, false, 0), [PathBuf::from(chosen)]);
+    }
+
+    #[test]
+    fn one_file_picked_in_a_multiple_dialog_is_one_path() {
+        let mut buffer = utf16("C:\\work\\invoice.pdf");
+        buffer.extend([0, 0]);
+        // Where the name starts, as `nFileOffset` gives it, with a `\` before it rather than a NUL.
+        let paths = selected(&buffer, true, 8);
+        assert_eq!(paths, [PathBuf::from("C:\\work\\invoice.pdf")]);
+    }
+
+    #[test]
+    fn several_files_picked_join_their_folder() {
+        let mut buffer = utf16("C:\\work");
+        buffer.push(0);
+        buffer.extend(utf16("a.pdf"));
+        buffer.push(0);
+        buffer.extend(utf16("b.pdf"));
+        buffer.extend([0, 0]);
+        // Past the folder's NUL, where the first name starts.
+        let paths = selected(&buffer, true, 8);
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("C:\\work\\a.pdf"),
+                PathBuf::from("C:\\work\\b.pdf")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_buffer_with_nothing_chosen_has_no_paths() {
+        assert!(selected(&[0, 0], true, 0).is_empty());
     }
 }

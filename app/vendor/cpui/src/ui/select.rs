@@ -211,7 +211,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Select<'_, V, T> {
         if shown_by > 0.0 {
             let anchor = button.response.last_rect;
             let mut chosen = None;
-            let place = Place::Below(anchor);
+            let place = Place::Below(anchor).following(button.response.id);
             let style = |s: Style| s.w(anchor.w).opacity(shown_by);
             // The arrows move focus among the options built, wrapping from the first to the
             // last: those, the chosen one, and the focused one with its neighbours are kept.

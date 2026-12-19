@@ -1,114 +1,136 @@
 #!/usr/bin/env bash
-# 检查 crates.io 上 CPUI 的最新稳定版，若比内置副本新就下载、替换并重放补丁。
-#
-# 用法：
-#   scripts/update_cpui.sh              # 检查并在需要时更新（可被 CI 调用）
-#   scripts/update_cpui.sh --check      # 只检查：有更新时退出码 10，无更新 0
-#
-# 更新成功后会在仓库根目录留下改动（vendor/cpui 与 Cargo.lock），由调用方提交/开 PR。
-# 补丁无法应用时保留原副本；编译或测试失败时恢复 vendor/cpui 与 Cargo.lock。
-
+# Script is runnable from the repo or Git Bash. --check returns 10 for a newer stable version.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR="$ROOT/app/vendor/cpui"
 PATCHES="$ROOT/app/vendor/patches"
 LOCK="$ROOT/app/Cargo.lock"
-CRATE=cpui
-CHECK_ONLY=false
-if [[ "${1:-}" == "--check" ]]; then
-    CHECK_ONLY=true
-fi
 
-current_version() {
-    # 从内置副本的 Cargo.toml 读取版本（cargo 规范化后的 [package] 一节）。
-    sed -n 's/^version = "\(.*\)"$/\1/p' "$VENDOR/Cargo.toml" | head -n1
+case "${1:-}" in
+    ""|--check) ;;
+    *) echo "用法：$0 [--check]" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then echo "用法：$0 [--check]" >&2; exit 2; fi
+
+fail() { echo "CPUI 更新失败：$*" >&2; exit 1; }
+version_of() { sed -n 's/^version = "\(.*\)"$/\1/p' "$1/Cargo.toml" | head -n1; }
+fetch() {
+    curl --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 90 -sSfL \
+        -H 'User-Agent: vndb-gui-cpui-updater' "$@"
 }
-
-latest_version() {
-    # 不用 jq / python（Windows Git Bash 里的 python3 可能是商店别名）：JSON 里取字段即可。
-    curl --proto '=https' --tlsv1.2 -sSf "https://crates.io/api/v1/crates/$CRATE" \
-        -H 'User-Agent: vndb-gui-cpui-updater' \
-        | sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p' | head -n1
-}
-
-# 版本比较：a 比 b 新时返回 0。用 sort -V，任何 GNU coreutils 环境都有。
-is_newer() {
-    [[ "$1" != "$2" ]] && [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]
-}
-
-OLD="$(current_version)"
-NEW="$(latest_version)"
+OLD="$(version_of "$VENDOR")"
+metadata="$(fetch https://crates.io/api/v1/crates/cpui)" || fail "无法读取 crates.io 版本。"
+NEW="$(sed -n 's/.*"max_stable_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$metadata" | head -n1)"
+[[ "$OLD" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    fail "版本解析失败（本地：${OLD:-未知}，上游：${NEW:-未知}）。"
 echo "内置 CPUI: $OLD，crates.io 最新稳定版: $NEW"
-
-if ! is_newer "$NEW" "$OLD"; then
-    echo "已是最新，无需更新。"
+if [[ "$OLD" == "$NEW" || "$(printf '%s\n%s\n' "$OLD" "$NEW" | sort -V | tail -n1)" != "$NEW" ]]; then
+    echo "无需更新。"
     exit 0
 fi
-if $CHECK_ONLY; then
-    echo "发现新版本 $NEW。"
-    exit 10
-fi
+if [[ "${1:-}" == --check ]]; then exit 10; fi
 
 WORK="$(mktemp -d)"
-CANDIDATE="$WORK/$CRATE-$NEW"
+CANDIDATE="$WORK/cpui-$NEW"
+BASE="$WORK/cpui-$OLD"
 restore=false
+had_lock=false
 cleanup() {
     if $restore; then
-        rm -rf "$VENDOR"
+        echo '验证失败，恢复内置 CPUI、锁文件与原补丁。' >&2
+        rm -rf "$VENDOR" "$PATCHES"
         mv "$WORK/vendor-before" "$VENDOR"
-        if [[ -f "$WORK/Cargo.lock" ]]; then
-            mv "$WORK/Cargo.lock" "$LOCK"
-        else
-            rm -f "$LOCK"
-        fi
+        mv "$WORK/patches-before" "$PATCHES"
+        if $had_lock; then mv "$WORK/lock-before" "$LOCK"; else rm -f "$LOCK"; fi
     fi
     rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-echo "下载 $CRATE-$NEW…"
-curl --proto '=https' --tlsv1.2 -sSfL "https://static.crates.io/crates/$CRATE/$CRATE-$NEW.crate" \
-    -o "$WORK/$CRATE-$NEW.crate"
-tar -xzf "$WORK/$CRATE-$NEW.crate" -C "$WORK"
+download() {
+    local version="$1" archive="$WORK/cpui-$1.crate"
+    echo "下载 CPUI $version…"
+    fetch "https://static.crates.io/crates/cpui/cpui-$version.crate" -o "$archive" ||
+        fail "无法下载 CPUI $version。"
+    tar -xzf "$archive" -C "$WORK"
+    [[ "$(version_of "$WORK/cpui-$version")" == "$version" ]] ||
+        fail "下载的 CPUI 包版本不是 $version。"
+}
+checkpoint() {
+    local dir="$1" message="$2"
+    git -C "$dir" -c user.name='CPUI Updater' -c user.email='cpui-updater@invalid' \
+        -c core.hooksPath=/dev/null commit --allow-empty -qm "$message"
+}
 
 shopt -s nullglob
 PATCH_FILES=("$PATCHES"/*.patch)
 shopt -u nullglob
-if (( ${#PATCH_FILES[@]} == 0 )); then
-    echo "错误：$PATCHES 下没有补丁文件。" >&2
-    exit 1
-fi
+(( ${#PATCH_FILES[@]} > 0 )) || fail "app/vendor/patches 下没有补丁文件。"
 
-# 补丁路径相对于 CPUI 根目录；从主仓库子目录执行 git apply 会跳过这些路径。
-git -C "$CANDIDATE" init --quiet
+download "$NEW"
+git -C "$CANDIDATE" -c init.templateDir= init --quiet
+git -C "$CANDIDATE" config core.autocrlf false
+git -C "$CANDIDATE" add -f .
+checkpoint "$CANDIDATE" "Pristine CPUI $NEW"
+mkdir "$WORK/rebased"
+
+seed_base() {
+    # A patch may have applied directly to OLD without refreshing its blob IDs.
+    # Recreate the series on the exact old crate, then use those real preimages.
+    download "$OLD"
+    git -C "$BASE" -c init.templateDir= init --quiet
+    git -C "$BASE" config core.autocrlf false
+    git -C "$BASE" add -f .
+    checkpoint "$BASE" "Pristine CPUI $OLD"
+    mkdir "$WORK/normalized"
+    local patch name
+    for patch in "${PATCH_FILES[@]}"; do
+        name="$(basename "$patch")"
+        git -C "$BASE" apply --index -p1 "$patch" ||
+            fail "补丁 $name 与锁定的上游 CPUI $OLD 不一致，无法进行三方重放。"
+        git -C "$BASE" diff --cached --binary --full-index --no-ext-diff HEAD > "$WORK/normalized/$name"
+        checkpoint "$BASE" "Recreate $name on CPUI $OLD"
+    done
+    git -C "$CANDIDATE" fetch --quiet --no-tags "$BASE" HEAD
+}
 for patch in "${PATCH_FILES[@]}"; do
-    echo "应用补丁 $(basename "$patch")…"
-    if ! git -C "$CANDIDATE" apply --verbose -p1 "$patch"; then
-        echo "" >&2
-        echo "错误：补丁 $(basename "$patch") 无法应用到 CPUI $NEW。" >&2
-        echo "上游代码可能改了补丁触及的部分，需要人工更新 $PATCHES 后重试。" >&2
-        exit 1
+    name="$(basename "$patch")"
+    echo "重放 $name…"
+    if git -C "$CANDIDATE" apply --check --index -p1 "$patch"; then
+        git -C "$CANDIDATE" apply --index -p1 "$patch"
+    else
+        echo "普通重放失败，尝试以 CPUI $OLD 为基线三方重放。"
+        [[ -d "$BASE" ]] || seed_base
+        git -C "$CANDIDATE" apply --3way --index -p1 "$WORK/normalized/$name" ||
+            fail "$name 与 CPUI $NEW 有实际冲突；原版本未改动。"
     fi
+    git -C "$CANDIDATE" diff --cached --binary --full-index --no-ext-diff HEAD > "$WORK/rebased/$name"
+    [[ -s "$WORK/rebased/$name" ]] ||
+        fail "$name 已被上游吸收或不再产生变化；请检查语义后调整补丁清单。"
+    checkpoint "$CANDIDATE" "Replay $name on CPUI $NEW"
 done
 rm -rf "$CANDIDATE/.git"
-
-# 带上 README/LICENSE/NOTICE 一起随副本分发。
 for file in LICENSE NOTICE README.md; do
-    [[ -e "$CANDIDATE/$file" ]] || { echo "警告：新版本缺少 $file" >&2; }
+    [[ -e "$CANDIDATE/$file" ]] || echo "警告：新版本缺少 $file" >&2
 done
 
 cp -a "$VENDOR" "$WORK/vendor-before"
-if [[ -f "$LOCK" ]]; then
-    cp -p "$LOCK" "$WORK/Cargo.lock"
-fi
+cp -a "$PATCHES" "$WORK/patches-before"
+if [[ -f "$LOCK" ]]; then cp -p "$LOCK" "$WORK/lock-before"; had_lock=true; fi
 restore=true
 rm -rf "$VENDOR"
 mv "$CANDIDATE" "$VENDOR"
+for patch in "${PATCH_FILES[@]}"; do cp "$WORK/rebased/$(basename "$patch")" "$patch"; done
 
-echo "刷新 Cargo.lock（不带 --locked）…"
-(cd "$ROOT/app" && cargo check --quiet)
-(cd "$ROOT/app" && cargo test --quiet --locked)
+(
+    cd "$ROOT/app"
+    cargo check --quiet
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --quiet --locked
+)
 restore=false
-
-echo "CPUI 已从 $OLD 更新到 $NEW，补丁已重放，Cargo.lock 已刷新。"
+echo "CPUI 已从 $OLD 更新到 $NEW，补丁基线和 Cargo.lock 已同步。"

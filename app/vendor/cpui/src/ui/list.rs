@@ -66,14 +66,14 @@ impl<'a> Ui<'a> {
     /// height on each side, or the window's height before it was laid out. A pass whose visible
     /// part leaves it is rebuilt.
     pub(crate) fn cull_window(&self, id: Id) -> (f32, f32) {
-        match self.ctx.rects_of(id) {
+        let margin = self.renderer.logical_size().1 / self.subtree_scale;
+        match self.ctx.local_rects_of(id) {
             Some((visible, full)) if visible.h > 0.0 => {
                 let top = visible.y - full.y;
-                let margin = self.renderer.logical_size().1;
                 (top - margin, top + visible.h + margin)
             }
             Some(_) => (0.0, 0.0),
-            None => (0.0, self.renderer.logical_size().1),
+            None => (0.0, margin),
         }
     }
 
@@ -524,8 +524,9 @@ impl<'a> Ui<'a> {
             },
             Content::Box,
         );
-        let scroll_x = x.map_or(0, |x| scroll_px(x.offset, self.ctx.scale));
-        self.ctx.tree.nodes[node as usize].scroll = (scroll_x, scroll_px(offset, self.ctx.scale));
+        let scale = self.effective_scale();
+        let scroll_x = x.map_or(0, |x| scroll_px(x.offset, scale));
+        self.ctx.tree.nodes[node as usize].scroll = (scroll_x, scroll_px(offset, scale));
         self.ctx.scrollers.push((id, node, false));
         if x.is_some() {
             self.pan(node);

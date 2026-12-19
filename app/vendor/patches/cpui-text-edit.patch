@@ -1,18 +1,18 @@
 diff --git a/src/context.rs b/src/context.rs
-index c7f1633..e270bed 100644
+index cb56fbbaa27d0bd3e8404b15d0a1e9a24bd44ff4..df6b90d903bb2a1674eafd883e6c59364935c9e1 100644
 --- a/src/context.rs
 +++ b/src/context.rs
-@@ -10,7 +10,7 @@ mod snap;
+@@ -11,7 +11,7 @@ mod snap;
  mod text;
  pub(crate) mod touch;
-
+ 
 -pub(crate) use text::EditCommand;
 +pub use text::EditCommand;
-
+ 
  pub(crate) use settings::zoom_within;
-
+ 
 diff --git a/src/context/text.rs b/src/context/text.rs
-index 2d1c24b..f3c7875 100644
+index c2ed5fa0f7882cc07cf2eb46f44c2d993707f383..3b5b92dbd74e760ccb9b7837548d88530b2e8715 100644
 --- a/src/context/text.rs
 +++ b/src/context/text.rs
 @@ -14,10 +14,14 @@ use crate::wrap::LineBox;
@@ -30,36 +30,36 @@ index 2d1c24b..f3c7875 100644
 +    /// Selects all text.
      SelectAll,
  }
-
-@@ -466,7 +470,7 @@ impl Context {
+ 
+@@ -458,7 +462,7 @@ impl Context {
          }
      }
-
+ 
 -    fn text_of_node(&self, node: u32) -> &str {
 +    pub(crate) fn text_of_node(&self, node: u32) -> &str {
          match &self.elements[node as usize] {
              Content::Text { text, .. } | Content::Rich { text, .. } => {
                  &self.strings[text.start as usize..text.end as usize]
 diff --git a/src/lib.rs b/src/lib.rs
-index d396bfb..83f6216 100644
+index e870fb5a89f62470a45558f54fe29f86e5a60b99..3ea85a7090603b77f25a82b3a0ebb5fd8a4f5a31 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -193,6 +193,7 @@ pub use offscreen::Offscreen;
+@@ -197,6 +197,7 @@ pub use offscreen::Offscreen;
  pub use style::{
-     Align, BorderStyle, Direction, Edges, Gradient, Inset, Length, Shadow, Sizing, Style,
+     Align, BorderStyle, BoxShadow, Direction, Edges, Gradient, Inset, Length, Shadow, Sizing, Style,
  };
 +pub use context::EditCommand as TextEditCommand;
  pub use theme::{BaseColor, Theme};
  pub use ui::ImageError;
  pub use ui::{
 diff --git a/src/ui.rs b/src/ui.rs
-index 63e1b10..5df04b3 100644
+index f04984b61295dc7722dc3b16177e1068485eaecc..f640b72b0391f4e377ffef6291e5a5a49738b615 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
-@@ -735,6 +735,30 @@ impl<'a> Ui<'a> {
+@@ -901,6 +901,30 @@ impl<'a> Ui<'a> {
          }
      }
-
+ 
 +    /// The nonempty byte range of a text input's selection.
 +    pub fn text_input_selection(&self, response: &Response) -> Option<Range<usize>> {
 +        let range = self.text_selection(response)?.range();
@@ -88,10 +88,10 @@ index 63e1b10..5df04b3 100644
      /// `None` if it holds none. An image [copied](Self::copy_image) earlier in this frame is
      /// returned, and text copied then leaves none.
 diff --git a/src/ui/text_input.rs b/src/ui/text_input.rs
-index e282808..5b4945b 100644
+index 0e6f2eaada382febfd75af1301c4bd156c592203..f14a5315541302435c163c01402f4590f0d9e3ca 100644
 --- a/src/ui/text_input.rs
 +++ b/src/ui/text_input.rs
-@@ -739,7 +739,9 @@ impl Widget for TextInput<'_> {
+@@ -803,7 +803,9 @@ impl Widget for TextInput<'_> {
          if focused && ctx.touch.owner == Some(id) {
              editor.touch(ctx, to_text);
          }

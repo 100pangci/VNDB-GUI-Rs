@@ -341,12 +341,13 @@ pub(crate) fn watch_desktop_text(window: &Window, changed: impl Fn() + Send + 's
 }
 
 /// Brings `window` to the front with the keyboard, restoring it if minimized. Wayland lets a
-/// window take focus only from the user's own action, so there it asks for attention instead.
+/// window take focus only from the user's own action, so there it asks for attention instead,
+/// unless the `token` the desktop gave that action says it is the user's.
 #[cfg_attr(
-    any(target_os = "ios", target_os = "android", target_arch = "wasm32"),
+    not(all(unix, not(any(target_vendor = "apple", target_os = "android")))),
     allow(unused_variables)
 )]
-pub(crate) fn focus_window(window: &Window) {
+pub(crate) fn focus_window(window: &Window, token: Option<&str>) {
     #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
     {
         window.set_minimized(false);
@@ -355,7 +356,7 @@ pub(crate) fn focus_window(window: &Window) {
         apple::dock::activate();
         window.focus_window();
         #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
-        if linux::is_wayland(window) {
+        if linux::is_wayland(window) && !token.is_some_and(|token| linux::activate(window, token)) {
             window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
     }
@@ -827,8 +828,11 @@ pub(crate) struct Native {
     #[cfg(target_os = "macos")]
     drops: Option<apple::DropTarget>,
     /// Requests a redraw on each display refresh while running. `None` if creation failed.
-    #[cfg(any(target_vendor = "apple", target_os = "android", windows))]
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
     clock: Option<FrameClock>,
+    /// Also wakes the event loop for application timers if DWM is unavailable.
+    #[cfg(windows)]
+    pub(crate) clock: FrameClock,
 }
 
 #[cfg(target_os = "android")]
@@ -897,7 +901,7 @@ impl Native {
         #[cfg(any(target_vendor = "apple", target_os = "android"))]
         return self.clock.is_some();
         #[cfg(windows)]
-        return self.clock.as_ref().is_some_and(FrameClock::works);
+        return self.clock.works();
         #[cfg(not(any(target_vendor = "apple", target_os = "android", windows)))]
         false
     }
@@ -907,7 +911,9 @@ impl Native {
         allow(unused_variables)
     )]
     pub(crate) fn set_animating(&mut self, animating: bool) {
-        #[cfg(any(target_vendor = "apple", target_os = "android", windows))]
+        #[cfg(windows)]
+        self.clock.set_running(animating);
+        #[cfg(any(target_vendor = "apple", target_os = "android"))]
         if let Some(clock) = &mut self.clock {
             clock.set_running(animating);
         }
@@ -959,6 +965,15 @@ pub(crate) fn sync_text_field(
     {
         false
     }
+}
+
+/// Places the composition window of the IME at the caret `area`, in logical pixels, after winit
+/// has placed the candidates. Only Windows needs it.
+pub(crate) fn place_ime_composition(window: &Window, area: Rect) {
+    #[cfg(windows)]
+    windows::place_composition(window, area);
+    #[cfg(not(windows))]
+    let _ = (window, area);
 }
 
 /// Merges system control input into `input` (iOS, Android); `trace` logs to stderr.

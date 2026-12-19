@@ -14,7 +14,8 @@ const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(500);
 /// Largest distance within a double click, in logical pixels.
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
 
-/// How near the edge of a scroll area a drag scrolls it, in logical pixels.
+/// How near the edge of a scroll area a drag scrolls it at least, in logical pixels. A taller
+/// area scrolls from further off, up to three times as far.
 const SCROLL_EDGE: f32 = 32.0;
 /// How fast a drag at the very edge of a scroll area scrolls it, in logical pixels per second.
 const SCROLL_SPEED: f32 = 960.0;
@@ -25,7 +26,13 @@ const GESTURE: Duration = Duration::from_millis(300);
 const WHEEL_ZOOM: f32 = 200.0;
 
 /// What [`Context::under_pointer`] returns.
-type Hovered = (Option<Id>, Option<Id>, [Option<Id>; 2], [Option<Id>; 2]);
+type Hovered = (
+    Option<Id>,
+    Option<Id>,
+    Option<Id>,
+    [Option<Id>; 2],
+    [Option<Id>; 2],
+);
 
 impl Context {
     /// Returns whether pointer motion changed the hover, requiring a redraw.
@@ -55,10 +62,40 @@ impl Context {
         let hot = (
             self.hot,
             self.hot_decoration,
+            self.hot_tooltip,
             self.hot_scroll,
             self.hot_edge,
         );
         self.under_pointer() != hot
+    }
+
+    /// Returns whether motion of the pointer asks for a frame: the hover changed, a button is
+    /// held, or the pointer is over a [`canvas`](crate::Ui::canvas) or
+    /// [`custom_area`](crate::Ui::custom_area) that [tracks it](crate::Element::track_pointer).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # struct Hello;
+    /// # impl cpui::App for Hello {
+    /// #     fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+    /// #         ui.button("Hello");
+    /// #     }
+    /// # }
+    /// # fn main() -> Result<(), cpui::Error> {
+    /// # let mut target = cpui::Offscreen::new(200.0, 100.0, 1.0)?;
+    /// # let mut ctx = cpui::Context::new(cpui::Theme::light());
+    /// # let mut app = Hello;
+    /// # ctx.frame(&mut target, &mut app);
+    /// ctx.input.pointer = Some((10.0, 10.0));
+    /// if ctx.pointer_moved() {
+    ///     ctx.frame(&mut target, &mut app);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn pointer_moved(&self) -> bool {
+        self.hover_changed() || self.input.down || self.pointer_tracked
     }
 
     /// The widget under the pointer, the decoration in it the pointer is on, the vertical and
@@ -66,7 +103,12 @@ impl Context {
     /// scrollbar's edge it is at. A finger that scrolls is over nothing.
     pub(super) fn under_pointer(&self) -> Hovered {
         if self.touch_scrolling {
-            return (None, None, [None; 2], [None; 2]);
+            return (None, None, None, [None; 2], [None; 2]);
+        }
+        // A press holds the pointer past the edge, where its last point still tells a drag where
+        // it is: nothing out there is hovered.
+        if self.pointer_outside {
+            return (None, None, None, [None; 2], [None; 2]);
         }
         let top = |hits| self.topmost(hits).map(|(id, _)| id);
         let scrollers = match self.input.touch {
@@ -74,10 +116,38 @@ impl Context {
             false => [top(&self.scroll_hits), top(&self.scroll_hits_x)],
         };
         let edges = scrollers.map(|area| area.filter(|&id| self.on_scrollbar_edge(id)));
-        let widget = top(&self.hits);
+        let (widget, decoration) =
+            self.input.pointer.map_or((None, None), |at| self.pointer_hit(at));
+        let tooltip = if self.input.touch || self.tooltip_labels.is_empty() {
+            None
+        } else {
+            self.input
+                .pointer
+                .and_then(|at| self.tooltip_at_pointer(at, decoration.or(widget)))
+        };
+        (widget, decoration, tooltip, scrollers, edges)
+    }
+
+    /// Labels observe hover in layout order, without taking part in press or touch routing.
+    fn tooltip_at_pointer(&self, (x, y): (f32, f32), hit: Option<Id>) -> Option<Id> {
+        let &(id, node) = self
+            .tooltip_labels
+            .iter()
+            .filter(|&&(id, _)| self.rects_of(id).is_some_and(|(rect, _)| rect.contains(x, y)))
+            .max_by_key(|&&(_, node)| (self.layers[node as usize], node))?;
+        let layer = self.layers[node as usize];
+        let above = hit.and_then(|hit| self.widgets.iter().rev().find(|&&(id, _)| id == hit));
+        above
+            .is_none_or(|&(_, n)| (layer, node) >= (self.layers[n as usize], n))
+            .then_some(id)
+    }
+
+    /// The press owner and any decoration passing its press through, at a point in the last layout.
+    pub(crate) fn pointer_hit(&self, at: (f32, f32)) -> (Option<Id>, Option<Id>) {
+        let widget = topmost_at(&self.hits, at).map(|(id, _)| id);
         match widget.and_then(|id| self.pressed_through.get(&id)) {
-            Some(&owner) => (Some(owner), widget, scrollers, edges),
-            None => (widget, None, scrollers, edges),
+            Some(&owner) => (Some(owner), widget),
+            None => (widget, None),
         }
     }
 
@@ -135,9 +205,9 @@ impl Context {
     /// # }
     /// ```
     pub fn pointer_grabbed(&self) -> bool {
-        let widget = self.topmost(&self.hits).map(|(id, _)| id);
-        let widget = widget.map(|id| self.pressed_through.get(&id).copied().unwrap_or(id));
-        widget.is_some_and(|id| self.grabbers.contains(&id))
+        self.input
+            .pointer
+            .is_some_and(|at| self.pointer_hit(at).0.is_some_and(|id| self.grabbers.contains(&id)))
     }
 
     /// Whether the scroll area `id` is being dragged or flinging.
@@ -276,6 +346,8 @@ impl Context {
             if !moved[axis] {
                 continue;
             }
+            let scale = self.scroll.get(&id).map_or(1.0, |s| s.transform.scale);
+            let delta = delta / scale;
             if !touch {
                 self.scroll_gesture[axis] = Some((id, now));
             }
@@ -291,6 +363,36 @@ impl Context {
             if touch {
                 self.inertia[axis].drag(id, delta, now);
             }
+        }
+    }
+
+    /// Forgets the pointer as it leaves the window. A press, or the drag it began, holds it past
+    /// the edge, where the system keeps sending its moves: its last point stays, so that drag
+    /// selection and edge autoscroll go on until the release, and nothing out there is hovered.
+    pub(crate) fn pointer_left(&mut self) {
+        if self.input.down || self.drag.is_some() || self.moves_window {
+            self.pointer_outside = true;
+        } else {
+            self.input.pointer = None;
+        }
+    }
+
+    /// Drops a press and what it began: a window that loses focus may never see the release.
+    pub(crate) fn cancel_pointer(&mut self) {
+        self.input.down = false;
+        self.input.pressed = false;
+        self.input.released = false;
+        self.input.middle_down = false;
+        self.input.middle_pressed = false;
+        self.input.middle_released = false;
+        self.active = None;
+        self.middle_active = None;
+        self.moves_window = false;
+        self.drag_window = false;
+        // A drag out to another program goes on: the focus went with it.
+        if self.drag_out.is_none() {
+            self.drag = None;
+            self.pending_drag = None;
         }
     }
 
@@ -457,14 +559,17 @@ impl Context {
         Some((visible, full))
     }
 
-    /// Scrolls the area under the pointer toward an edge it is near, faster nearer the edge.
-    /// Returns whether it can go on scrolling, so that frames keep coming.
+    /// Scrolls the area under the pointer toward an edge it is near, faster nearer the edge, and
+    /// the area the dragged widget came from once the pointer has left it, as when an item is
+    /// carried past the end of its list. Returns whether it can go on scrolling, so that frames
+    /// keep coming.
     pub(crate) fn drag_scroll(&mut self) -> bool {
         let Some((x, y)) = self.input.pointer else {
             return false;
         };
         // Areas covered by a higher layer, such as an open menu, do not scroll.
         let top = self.topmost(&self.hits).map(|(_, layer)| layer);
+        let origin = self.drag.as_ref().map(|drag| drag.origin);
         let mut more = false;
         for horizontal in [false, true] {
             let hits = if horizontal {
@@ -472,10 +577,7 @@ impl Context {
             } else {
                 &self.scroll_hits
             };
-            let Some((id, layer)) = self.topmost(hits) else {
-                continue;
-            };
-            let Some(&(_, area, _)) = hits.iter().find(|h| h.0 == id) else {
+            let Some((id, area, layer)) = aim(hits, (x, y), horizontal, origin) else {
                 continue;
             };
             if top.is_some_and(|top| layer < top) {
@@ -485,11 +587,11 @@ impl Context {
                 true => (x, area.x, area.w),
                 false => (y, area.y, area.h),
             };
-            let edge = SCROLL_EDGE.min(len / 4.0);
-            let toward = if at < start + edge {
-                (at - start) / edge - 1.0
-            } else if at > start + len - edge {
-                1.0 - (start + len - at) / edge
+            let band = edge(len);
+            let toward = if at < start + band {
+                ((at - start) / band - 1.0).max(-1.0)
+            } else if at > start + len - band {
+                (1.0 - (start + len - at) / band).min(1.0)
             } else {
                 continue;
             };
@@ -497,7 +599,8 @@ impl Context {
                 continue;
             };
             let end = state.metrics().max_offset();
-            state.offset = (state.offset + toward * SCROLL_SPEED * self.dt).clamp(0.0, end);
+            let scale = state.transform.scale;
+            state.offset = (state.offset + toward * SCROLL_SPEED * self.dt / scale).clamp(0.0, end);
             more |= if toward < 0.0 {
                 state.offset > 0.0
             } else {
@@ -506,6 +609,45 @@ impl Context {
         }
         more
     }
+}
+
+/// How near an edge of a scroll area `len` long a drag scrolls it: a sixth of it, within
+/// [`SCROLL_EDGE`] and three times it, and never more than a quarter of a short area.
+fn edge(len: f32) -> f32 {
+    (len / 6.0).clamp(SCROLL_EDGE, SCROLL_EDGE * 3.0).min(len / 4.0)
+}
+
+/// The area one axis of a drag scrolls: the one the pointer is in, and when it is in none, the
+/// nearest one the dragged widget started in, so that carrying an item past the end of its list
+/// keeps the list moving.
+fn aim(
+    hits: &[(Id, Rect, u16)],
+    at: (f32, f32),
+    horizontal: bool,
+    origin: Option<Rect>,
+) -> Option<(Id, Rect, u16)> {
+    let gap = |area: &Rect| {
+        let (start, len) = match horizontal {
+            true => (area.x, area.w),
+            false => (area.y, area.h),
+        };
+        let at = match horizontal {
+            true => at.0,
+            false => at.1,
+        };
+        (start - at).max(at - start - len).max(0.0)
+    };
+    hits.iter()
+        .rev()
+        .filter(|(_, area, _)| {
+            gap(area) == 0.0
+                || origin.is_some_and(|origin| {
+                    let shared = area.intersect(origin);
+                    shared.w > 0.0 && shared.h > 0.0
+                })
+        })
+        .min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1)).then(b.2.cmp(&a.2)))
+        .map(|&(id, area, layer)| (id, area, layer))
 }
 
 /// The hit at `(x, y)`: higher layers win, then later declarations.
@@ -517,4 +659,29 @@ fn topmost_at(hits: &[(Id, Rect, u16)], (x, y): (f32, f32)) -> Option<(Id, u16)>
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Theme;
+
+    #[test]
+    fn a_press_keeps_the_pointer_past_the_edge() {
+        let mut ctx = Context::new(Theme::light());
+        ctx.input.pointer = Some((120.0, 80.0));
+        ctx.input.down = true;
+        ctx.pointer_left();
+        assert_eq!(
+            ctx.input.pointer,
+            Some((120.0, 80.0)),
+            "a drag goes on past the edge"
+        );
+        assert!(ctx.pointer_outside, "nothing past the edge is hovered");
+
+        // Its button let go elsewhere, the pointer leaves with nothing to hold it.
+        ctx.input.down = false;
+        ctx.pointer_left();
+        assert_eq!(ctx.input.pointer, None);
+    }
 }

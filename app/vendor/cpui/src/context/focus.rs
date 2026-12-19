@@ -2,9 +2,10 @@
 
 use cpui_render::Rect;
 
-use super::Context;
+use super::{Context, FocusRequest, ScrollState, scroll_px};
 use crate::id::Id;
 use crate::input::{Key, KeySet, Shortcut};
+use crate::inspect::FocusVia;
 use crate::layout::NONE;
 
 impl Context {
@@ -22,13 +23,13 @@ impl Context {
     }
 
     /// Focuses a widget and builds again to apply it this frame. Key-driven focus shows the ring.
-    pub(crate) fn request_focus(&mut self, id: Id) {
+    pub(crate) fn request_focus(&mut self, id: Id, keyboard: bool) {
         // Skip if focused, else per-frame callers never idle or scroll away.
         if self.has_focus(id) {
             return;
         }
         (self.focus, self.reveal_focus) = (Some(id), true);
-        self.focus_visible = !self.input.shortcuts.is_empty() || !self.input.keys.is_empty();
+        self.focus_visible = keyboard;
         self.settle = true;
     }
 
@@ -41,33 +42,78 @@ impl Context {
 
     /// Whether `id` has the focus or is about to, so that a widget keeps it built.
     pub(crate) fn wants_focus(&self, id: Id) -> bool {
-        self.focus == Some(id) || self.deferred_focus == Some(id)
+        self.focus == Some(id) || self.focus_requests.iter().any(|request| request.id == id)
     }
 
-    /// Hands what was asked of a widget made of parts, which is no Tab stop itself, to the part
-    /// that stands for it.
-    pub(super) fn focus_parts(&mut self) {
-        let part_of = |asked: Option<Id>| {
-            let whole = asked?;
-            if self.focusables.iter().any(|&(id, _)| id == whole) {
-                return None;
-            }
-            self.parts.iter().find(|&&(of, _)| of == whole).map(|&(_, part)| part)
-        };
-        let (focus, deferred) = (part_of(self.focus), part_of(self.deferred_focus));
-        if focus.is_some() {
-            (self.focus, self.settle) = (focus, true);
+    pub(crate) fn focus_target(&self, id: Id) -> Option<(Id, u32)> {
+        let candidates = || self.focusables.iter().chain(&self.menu_items);
+        candidates().find(|&&(target, _)| target == id).copied().or_else(|| {
+            let &(_, part) = self.parts.iter().find(|&&(whole, _)| whole == id)?;
+            candidates().find(|&&(target, _)| target == part).copied()
+        })
+    }
+
+    /// Commits an entry target only if it belongs to the dialog that still owns the keyboard.
+    pub(super) fn apply_entry_focus(&mut self) -> Option<Id> {
+        let entry = self.entry_focus.take()?;
+        if self.modal != Some(entry.scrim) {
+            return None;
         }
-        self.deferred_focus = deferred.or(self.deferred_focus);
+        let (target, node) = self.focus_target(entry.target)?;
+        // A different floating layer (even one declared later) is not the dialog's body.
+        if self.layers[node as usize] == self.layers[entry.panel as usize]
+            && self.opacities[node as usize] > 0.0
+            && let Some((_, full)) = self.focus_rects(target, node)
+            && self.reveal_plan(node, full, true, |_, _| {}).is_some()
+        {
+            self.request_focus(target, entry.keyboard);
+            self.reveal_focus = true;
+            return Some(target);
+        }
+        None
     }
 
-    /// Waits for layout to establish which widgets are inside an open or just closing modal.
+    /// Restored focus on a composite belongs to its representative part.
+    pub(super) fn focus_parts(&mut self) {
+        if !self.parts.is_empty()
+            && let Some(id) = self.focus
+            && let Some((target, _)) = self.focus_target(id)
+            && target != id
+        {
+            (self.focus, self.settle) = (Some(target), true);
+        }
+    }
+
+    /// Validate against this pass's controls, even when the response comes from a previous frame.
     pub(crate) fn request_widget_focus(&mut self, id: Id) {
+        let keyboard = self.input.keyboard_origin();
+        let modal = self.modal_before || self.modal.is_some();
+        let target = self.focus_target(id);
+        if let Some((target, _)) = target
+            && !modal
+        {
+            self.focus_requests.clear();
+            self.request_focus(target, keyboard);
+            return;
+        }
+        if target.is_none() && self.access.iter().any(|a| a.id == id) {
+            return;
+        }
+        // A request ahead of declaration must not send the remaining keys to the old focus.
+        if !modal && !self.has_focus(id) && self.input.hold_for_focus(self.handling) {
+            self.settle = true;
+        }
+        self.focus_requests.retain(|request| request.id != id);
+        self.focus_requests.push(FocusRequest { id, keyboard });
+    }
+
+    /// An enabled input can take keys as it is first built, unless a modal owns the focus.
+    pub(crate) fn request_autofocus(&mut self, id: Id) {
         if self.modal_before || self.modal.is_some() {
-            self.deferred_focus = Some(id);
+            self.request_widget_focus(id);
         } else {
-            self.deferred_focus = None;
-            self.request_focus(id);
+            self.focus_requests.clear();
+            self.request_focus(id, self.input.keyboard_origin());
         }
     }
 
@@ -75,7 +121,7 @@ impl Context {
     /// select, whose arrows are claimed from the app either way.
     pub(crate) fn clear_focus(&mut self) {
         // A request waiting for a modal would take the focus back once the modal closes.
-        self.deferred_focus = None;
+        self.focus_requests.clear();
         // The menu may be declared after this call: then the last pass knows its items.
         let mut items = self.menu_items.iter().chain(&self.menu_items_before);
         if self.focus.is_some_and(|focus| items.any(|&(id, _)| id == focus)) {
@@ -87,30 +133,33 @@ impl Context {
         self.tabbed = None;
     }
 
-    pub(super) fn apply_deferred_focus(&mut self) {
-        let Some(id) = self.deferred_focus else {
-            return;
-        };
-        let node = self
-            .focusables
-            .iter()
-            .chain(&self.menu_items)
-            .find(|&&(target, _)| target == id)
-            .map(|&(_, node)| node);
-        let Some(node) = node else {
-            // A row far from view is built only once asked for: look once more after the next
-            // pass. Once, or asking each frame for what cannot take focus would never rest.
-            if self.sought_focus.replace(id) == Some(id) {
-                self.deferred_focus = None;
-            } else {
-                self.settle = true;
+    pub(super) fn apply_focus_requests(&mut self) {
+        let mut retry = true;
+        while let Some(request) = self.focus_requests.last().copied() {
+            let id = request.id;
+            if let Some((target, node)) = self.focus_target(id) {
+                self.sought_focus = None;
+                self.focus_requests.clear();
+                if self.layers[node as usize] >= self.modal_floor() {
+                    self.request_focus(target, request.keyboard);
+                    // A successful focus request wins over the dialog's default.
+                    self.entry_focus = None;
+                } else {
+                    // Resolve the original widget again when the modal closes.
+                    self.focus_requests.push(request);
+                }
+                return;
             }
-            return;
-        };
-        self.sought_focus = None;
-        if self.layers[node as usize] >= self.modal_floor() {
-            self.deferred_focus = None;
-            self.request_focus(id);
+
+            // A declared but non-focusable widget ignores the request. A missing row may need
+            // one more pass to be built; that pass sees all the pending requests at once.
+            retry &= self.sought_focus != Some(id);
+            if retry && !self.rects.contains_key(&id) && !self.access.iter().any(|a| a.id == id) {
+                self.sought_focus = Some(id);
+                self.settle = true;
+                return;
+            }
+            self.focus_requests.pop();
         }
     }
 
@@ -170,57 +219,134 @@ impl Context {
         }
     }
 
-    /// Tab and Shift+Tab: cycles through visible focusables, within the modal dialog if any.
-    pub(super) fn move_focus(&mut self) {
+    /// Tab and Shift+Tab cycle through reachable focusables within the top modal, if any.
+    pub(super) fn move_focus(&mut self) -> Option<Id> {
         let floor = self.modal_floor();
         let (tree, clips, layers) = (&self.tree, &self.clips, &self.layers);
         // What a table has scrolled away across is still reached, and then shown.
-        let panned = |n: usize| {
-            let rect = tree.nodes[n].rect;
+        let panned = |n: usize, rect: Rect| {
             let mut at = tree.nodes[n].parent;
             while at != NONE && !tree.nodes[at as usize].pans {
                 at = tree.nodes[at as usize].parent;
             }
             at != NONE && {
-                let area = clips[at as usize].intersect(tree.nodes[at as usize].rect);
-                let beside = rect.x >= area.right() || rect.right() <= area.x;
-                let level = rect.y < area.bottom() && rect.bottom() > area.y;
+                let area = clips[at as usize].intersect(tree.window_rect(at as usize));
+                let win = tree.transform_of(n).rect(rect);
+                let beside = win.x >= area.right() || win.right() <= area.x;
+                let level = win.y < area.bottom() && win.bottom() > area.y;
                 area.w > 0.0 && area.h > 0.0 && beside && level
             }
         };
-        // A link inside text counts by its own part shown, not its paragraph's.
-        let reachable = |&&(id, node): &&(Id, u32)| {
+        let reachable = |&(id, node): &(Id, u32)| {
             let n = node as usize;
-            let seen = clips[n].intersect(tree.nodes[n].rect);
-            layers[n] >= floor
-                && (seen.w > 0.0 && seen.h > 0.0 || panned(n))
-                && self.link_shown(id, node)
+            if layers[n] < floor || self.opacities[n] <= 0.0 {
+                return false;
+            }
+            let Some((seen, full)) = self.focus_rects(id, node) else {
+                return false;
+            };
+            let visible = seen.w > 0.0 && seen.h > 0.0;
+            if self.scrollers.is_empty() {
+                return visible;
+            }
+            self.reveal_plan(node, full, true, |_, _| {})
+                .is_some_and(|vertical| visible || vertical || panned(n, full))
         };
-        let all = || self.focusables.iter().filter(reachable).map(|&(id, _)| id);
-        let stops = || all().filter(|id| !self.tab_skipped.contains(id));
-        // From where the focus is, even on one Tab passes over, as after a click; around the
-        // ends, or from them without one.
-        let current = self.focus;
-        let other = |id: &Id| Some(*id) != current;
-        let next = match self.input.shift {
-            false => (all().skip_while(other).skip(1))
-                .find(|id| !self.tab_skipped.contains(id))
-                .or_else(|| stops().next()),
-            true => (all().take_while(other).filter(|id| !self.tab_skipped.contains(id)))
-                .last()
-                .or_else(|| stops().last()),
-        };
-        // None reachable, or Tab passes over them all.
-        if next.is_none() {
-            return;
-        }
+        // Use the focused stop as the origin, even if Tab would skip it after a click.
+        let split = self
+            .focusables
+            .iter()
+            .position(|stop| Some(stop.0) == self.focus && reachable(stop))
+            .map_or(0, |i| i + usize::from(!self.input.shift));
+        let (before, after) = self.focusables.split_at(split);
+        let eligible = |stop: &&(Id, u32)| !self.tab_skipped.contains(&stop.0) && reachable(stop);
+        let &(id, _) = if self.input.shift {
+            before.iter().rev().chain(after.iter().rev()).find(eligible)
+        } else {
+            after.iter().chain(before).find(eligible)
+        }?;
+        let next = Some(id);
         self.focus = next;
+        self.focus_via = match self.input.shift {
+            true => FocusVia::BackTab,
+            false => FocusVia::Tab,
+        };
         (self.focus_visible, self.tabbed, self.reveal_focus) = (true, next, true);
+        next
+    }
+
+    /// Plans a reveal from the layout actually drawn. Returns whether the visible target moves
+    /// vertically, or `None` if it cannot be revealed. Nothing scrolls until the plan is applied.
+    fn reveal_plan(
+        &self,
+        mut node: u32,
+        mut rect: Rect,
+        override_scroll: bool,
+        mut change: impl FnMut(Id, f32),
+    ) -> Option<bool> {
+        let nodes = &self.tree.nodes;
+        let mut vertical = false;
+        loop {
+            let child = &nodes[node as usize];
+            // Outer areas only need to reveal the portion that survives the inner clips.
+            rect = child.clip_rect(rect);
+            if rect.w <= 0.0 || rect.h <= 0.0 {
+                return None;
+            }
+            let parent = child.parent;
+            if parent == NONE || child.float.is_some() {
+                let visible = rect.intersect(nodes[0].rect);
+                return (visible.w > 0.0 && visible.h > 0.0).then_some(vertical);
+            }
+            node = parent;
+            rect = self.tree.child_to_parent(parent as usize, rect);
+            // A pinned child stays put when its parent scrolls.
+            if child.pin.is_some() {
+                continue;
+            }
+            let area = &nodes[parent as usize];
+            let eff_scale = self.scale * self.tree.transform_of(parent as usize).scale;
+            let own = self.scroll_nodes.get(parent as usize).copied().unwrap_or_else(|| {
+                let mut axes = [None; 2];
+                if let Some(&(id, _, horizontal)) = self.scrollers.first().filter(|s| s.1 == parent)
+                {
+                    axes[usize::from(horizontal)] = Some(id);
+                }
+                axes
+            });
+            let followed = self.followers.iter().filter(|f| f.1 == parent);
+            for id in own.into_iter().flatten().chain(followed.map(|f| super::across(f.0))) {
+                let Some(state) = self.scroll.get(&id) else {
+                    continue;
+                };
+                let drawn = if state.horizontal {
+                    area.scroll.0
+                } else {
+                    area.scroll.1
+                };
+                let offset =
+                    if !override_scroll && self.focus_offsets.iter().any(|&(area, _)| area == id) {
+                        state.offset
+                    } else {
+                        state.offset_to_reveal(area.content_in(area.rect), rect, drawn, eff_scale)
+                    };
+                let pixels = scroll_px(offset, eff_scale) - drawn;
+                if state.horizontal {
+                    rect.x -= pixels as f32 / eff_scale;
+                } else {
+                    rect.y -= pixels as f32 / eff_scale;
+                    vertical |= pixels != 0;
+                }
+                if offset != state.offset || (override_scroll && pixels != 0) {
+                    change(id, offset);
+                }
+            }
+        }
     }
 
     /// Up and Down: cycles through the topmost menu, starting at an end if focus is outside.
     pub(super) fn move_in_menu(&mut self) {
-        let step = (self.input.keys.iter()).fold(0i32, |step, key| match key {
+        let step = (self.input.widget_keys().iter()).fold(0i32, |step, key| match key {
             Key::Down => step + 1,
             Key::Up => step - 1,
             _ => step,
@@ -251,14 +377,16 @@ impl Context {
     }
 
     /// Scrolls enclosing scroll areas minimally to show the focused widget; laid out next pass.
-    pub(super) fn reveal_focused(&mut self) {
+    pub(super) fn reveal_focused(&mut self, override_scroll: bool) {
         let Some(focus) = self.focus else {
             return;
         };
-        // Menu items are not tab stops but arrows focus them.
+        // Menu items are not Tab stops but arrows focus them.
         let mut candidates = self.focusables.iter().chain(&self.menu_items);
         if let Some(&(_, node)) = candidates.find(|&&(id, _)| id == focus) {
-            self.reveal_link_or_node(focus, node);
+            if let Some((_, full)) = self.focus_rects(focus, node) {
+                self.reveal_rect(node, full, override_scroll);
+            }
         } else {
             // A row far from view is built only once it has the focus, as the next pass does.
             self.reveal_focus = self.settle;
@@ -270,56 +398,63 @@ impl Context {
     pub(super) fn reveal_widget(&mut self, id: Id) {
         let mut candidates = self.widgets.iter().chain(&self.focusables);
         if let Some(&(_, node)) = candidates.find(|&&(widget, _)| widget == id) {
-            self.reveal_link_or_node(id, node);
+            let full =
+                self.focus_rects(id, node).map_or(self.tree.nodes[node as usize].rect, |r| r.1);
+            self.reveal_rect(node, full, false);
         }
     }
 
-    /// Scrolls the scroll areas around `node` minimally to show `rect`, part of it.
-    pub(super) fn reveal_rect(&mut self, node: u32, mut rect: Rect) {
-        /// Margin to the scroll area edge.
-        const MARGIN: f32 = 8.0;
-        let mut parent = self.tree.nodes[node as usize].parent;
-        while parent != NONE {
-            let n = &self.tree.nodes[parent as usize];
-            // Down and across, for an area that scrolls both ways.
-            let own = self.scrollers.iter().filter(|s| s.1 == parent).map(|s| s.0);
-            let followed = self.followers.iter().filter(|f| f.1 == parent);
-            for id in own.chain(followed.map(|f| super::across(f.0))) {
-                let Some(state) = self.scroll.get_mut(&id) else {
-                    continue;
-                };
-                let p = n.style.padding;
-                let len = state.viewport;
-                let (start, item) = if state.horizontal {
-                    (n.rect.x + p.left, (rect.x, rect.w))
-                } else {
-                    (n.rect.y + p.top, (rect.y, rect.h))
-                };
-                // Past the end scrolls back; if too big, align the start.
-                let before = item.0 - (start + MARGIN);
-                let after = item.0 + item.1 - (start + len - MARGIN);
-                let delta = if before < 0.0 {
-                    before
-                } else if after > 0.0 {
-                    after.min(before)
-                } else {
-                    0.0
-                };
-                let max = (state.extent - len).max(0.0);
-                let offset = (state.offset + delta).clamp(0.0, max);
-                let moved = offset - state.offset;
-                if moved != 0.0 {
+    /// Scrolls the enclosing scroll areas on the widget's layer minimally to show `rect`, part of it.
+    pub(super) fn reveal_rect(&mut self, node: u32, rect: Rect, override_scroll: bool) {
+        if self.scrollers.is_empty() {
+            return;
+        }
+        let mut offsets = std::mem::take(&mut self.reveal_offsets);
+        if self
+            .reveal_plan(node, rect, override_scroll, |id, offset| {
+                offsets.push((id, offset))
+            })
+            .is_some()
+        {
+            for &(id, offset) in &offsets {
+                if override_scroll {
+                    if let Some(entry) = self.focus_offsets.iter_mut().find(|entry| entry.0 == id) {
+                        entry.1 = offset;
+                    } else {
+                        self.focus_offsets.push((id, offset));
+                    }
+                }
+                let state = self.scroll.get_mut(&id).unwrap();
+                if state.offset != offset {
                     state.offset = offset;
                     self.inertia.iter_mut().for_each(|i| i.stop(id));
                     self.relayout = true;
-                    if state.horizontal {
-                        rect.x -= moved;
-                    } else {
-                        rect.y -= moved;
-                    }
                 }
             }
-            parent = n.parent;
         }
+        offsets.clear();
+        self.reveal_offsets = offsets;
+    }
+}
+
+impl ScrollState {
+    fn offset_to_reveal(&self, view: Rect, rect: Rect, drawn: i32, scale: f32) -> f32 {
+        const MARGIN: f32 = 8.0;
+        let (start, at, length) = if self.horizontal {
+            (view.x, rect.x, rect.w)
+        } else {
+            (view.y, rect.y, rect.h)
+        };
+        // An app request may have updated the offset after this rectangle was laid out.
+        let at = at - (scroll_px(self.offset, scale) - drawn) as f32 / scale;
+        let before = at - (start + MARGIN);
+        let after = at + length - (start + self.viewport - MARGIN);
+        // Scroll minimally; align the start of a target too large for the view.
+        let delta = if before < 0.0 {
+            before
+        } else {
+            after.max(0.0).min(before)
+        };
+        (self.offset + delta).clamp(0.0, (self.extent - self.viewport).max(0.0))
     }
 }

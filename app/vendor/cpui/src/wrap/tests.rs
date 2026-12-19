@@ -98,6 +98,27 @@ fn too_long_unit_is_split_by_grapheme() {
 }
 
 #[test]
+fn a_split_unit_keeps_closing_punctuation_off_the_next_line() {
+    // A word too wide for its line splits before the mark, which stays with its last letter.
+    assert_eq!(lines("aaaaaaaa）", 80.0), ["aaaaaaa", "a）"]);
+    assert_eq!(lines("aaaaaaaa。", 80.0), ["aaaaaaa", "a。"]);
+    // Marks stacked together move back together.
+    assert_eq!(lines("aaaaaa）」", 60.0), ["aaaaa", "a）」"]);
+    // With no letter to move, the mark cannot stay: the split goes where it must.
+    assert_eq!(lines("a)", 5.0), ["a", ")"]);
+    // Tracked text splits the same way.
+    let text = "aaaaaa）」";
+    let mut out = Vec::new();
+    let mut breaks = Vec::new();
+    let mut emit = |range| {
+        out.push(&text[range]);
+        false
+    };
+    wrap_tracked(text, 0..text.len(), 60.0, &mut w, &mut breaks, &mut emit);
+    assert_eq!(out, ["aaaaa", "a）」"]);
+}
+
+#[test]
 fn graphemes_are_never_split() {
     let text = "👍🏽👍🏽👍🏽";
     let got = lines(text, 10.0);
@@ -114,6 +135,10 @@ fn truncate_keeps_whole_graphemes_and_drops_trailing_spaces() {
     assert_eq!(cut("ab cdef", 30.0), 2);
     assert_eq!(cut("中文字", 25.0), "中文".len());
     assert_eq!(cut("👍🏽x", 5.0), 0);
+    // The width can fit the first scalar of the emoji, but not its full grapheme.
+    let text = "AV👩‍💻X";
+    let end = fit_graphemes(text, 0..text.len(), 30.0, &mut w);
+    assert_eq!(&text[..end], "AV");
 }
 
 #[test]
@@ -131,6 +156,16 @@ fn leading_spaces_stay_with_the_first_word() {
     assert_eq!(lines("    hiya", 60.0), ["    hi", "ya"]);
     // Later breaks are at spaces.
     assert_eq!(lines("  ab cd", 50.0), ["  ab", "cd"]);
+
+    let text = "    hiya";
+    let mut out = Vec::new();
+    let mut breaks = Vec::new();
+    let mut emit = |range| {
+        out.push(&text[range]);
+        false
+    };
+    wrap_tracked(text, 0..text.len(), 30.0, &mut w, &mut breaks, &mut emit);
+    assert_eq!(out, ["    h", "iya"]);
 }
 
 #[test]

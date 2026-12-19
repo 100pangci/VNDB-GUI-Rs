@@ -46,6 +46,8 @@ pub struct Theme {
     pub accent_active: Color,
     /// Text on accent.
     pub accent_foreground: Color,
+    /// The switch thumb when off (white by default). On, it uses [`Theme::accent_foreground`].
+    pub switch_thumb_off: Color,
     /// Neutral buttons and badges.
     pub secondary: Color,
     /// Text on [`Theme::secondary`].
@@ -219,6 +221,7 @@ impl Theme {
             accent_hover: none,
             accent_active: none,
             accent_foreground: none,
+            switch_thumb_off: Color::hex(0xffffff),
             secondary: none,
             secondary_foreground: none,
             danger: none,
@@ -356,6 +359,7 @@ impl Theme {
             accent_hover: mix(self.accent_hover, to.accent_hover),
             accent_active: mix(self.accent_active, to.accent_active),
             accent_foreground: mix(self.accent_foreground, to.accent_foreground),
+            switch_thumb_off: mix(self.switch_thumb_off, to.switch_thumb_off),
             secondary: mix(self.secondary, to.secondary),
             secondary_foreground: mix(self.secondary_foreground, to.secondary_foreground),
             danger: mix(self.danger, to.danger),

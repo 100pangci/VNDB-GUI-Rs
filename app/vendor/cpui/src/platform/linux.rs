@@ -37,6 +37,12 @@ pub(crate) fn is_wayland(window: &winit::window::Window) -> bool {
     matches!(handle, Ok(RawWindowHandle::Wayland(_)))
 }
 
+/// Asks the compositor to raise the Wayland `window` on the strength of `token`, which the desktop
+/// gave the user's own action. Whether it asked: the compositor decides if it honors the token.
+pub(crate) fn activate(window: &winit::window::Window, token: &str) -> bool {
+    wayland::activate(window, token).is_some()
+}
+
 /// Makes `window`, created hidden, stay over `parent`: on Wayland as its parent toplevel, on X11
 /// as the window it is transient for, which the window manager keeps it above and minimizes it
 /// with.

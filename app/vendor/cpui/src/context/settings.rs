@@ -392,7 +392,8 @@ impl Context {
 
     /// Sets whether the window has the keyboard, which
     /// [`Ui::window_focused`](crate::Ui::window_focused) returns; `true` until set. A host sets
-    /// it when the window opens and whenever it gains or loses focus.
+    /// it when the window opens and whenever it gains or loses focus. A window in the back sees
+    /// no release, so losing focus drops the press and drag it may have gone on with.
     ///
     /// # Examples
     ///
@@ -404,6 +405,9 @@ impl Context {
     /// ```
     pub fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
+        if !focused {
+            self.cancel_pointer();
+        }
     }
 
     /// Returns the application's keymap. See [`Keymap`].
