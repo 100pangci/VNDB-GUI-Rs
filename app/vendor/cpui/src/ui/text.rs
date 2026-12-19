@@ -199,6 +199,23 @@ impl Element<'_, '_, Text> {
         self.with(|t| t.spec.line_height = Some(height))
     }
 
+    /// Sets extra spacing between text units in logical pixels at a text scale of 1.
+    /// Positive values open up the text. Negative values tighten it, limited to half the narrower
+    /// unit's advance at each gap. Spacing follows the window's text scale. It is not added at
+    /// either end of a line, and connected letters stay joined.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.heading("PROJECT STATUS").letter_spacing(1);
+    /// # });
+    /// ```
+    pub fn letter_spacing(self, spacing: impl Length) -> Self {
+        let spacing = spacing.px() * self.ui.ctx.theme.text_scale;
+        self.with(|text| text.spec.font = text.spec.font.letter_spacing(spacing))
+    }
+
     /// The text color.
     ///
     /// # Examples

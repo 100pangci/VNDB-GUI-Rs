@@ -15,6 +15,7 @@ mod collapsible;
 mod color_picker;
 mod combobox;
 mod container;
+mod description_list;
 pub(crate) mod drag;
 mod feedback;
 mod floating_panel;
@@ -64,6 +65,7 @@ pub use collapsible::Collapsible;
 pub use color_picker::ColorPicker;
 pub use combobox::Combobox;
 pub use container::Container;
+pub use description_list::{DescriptionItem, DescriptionList, DescriptionListUi};
 pub use drag::DropTarget;
 pub use feedback::{Alert, Badge, Empty, Kbd, Spinner, Tone};
 pub use floating_panel::FloatingPanel;
@@ -123,7 +125,7 @@ use crate::context::{Context, ThemeScope};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeyCode, KeySet, Shortcut};
-use crate::layout::{NONE, Place, Side};
+use crate::layout::{NONE, Place, float_room};
 use crate::motion::Motion;
 use crate::paint::Ink;
 use crate::style::{Align, Sizing, Style};
@@ -204,6 +206,22 @@ impl Size {
     }
 }
 
+/// Geometry and, when known, the widget it came from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OverlayPlace(Place, Option<Id>);
+
+impl From<Place> for OverlayPlace {
+    fn from(place: Place) -> Self {
+        Self(place, None)
+    }
+}
+
+impl Place {
+    pub(crate) fn following(self, widget: Id) -> OverlayPlace {
+        OverlayPlace(self, Some(widget))
+    }
+}
+
 /// Content and typography of a text node.
 #[derive(Debug, Clone)]
 pub(crate) struct TextSpec {
@@ -249,6 +267,8 @@ pub struct Ui<'a> {
     single_line: bool,
     /// In a disabled scope.
     disabled: bool,
+    /// The element being placed was disabled by an enclosing scope.
+    disabled_by_parent: bool,
     /// In a field with an error: controls show it in their frame.
     invalid: bool,
     text_color: Option<Color>,
@@ -271,8 +291,14 @@ pub struct Ui<'a> {
     /// In a menu: whether its items keep room for an icon, and whether one has had an icon.
     menu_icons: (bool, bool),
     pub(crate) in_modal: bool,
+    /// Inside a closing panel, including any layers declared by its content.
+    inert: bool,
+    /// The target nominated by a dialog body on its first build of an opening.
+    entry_target: Option<Option<Id>>,
     menu_bar: Option<menu_bar::BarScope>,
     menu: Option<menu::MenuScope>,
+    /// Accumulated scale factor of enclosing transformed containers (1 outside any).
+    subtree_scale: f32,
 }
 
 impl<'a> Ui<'a> {
@@ -284,6 +310,7 @@ impl<'a> Ui<'a> {
             counts: [0; KINDS],
             single_line: false,
             disabled: false,
+            disabled_by_parent: false,
             invalid: false,
             text_color: None,
             text_size: None,
@@ -297,9 +324,17 @@ impl<'a> Ui<'a> {
             avatars: None,
             menu_icons: (false, false),
             in_modal: false,
+            inert: false,
+            entry_target: None,
             menu_bar: None,
             menu: None,
+            subtree_scale: 1.0,
         }
+    }
+
+    /// Physical pixels per local logical pixel at this point in the tree.
+    pub(crate) fn effective_scale(&self) -> f32 {
+        self.ctx.scale * self.subtree_scale
     }
 
     /// Returns the current theme, scoped within [`Ui::with_theme`]. Read it before a setting chain,
@@ -566,6 +601,11 @@ impl<'a> Ui<'a> {
 
     /// Returns the pointer position in logical pixels.
     ///
+    /// Moving the pointer asks for a frame when the hovered widget changes, while a button is
+    /// held, and over a [`canvas`](Self::canvas) or [`custom_area`](Self::custom_area) that
+    /// [tracks the pointer](Canvas::track_pointer); a move inside one widget otherwise leaves
+    /// this position as it was.
+    ///
     /// # Examples
     ///
     /// ```
@@ -577,6 +617,87 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn pointer(&self) -> Option<(f32, f32)> {
         self.ctx.input.pointer
+    }
+
+    /// Starts or stops timing frames, keeping the last 120 of them for
+    /// [`frame_times`](Self::frame_times) and [`frame_trace`](Self::frame_trace). Off by default;
+    /// turning it off forgets the frames kept. The clock is read only while frames are timed, so
+    /// timing starts with the next frame: the one this is called in has already begun.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.profile_frames(true);
+    /// # });
+    /// ```
+    pub fn profile_frames(&mut self, on: bool) {
+        self.ctx.profile_frames(on);
+    }
+
+    /// The frames timed since [`profile_frames`](Self::profile_frames) turned it on, oldest
+    /// first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if let Some(time) = ui.frame_times().last() {
+    ///     let ms = time.total.as_secs_f64() * 1000.0;
+    ///     ui.text(format_args!("{ms:.1} ms"));
+    /// }
+    /// # });
+    /// ```
+    pub fn frame_times(&self) -> &[crate::FrameTiming] {
+        self.ctx.frame_times()
+    }
+
+    /// The frames timed since [`profile_frames`](Self::profile_frames) turned it on, as JSON for a
+    /// profiler: `{"frames":[{"input":0.012,"layout":0.345,"paint":0.210,"total":0.601}]}`, each
+    /// phase in milliseconds, oldest first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.profile_frames(true);
+    /// assert!(ui.frame_trace().starts_with("{\"frames\":["));
+    /// # });
+    /// ```
+    pub fn frame_trace(&self) -> String {
+        self.ctx.frame_trace()
+    }
+
+    /// Outlines the focused widget with its id, role and bounds, and keeps the focus changes for
+    /// [`focus_history`](Self::focus_history). Off by default. While it is on, the whole frame is
+    /// redrawn each time it is drawn, so that the outline leaves nothing behind.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.inspect_focus(true);
+    /// # });
+    /// ```
+    pub fn inspect_focus(&mut self, on: bool) {
+        self.ctx.inspect_focus(on);
+    }
+
+    /// The focus changes since [`inspect_focus`](Self::inspect_focus) turned it on, oldest first,
+    /// up to 32, each with the widget focused and what moved it there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let changes = ui.focus_history().to_vec();
+    /// for change in changes {
+    ///     ui.text(format_args!("{:?} {:?}", change.id, change.via));
+    /// }
+    /// # });
+    /// ```
+    pub fn focus_history(&self) -> &[crate::FocusChange] {
+        self.ctx.focus_history()
     }
 
     /// Makes the widget behind `response` handle touch drags instead of scrolling.
@@ -603,8 +724,9 @@ impl<'a> Ui<'a> {
 
     /// Focuses the widget of `response` (this or the previous frame) and scrolls it into view.
     ///
-    /// Takes effect this frame. Widgets that cannot take focus, such as disabled ones, ignore it.
-    /// A request outside an open modal waits until the widget is reachable.
+    /// Takes effect this frame. Widgets that cannot take focus ignore it, including disabled
+    /// buttons unless they explicitly [keep focus available](Element::focusable_when_disabled).
+    /// An otherwise valid request outside an open modal waits until the widget is reachable.
     ///
     /// # Examples
     ///
@@ -620,6 +742,37 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn focus(&mut self, response: &Response) {
         self.ctx.request_widget_focus(response.id);
+    }
+
+    /// Nominates the initial keyboard focus of the regular dialog being built.
+    ///
+    /// Call from [`Dialog::children`] or [`Dialog::children_with_viewport`] with a response from
+    /// that dialog. The last nomination is considered once per opening, including when reopened.
+    /// An unavailable, disabled, or out-of-dialog target is ignored, not retried later. Outside
+    /// the first build of an opening this does nothing. Use [`Self::focus`] to move focus later.
+    /// A higher modal takes precedence; an entry request does not wait behind it.
+    /// A successful explicit [`Self::focus`] request takes precedence.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.button("Review").clicked() {
+    ///     ui.open_dialog("review");
+    /// }
+    /// ui.dialog("review").title("Review changes").children(|ui| {
+    ///     let back = ui.button("Back").response();
+    ///     ui.focus_on_open(&back);
+    ///     ui.button("Continue");
+    /// });
+    /// # });
+    /// ```
+    pub fn focus_on_open(&mut self, response: &Response) {
+        if !self.inert
+            && let Some(target) = &mut self.entry_target
+        {
+            *target = Some(response.id);
+        }
     }
 
     /// Takes the keyboard focus from the widget that has it, for an app that reads the keys and
@@ -805,6 +958,10 @@ impl<'a> Ui<'a> {
 
     /// Sets the pointer shape. Call it every frame that needs it.
     ///
+    /// A shape that follows the pointer inside a widget needs a frame on every move, which a
+    /// [`canvas`](Self::canvas) or [`custom_area`](Self::custom_area) asks for with
+    /// [`track_pointer`](Canvas::track_pointer).
+    ///
     /// # Examples
     ///
     /// ```
@@ -987,6 +1144,30 @@ impl<'a> Ui<'a> {
         self.renderer.logical_size()
     }
 
+    /// Returns the combined [container scale](Container::scale) active for the current subtree.
+    ///
+    /// Gives window logical pixels per local logical pixel, excluding display scale and window
+    /// zoom, and resets to `1.0` inside overlays and popups. For custom widgets and canvases,
+    /// subtract a [`Response::rect`] origin from [`Ui::pointer`] and divide by this factor to get
+    /// local coordinates.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.row().scale(2.0).children(|ui| {
+    ///     let area = ui.canvas(100, 20).paint(|_| {});
+    ///     if let Some((x, _)) = ui.pointer() {
+    ///         let local_x = (x - area.rect().x) / ui.subtree_scale();
+    ///         # let _ = local_x;
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn subtree_scale(&self) -> f32 {
+        self.subtree_scale
+    }
+
     /// Returns the display's scale: physical pixels per logical pixel, as [`Frame::scale`] gives
     /// while drawing. During layout it tells the size in pixels to prepare an image at, such as
     /// a diagram rendered in the background. It changes when the window moves to another
@@ -1137,12 +1318,14 @@ impl<'a> Ui<'a> {
     /// not inherited.
     pub(crate) fn float_layer<R>(
         &mut self,
-        place: Place,
+        place: impl Into<OverlayPlace>,
         style: Style,
         interactive: bool,
         f: impl FnOnce(&mut Ui<'a>) -> R,
     ) -> (R, Id, u32) {
         let id = self.next_id(Kind::Overlay);
+        let OverlayPlace(place, widget) = place.into();
+        self.ctx.track_overlay_anchor(place, widget);
         let node = self.ctx.tree.open_float(style, place);
         self.ctx.elements.push(Content::Box);
         if interactive {
@@ -1155,6 +1338,7 @@ impl<'a> Ui<'a> {
             std::mem::take(&mut self.tabular_nums),
             std::mem::take(&mut self.font),
             std::mem::take(&mut self.single_line),
+            std::mem::replace(&mut self.subtree_scale, 1.0),
         );
         let result = self.nested(id, f);
         (
@@ -1164,27 +1348,32 @@ impl<'a> Ui<'a> {
             self.tabular_nums,
             self.font,
             self.single_line,
+            self.subtree_scale,
         ) = inherited;
         self.ctx.tree.close();
         (result, id, node)
     }
 
-    /// A floating panel with a scrolling body, at least `margin` from the window's top and bottom.
-    /// Padding goes inside the scroll area, whose clip would otherwise cut focus rings.
+    /// A floating panel with a scrolling body, at least `margin` from the window's edges and the
+    /// anchor, taking at most the room on the roomier side of its anchor. Padding goes inside the
+    /// scroll area, whose clip would otherwise cut focus rings.
     pub(crate) fn panel_layer<R>(
         &mut self,
-        place: Place,
+        place: impl Into<OverlayPlace>,
         style: Style,
         margin: f32,
         f: impl FnOnce(&mut Ui<'a>) -> R,
     ) -> (R, Id, u32) {
-        let (_, window) = self.renderer.logical_size();
+        let (width, height) = self.renderer.logical_size();
+        let place = place.into();
+        let window = Rect::new(0.0, 0.0, width, height);
+        let room = float_room(place.0, window);
         let border = style.border.map_or(0.0, |(width, _)| width);
         let body = Style::column()
             .w_fill()
             .gap(style.gap)
             .padding(style.padding)
-            .max_h((window - 2.0 * margin - 2.0 * border).max(0.0));
+            .max_h((room - 2.0 * margin - 2.0 * border).max(0.0));
         let panel = Style {
             gap: 0.0,
             padding: Default::default(),
@@ -1215,7 +1404,7 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn available_width(&mut self) -> f32 {
         let (id, node) = (self.parent, self.ctx.tree.current());
-        let window = self.renderer.logical_size().0;
+        let window = self.renderer.logical_size().0 / self.subtree_scale;
         if node == NONE {
             return window;
         }
@@ -1458,6 +1647,12 @@ impl<'a> Ui<'a> {
             ctx.focus_claimed = true;
             ctx.focus_visible = false;
         }
+        self.focus_state(id, keys)
+    }
+
+    /// The keyboard focus and ring without also taking focus from a pointer press.
+    fn focus_state(&mut self, id: Id, keys: KeySet) -> (bool, f32) {
+        let ctx = &mut *self.ctx;
         let focused = ctx.focus == Some(id);
         if focused {
             ctx.claim_keys(keys);
@@ -1551,8 +1746,18 @@ impl<'a> Ui<'a> {
         }
     }
 
-    fn activated(&self, focused: bool) -> bool {
-        focused && (self.ctx.input.keys.iter()).any(|k| matches!(k, Key::Space | Key::Enter))
+    fn activated(&mut self, focused: bool) -> bool {
+        let activated = focused
+            && self
+                .ctx
+                .input
+                .widget_keys()
+                .iter()
+                .any(|k| matches!(k, Key::Space | Key::Enter));
+        if activated {
+            self.ctx.keyboard_activation = self.ctx.focus;
+        }
+        activated
     }
 
     /// Moves among `len` (> 0) choices, applying keys in the order they arrived. The arrows stop
@@ -1568,7 +1773,7 @@ impl<'a> Ui<'a> {
     ) -> (Option<usize>, bool) {
         let on = |&i: &usize| !self.is_off(off, i);
         let mut changed = false;
-        for &key in &self.ctx.input.keys {
+        for &key in self.ctx.input.widget_keys() {
             let next = match key {
                 _ if ends.is_some_and(|(first, _)| key == first) => (0..len).find(on),
                 _ if ends.is_some_and(|(_, last)| key == last) => (0..len).rfind(on),
@@ -1622,7 +1827,9 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn key_pressed_on(&self, response: &Response, key: Key) -> bool {
-        response.focused && self.ctx.has_focus(response.id) && self.ctx.input.keys.contains(&key)
+        response.focused
+            && self.ctx.has_focus(response.id)
+            && self.ctx.input.widget_keys().contains(&key)
     }
 
     /// Whether the Back button of a mouse or a keyboard was pressed, for going back in a history.
@@ -1772,7 +1979,7 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn tooltip(&mut self, response: &Response, text: impl Display) {
         let text = self.push_text(text);
-        self.tooltip_range(response, text, None, Side::Bottom, Align::Start, None);
+        self.tooltip_range(response, text, None);
     }
 
     /// Shows the tooltip `text` as [`tooltip`](Ui::tooltip) does, on the side of the widget, with
@@ -1870,8 +2077,12 @@ impl<'a> Ui<'a> {
 
     /// Interaction from the previous frame's position and the input so far; disabled gets none.
     fn respond(&mut self, id: Id) -> Response {
+        self.respond_with_focus(id, !self.disabled)
+    }
+
+    fn respond_with_focus(&mut self, id: Id, focusable: bool) -> Response {
         let live = !self.disabled;
-        let focused = live && self.ctx.focus == Some(id);
+        let focused = focusable && self.ctx.focus == Some(id);
         if focused {
             self.ctx.focus_holders.push(id);
         }
@@ -1965,7 +2176,12 @@ impl<'a> Ui<'a> {
         let metrics = LineBox::new(&m, face.size, spec.line_height);
         // Minimum width: the widest unbreakable unit when wrapping, the ellipsis when truncating.
         let (content, min) = if wrap {
-            let (w, min) = ctx.labels.widths(face, s, || crate::wrap::measure(s, width));
+            let (w, min) = ctx.labels.widths(face, s, || {
+                crate::wrap::measure(
+                    s,
+                    crate::wrap::LabelMeasure::new(self.renderer.font_system(), face, s),
+                )
+            });
             (w.ceil(), Some(min.ceil()))
         } else {
             (

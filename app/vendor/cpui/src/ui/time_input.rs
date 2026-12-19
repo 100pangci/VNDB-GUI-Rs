@@ -382,7 +382,7 @@ impl Widget for TimeInput<'_> {
                 entry.first = None;
             }
             let next = |to: usize| (to + 1).min(segments.len() - 1);
-            for &key in &ui.ctx.input.keys {
+            for &key in ui.ctx.input.widget_keys() {
                 match key {
                     Key::Up | Key::Down => {
                         entry.step(segments[to], key == Key::Up, step, twelve);
@@ -406,7 +406,7 @@ impl Widget for TimeInput<'_> {
                 }
                 entry.first = None;
             }
-            for c in ui.ctx.input.text.chars() {
+            for c in ui.ctx.input.widget_text().chars() {
                 let segment = segments[to];
                 if segment == Segment::Period {
                     if let Some(afternoon) = afternoon_of(c, &locale) {

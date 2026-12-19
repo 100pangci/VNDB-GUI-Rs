@@ -171,7 +171,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Tabs<'_, V, T> {
             response.changed |= changed;
         }
         let mut closing = None;
-        if focused && closes && ui.ctx.input.keys.iter().any(|k| CLOSE_KEYS.contains(k)) {
+        if focused && closes && ui.ctx.input.widget_keys().iter().any(|k| CLOSE_KEYS.contains(k)) {
             closing = current;
         }
         // The tabs lie over one mark, which slides to the selected tab.
@@ -199,7 +199,8 @@ impl<V: PartialEq + Clone, T: Display> Widget for Tabs<'_, V, T> {
             ..view.rounded(if line { t.radius_sm } else { t.radius })
         };
         let view = ui.open(view, Content::Box);
-        ui.ctx.tree.nodes[view as usize].scroll = (scroll_px(state.offset, ui.ctx.scale), 0);
+        let scale = ui.effective_scale();
+        ui.ctx.tree.nodes[view as usize].scroll = (scroll_px(state.offset, scale), 0);
         ui.ctx.scrollers.push((strip, view, true));
         ui.pan(view);
         let mut chosen = None;
@@ -286,7 +287,7 @@ impl Ui<'_> {
         let Some(tab) = selected else {
             return;
         };
-        let (Some(bar), Some(rect)) = (self.ctx.full_rect_of(list), self.ctx.full_rect_of(tab))
+        let (Some(bar), Some(rect)) = (self.ctx.local_rect_of(list), self.ctx.local_rect_of(tab))
         else {
             // Not laid out yet: the next pass shows it.
             self.ctx.relayout = true;
@@ -315,7 +316,7 @@ pub(super) fn slide(
     pad: f32,
     inset: f32,
 ) -> Option<(f32, f32, f32)> {
-    let (outer, rect) = (ui.ctx.full_rect_of(list)?, ui.ctx.full_rect_of(item)?);
+    let (outer, rect) = (ui.ctx.local_rect_of(list)?, ui.ctx.local_rect_of(item)?);
     if rect.w <= 0.0 {
         return None;
     }

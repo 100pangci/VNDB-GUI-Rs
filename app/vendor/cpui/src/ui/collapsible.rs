@@ -205,7 +205,7 @@ impl<'a> Ui<'a> {
     pub(super) fn begin_reveal(&mut self, id: Id, turn: f32, body: Style) -> bool {
         let moving = turn < 1.0;
         if moving {
-            let full = self.ctx.full_rect_of(id).map_or(0.0, |r| r.h);
+            let full = self.ctx.local_rect_of(id).map_or(0.0, |r| r.h);
             let clip = Style::column().w_fill().h(full * turn).overflow_hidden();
             self.open(clip, Content::Box);
         }

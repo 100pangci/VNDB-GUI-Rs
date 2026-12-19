@@ -5,20 +5,53 @@ on:
     # 每天 03:17 UTC 检查一次，避开整点的高峰。
     - cron: "17 3 * * *"
   workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/update-cpui.yml'
+      - 'scripts/*cpui.sh'
+      - 'app/Cargo.lock'
+      - 'app/vendor/**'
 
 concurrency:
-  group: update-cpui
+  group: update-cpui-${{ github.event_name == 'pull_request' && github.ref || 'scheduled' }}
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  verify:
+    name: Verify CPUI update on ${{ matrix.os }}
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 验证自动更新的重放和回滚
+        if: runner.os == 'Linux'
+        run: bash scripts/test_update_cpui.sh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: 格式检查、静态检查与测试
+        run: |
+          cargo fmt --manifest-path app/Cargo.toml --check
+          cargo clippy --manifest-path app/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path app/Cargo.toml --locked
+
   update:
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    permissions:
+      contents: write
+      pull-requests: write
     name: Check and update vendored CPUI
     runs-on: ubuntu-latest
     steps:
@@ -36,19 +69,12 @@ jobs:
       - name: 检查新版本并重放补丁
         id: update
         run: |
-          set +e
-          bash scripts/update_cpui.sh --check
-          status=$?
-          set -e
-          if [ "$status" -eq 10 ]; then
-            bash scripts/update_cpui.sh
+          bash scripts/test_update_cpui.sh
+          bash scripts/update_cpui.sh
+          if [ -n "$(git status --porcelain -- app/vendor/cpui app/vendor/patches app/Cargo.lock)" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
-          elif [ "$status" -eq 0 ]; then
-            echo "CPUI 已是最新。"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
           else
-            echo "检查更新失败（退出码 $status）。" >&2
-            exit 1
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: 读取新版本号
@@ -57,17 +83,6 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' app/vendor/cpui/Cargo.toml | head -n1)
           echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: 格式检查与静态检查
-        if: steps.update.outputs.changed == 'true'
-        run: |
-          # 不带 --all：vendor/cpui 保持上游原样，避免无关的格式改动混进补丁。
-          cargo fmt --manifest-path app/Cargo.toml --check
-          cargo clippy --manifest-path app/Cargo.toml --all-targets -- -D warnings
-
-      - name: 运行测试
-        if: steps.update.outputs.changed == 'true'
-        run: cargo test --manifest-path app/Cargo.toml --locked
 
       - name: 创建或更新 PR
         if: steps.update.outputs.changed == 'true'
@@ -79,6 +94,7 @@ jobs:
           branch: update-cpui
           add-paths: |
             app/vendor/cpui
+            app/vendor/patches
             app/Cargo.lock
           delete-branch: true
           commit-message: "Update CPUI to ${{ steps.version.outputs.version }}"
@@ -87,15 +103,10 @@ jobs:
             自动更新内置的 CPUI 副本到 **${{ steps.version.outputs.version }}**。
 
             - 从 crates.io 下载新版本并替换 `app/vendor/cpui`
-            - 重放 `app/vendor/patches/` 下的补丁（右键菜单所需的选区/编辑命令接口）
+            - 重放并同步 `app/vendor/patches/` 的补丁基线（右键菜单所需的选区/编辑命令接口）
               - `cpui-text-edit.patch`：为 `TextInput` 增加外部编辑命令、选区读取接口，
                 以及 `Ui::selected_label_text` 用于可选中文字的复制
             - 重新生成 `app/Cargo.lock`，并已通过 fmt / clippy / test
 
             请审查补丁在新版本上的语义是否仍成立（尤其 `context.rs`、`ui.rs`
             与 `ui/text_input*` 附近的改动）后再合并。
-
-      - name: 上报失败原因
-        if: failure() && steps.update.outputs.changed != 'true'
-        run: |
-          echo "::error::CPUI 更新失败：大概率是补丁无法应用到新版本，需要人工更新 app/vendor/patches/ 后重试。日志见上一步。"

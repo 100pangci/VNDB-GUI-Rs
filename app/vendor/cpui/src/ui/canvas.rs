@@ -42,6 +42,7 @@ impl<'a> Ui<'a> {
             ime: false,
             radius: 0.0,
             passive: false,
+            track_pointer: false,
             decoration: false,
             role: None,
             label: None,
@@ -114,6 +115,8 @@ pub struct CustomArea {
     ime: bool,
     radius: f32,
     passive: bool,
+    /// Asks for a frame on every move of the pointer in it; see [`CustomArea::track_pointer`].
+    track_pointer: bool,
 }
 
 impl CustomArea {
@@ -129,6 +132,7 @@ impl CustomArea {
             ime: false,
             radius: 0.0,
             passive: false,
+            track_pointer: false,
         }
     }
 }
@@ -264,12 +268,38 @@ impl Element<'_, '_, CustomArea> {
         self.spec().passive = true;
         self
     }
+
+    /// Asks for a frame on every move of the pointer over the area, where normally a frame
+    /// follows only a change of the hovered widget, a drag or a touch. For anything drawn from
+    /// the pointer's position, such as a link that shows the hand cursor, a crosshair, or a
+    /// readout under the pointer, read with [`Ui::pointer`] and [`Ui::set_cursor`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{CursorIcon, Sizing};
+    /// # cpui::doctest::show(move |ui| {
+    /// let area = ui.custom_area(0, Sizing::FILL, 100).track_pointer().response();
+    /// if area.hovered() {
+    ///     let x = ui.pointer().map_or(0.0, |p| p.0 - area.rect().x);
+    ///     let link = (100.0..200.0).contains(&x);
+    ///     ui.set_cursor(if link { CursorIcon::Pointer } else { CursorIcon::Text });
+    /// }
+    /// # });
+    /// ```
+    pub fn track_pointer(mut self) -> Self {
+        self.spec().track_pointer = true;
+        self
+    }
 }
 
 impl Widget for CustomArea {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let id = ui.next_id(Kind::Custom);
         let mut response = ui.respond(id);
+        if self.track_pointer && response.hovered {
+            ui.ctx.pointer_tracked = true;
+        }
         if self.focusable {
             (response.focused, response.ring) = ui.take_focus(id, self.keys);
         }
@@ -287,7 +317,7 @@ impl Widget for CustomArea {
         }
         if self.ime && response.focused {
             // Until `Ui::set_ime_caret`, candidates open at the area.
-            let size = ui.ctx.full_rect_of(id).map_or((0.0, 0.0), |r| (r.w, r.h));
+            let size = ui.ctx.local_rect_of(id).map_or((0.0, 0.0), |r| (r.w, r.h));
             let caret = Rect::new(0.0, 0.0, size.0, size.1);
             ui.ctx.ime = Some(ImeTarget { id, node, caret });
         }
@@ -323,6 +353,8 @@ pub struct Canvas<'u, 'a> {
     ime: bool,
     radius: f32,
     passive: bool,
+    /// Asks for a frame on every move of the pointer in it; see [`Canvas::track_pointer`].
+    track_pointer: bool,
     /// Only shows something; see [`Canvas::decoration`].
     decoration: bool,
     /// How it is described to assistive technology; not at all unless one of these is set.
@@ -537,6 +569,29 @@ impl Canvas<'_, '_> {
         self
     }
 
+    /// Asks for a frame on every move of the pointer over the canvas, where normally a frame
+    /// follows only a change of the hovered widget, a drag or a touch. For anything drawn from
+    /// the pointer's position, such as a crosshair or a readout under the pointer, read with
+    /// [`Ui::pointer`] and [`Ui::set_cursor`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::CursorIcon;
+    /// # cpui::doctest::show(move |ui| {
+    /// let chart = ui.canvas(200, 100).track_pointer().paint(|_| {});
+    /// if chart.hovered() {
+    ///     let x = ui.pointer().map_or(0.0, |p| p.0);
+    ///     ui.set_cursor(CursorIcon::Crosshair);
+    ///     ui.text(format_args!("x = {x:.0}"));
+    /// }
+    /// # });
+    /// ```
+    pub fn track_pointer(mut self) -> Self {
+        self.track_pointer = true;
+        self
+    }
+
     /// Only shows something, as an icon does: in a widget that takes presses, such as a card
     /// clicked as a whole, they go to that widget, while it is still hovered for a tooltip.
     pub(super) fn decoration(mut self) -> Self {
@@ -572,10 +627,13 @@ impl Canvas<'_, '_> {
         let ui = self.ui;
         let id = ui.next_id(Kind::Canvas);
         let mut response = ui.respond(id);
+        if self.track_pointer && response.hovered {
+            ui.ctx.pointer_tracked = true;
+        }
         if self.focusable {
             (response.focused, response.ring) = ui.take_focus(id, self.keys);
         }
-        let size = ui.ctx.full_rect_of(id).map_or((0.0, 0.0), |r| (r.w, r.h));
+        let size = ui.ctx.local_rect_of(id).map_or((0.0, 0.0), |r| (r.w, r.h));
         let start = ui.ctx.cmds.len() as u32;
         let ctx = &mut *ui.ctx;
         let (cmds, strings, paths, replay_path, theme) = (
@@ -677,7 +735,7 @@ impl<'a> Ime<'a> {
     /// # });
     /// ```
     pub fn text(&self) -> &'a str {
-        &self.input.text
+        self.input.widget_text()
     }
 
     /// The user pasted with the keyboard this frame, whether or not the clipboard held text,
@@ -699,7 +757,7 @@ impl<'a> Ime<'a> {
     /// # });
     /// ```
     pub fn pasted(&self) -> bool {
-        self.input.shortcuts.iter().any(|shortcut| shortcut.pastes())
+        self.input.widget_pasted()
     }
 
     /// Text the input method is composing, not committed yet: draw it at the caret, usually

@@ -10,7 +10,7 @@ use super::{Context, exact_scale};
 use crate::element::{Cmd, Content};
 use crate::id::{FxHasher, Id};
 use crate::layout::NONE;
-use crate::paint::{pixels, round_half_up};
+use crate::paint::{boxed, pixels, round_half_up};
 
 /// Maximum number of base rects.
 const BASE_LIMIT: usize = 256;
@@ -89,13 +89,13 @@ impl Context {
             let empty = style.background.is_none_or(|c| c.a <= 0.0)
                 && style.gradient.is_none()
                 && style.border.is_none()
-                && style.outset() == 0.0
+                && !style.has_outset()
                 && self.opacities[i] >= 1.0;
             let plain = style.background.is_some_and(|c| c.a >= 1.0)
                 && style.gradient.is_none()
                 && style.radius.max() == 0.0
                 && style.border.is_none()
-                && style.outset() == 0.0
+                && !style.has_outset()
                 && self.opacities[i] >= 1.0;
             let parent_ok = node.parent == NONE || self.chain[node.parent as usize];
             let drawn = |r: Rect| match self.elements[i] {
@@ -126,9 +126,19 @@ impl Context {
                     && (non_base_overflow.is_some_and(over)
                         || self.non_base.iter().any(|&r| over(r)))
             };
-            let take = parent_ok && plain && i != 0 && !blocked();
+            let t = self.tree.transform_of(i);
+            let transformed = !t.is_identity();
+            let take = parent_ok && plain && !transformed && i != 0 && !blocked();
             let rounded_clip = style.clip && style.radius.max() > 0.0;
-            self.chain.push(parent_ok && !has_content && !rounded_clip && (empty || take));
+            let has_child_transform = node.child_transform != NONE;
+            self.chain.push(
+                parent_ok
+                    && !has_content
+                    && !rounded_clip
+                    && !has_child_transform
+                    && !transformed
+                    && (empty || take),
+            );
             self.based.push(take);
             if take
                 && visible_rect
@@ -160,9 +170,13 @@ impl Context {
             base_area = 0.0;
         }
 
-        // Faded or rounded-clipped content shows what is under it, so it covers nothing.
+        // Faded, transformed or rounded-clipped content cannot skip the background fill safely.
         let cover = (self.opaque.iter().map(|&i| i as usize))
-            .filter(|&i| self.opacities[i] >= 1.0 && !self.under_rounded_clip(i))
+            .filter(|&i| {
+                self.opacities[i] >= 1.0
+                    && self.tree.transform_of(i).is_identity()
+                    && !self.under_rounded_clip(i)
+            })
             .map(|i| self.tree.nodes[i].rect.intersect(self.clips[i]).intersect(window))
             .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)));
         match cover {
@@ -200,8 +214,16 @@ impl Context {
             });
         }
         let (w, h) = renderer.logical_size();
-        if renderer.is_invalidated() || self.painted_with != Some((self.theme, (w, h), self.scale))
+        // The focus inspector draws over the frame wherever it likes: redraw all of it while it is
+        // on, and once more when it is turned off, so that the outline leaves nothing behind.
+        let inspected = self.inspect || self.inspected;
+        if renderer.is_invalidated()
+            || self.painted_with != Some((self.theme, (w, h), self.scale))
+            || inspected
         {
+            if inspected {
+                renderer.damage_next_frame(Rect::new(0.0, 0.0, w, h));
+            }
             return w * h;
         }
         if let Some(moved) = self.moved_area(renderer) {
@@ -258,7 +280,7 @@ impl Context {
             && style.gradient.is_none()
             && style.radius.max() == 0.0
             && style.border.is_none()
-            && style.outset() == 0.0
+            && !style.has_outset()
             && self.opacities[start] >= 1.0;
         let (w, h) = renderer.logical_size();
         let clip = now.clip.intersect(Rect::new(0.0, 0.0, w, h));
@@ -267,6 +289,14 @@ impl Context {
             before.offset.1 - now.offset.1,
         );
         if !plain || !visible(clip) || by_px == (0, 0) || self.under_rounded_clip(start) {
+            return None;
+        }
+        if !self.tree.transforms.is_empty()
+            && (start..end).any(|i| {
+                !self.tree.transform_of(i).is_identity()
+                    || self.tree.nodes[i].child_transform != NONE
+            })
+        {
             return None;
         }
         // A custom area is not moved by whole pixels, so it moves exactly only at exact scales.
@@ -291,7 +321,7 @@ impl Context {
                     && node.style.gradient.is_none()
                     && node.style.radius.max() == 0.0
                     && node.style.border.is_none()
-                    && node.style.outset() == 0.0
+                    && !node.style.has_outset()
             };
             if (0..start).any(|k| covers(k) && !behind(k)) {
                 return None;
@@ -299,8 +329,9 @@ impl Context {
         }
         let area = |r: Rect| r.w * r.h;
         let shadowed: f32 = (start + 1..end)
-            .filter(|&i| self.tree.nodes[i].style.shadow.is_some())
-            .map(|i| area(self.reach(i, 0.0).intersect(clip)))
+            .filter_map(|i| {
+                self.shadow_ink(i).map(|r| area(r.intersect(self.clips[i]).intersect(clip)))
+            })
             .sum();
         if shadowed * SHADOW_COST < area(clip) {
             return None;
@@ -424,22 +455,50 @@ impl Context {
         }
     }
 
-    /// Where node `i` paints, within its clip: its rect or all its lines, its shadow and ring,
-    /// and `pad` pixels more.
-    fn reach(&self, i: usize, pad: f32) -> Rect {
+    /// The shadow's ink before clipping, in window coordinates at the scrolled position of its box.
+    fn shadow_ink(&self, i: usize) -> Option<Rect> {
         let node = &self.tree.nodes[i];
-        let mut out = node.style.outset() + pad;
+        let shadow = node.style.visible_shadow()?;
+        let t = self.tree.transform_of(i);
+        if !t.is_identity() {
+            let eff = self.scale * t.scale;
+            let rect = boxed(&node.style, node.rect, eff);
+            let caster = shadow.caster(rect)?;
+            let blur = shadow.blur + 2.0 / eff;
+            return Some(t.rect(caster.inset(-blur, -blur)));
+        }
+        let ((x, y), (dx, dy)) = self.tree.drawn[i];
+        let unscrolled = Rect::new(x, y, node.rect.w, node.rect.h);
+        let rect = boxed(&node.style, unscrolled, self.scale);
+        let caster = shadow.caster(rect)?;
+        // Allow for rounding the caster and the blur in physical pixels.
+        let blur = shadow.blur + 2.0 / self.scale;
+        let mut ink = caster.inset(-blur, -blur);
+        ink.x += dx as f32 / self.scale;
+        ink.y += dy as f32 / self.scale;
+        Some(ink)
+    }
+    /// Where node `i` paints, within its clip: its rect or all its lines, its shadow and ring,
+    /// and `pad` window logical pixels more.
+    pub(crate) fn reach(&self, i: usize, pad: f32) -> Rect {
+        let node = &self.tree.nodes[i];
+        let t = self.tree.transform_of(i);
+        let ring = node.style.ring.map_or(0.0, |(w, _)| w.max(0.0));
+        let local_pad = if t.scale < 1.0 { pad / t.scale } else { pad };
+        let mut out = ring + local_pad + self.elements[i].overflow();
         let mut r = node.rect;
         // Squeezed text still draws all lines: size by content.
         if let Content::Text { .. } | Content::Rich { .. } = self.elements[i] {
             (r.w, r.h) = (r.w.max(node.content.0), r.h.max(node.content.1));
         }
-        out += self.elements[i].overflow();
         // The focus ring of a link inside text reaches past it.
         if let Content::Rich { .. } = self.elements[i] {
             out += crate::style::FOCUS_RING + crate::rich::RING_GAP;
         }
-        let reach = Rect::new(r.x - out, r.y - out, r.w + 2.0 * out, r.h + 2.0 * out);
+        let mut reach = t.rect(r.inset(-out, -out));
+        if let Some(ink) = self.shadow_ink(i) {
+            reach = union(reach, ink);
+        }
         let reach = reach.intersect(self.clips[i]);
         if visible(reach) {
             reach
@@ -484,8 +543,8 @@ impl Context {
                 hash_color(Some(color), &mut h);
             }
         }
-        if let Some(s) = style.shadow {
-            (s.blur.to_bits(), s.offset.to_bits()).hash(&mut h);
+        if let Some(s) = style.visible_shadow() {
+            [s.blur, s.offset.0, s.offset.1, s.spread].map(f32::to_bits).hash(&mut h);
             hash_color(Some(s.color), &mut h);
         }
         self.opacities[i].to_bits().hash(&mut h);
@@ -518,8 +577,14 @@ impl Context {
                 }
                 hash_color(Some(*color), &mut h);
             }
-            Content::Switch { on, hover, press } => {
+            Content::Switch {
+                on,
+                hover,
+                press,
+                thumb,
+            } => {
                 (6u8, on.to_bits(), hover.to_bits(), press.to_bits()).hash(&mut h);
+                hash_color(Some(*thumb), &mut h);
             }
             Content::Input {
                 text: t,
@@ -533,10 +598,11 @@ impl Context {
                 advance,
                 placeholder,
                 focused,
+                caret,
                 size,
                 mono,
             } => {
-                (2u8, mono).hash(&mut h);
+                (2u8, mono, caret).hash(&mut h);
                 (
                     text(t),
                     preedit.clone(),
@@ -610,10 +676,17 @@ impl Context {
                 revision.is_some().hash(&mut h);
             }
         }
+        let t = self.tree.transform_of(i);
+        if !t.is_identity() {
+            t.scale.to_bits().hash(&mut h);
+        }
         let look = h.finish();
         let drawn = self.tree.drawn[i];
         for v in [ink.x, ink.y, ink.w, ink.h, drawn.0.0, drawn.0.1] {
             v.to_bits().hash(&mut h);
+        }
+        if !t.is_identity() {
+            [t.x, t.y].map(f32::to_bits).hash(&mut h);
         }
         drawn.1.hash(&mut h);
         Paint {
@@ -720,4 +793,7 @@ fn hash_cmd(cmd: &Cmd, strings: &str, h: &mut FxHasher) {
 fn hash_font(font: Font, h: &mut impl Hasher) {
     let style = (font.weight, font.italic, font.tabular_nums);
     (font.kind, font.size.to_bits(), style).hash(h);
+    if font.letter_spacing != 0.0 {
+        font.letter_spacing.to_bits().hash(h);
+    }
 }

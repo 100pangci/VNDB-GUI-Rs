@@ -4,17 +4,17 @@ use cpui_render::{Color, FontKind, FontWeight};
 
 use super::scroll::{ScrollSetup, Scrollbar};
 use super::text::InheritedFont;
-use super::{Kind, Response, Ui};
+use super::{Kind, OverlayPlace, Response, Ui};
 use crate::element::Content;
-use crate::layout::Place;
-use crate::style::{Align, Edges, Gradient, Length, Look, Sizing, Style};
+use crate::layout::{MAX_SCALE, MIN_SCALE, Place, Transform, sanitize_scale, sanitize_translate};
+use crate::style::{Align, BoxShadow, Edges, Gradient, Length, Look, Sizing, Style};
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy)]
 enum Mode {
     Plain,
     Scroll,
-    Overlay(Place),
+    Overlay(OverlayPlace),
 }
 
 /// A container being declared: chain style methods, then call [`children`](Container::children).
@@ -51,6 +51,9 @@ pub struct Container<'u, 'a> {
     both_axes: bool,
     setup: ScrollSetup,
     drag_window: bool,
+    /// 2D scale and translation applied to the container's children.
+    child_scale: f32,
+    child_translate: (f32, f32),
     placed: bool,
 }
 
@@ -112,6 +115,8 @@ impl<'u, 'a> Container<'u, 'a> {
             both_axes: false,
             setup: ScrollSetup::default(),
             drag_window: false,
+            child_scale: 1.0,
+            child_translate: (0.0, 0.0),
             placed: false,
         }
     }
@@ -197,6 +202,7 @@ impl<'u, 'a> Container<'u, 'a> {
         border_solid() => ".border(1, cpui::Color::hex(0xe4e4e7)).border_dashed().border_solid()";
         overflow_hidden() => ".w(80).overflow_hidden()";
         shadow(blur: impl Length, offset: impl Length, color: Color) => ".shadow(12, 2, cpui::Color::hex(0x000000).alpha(0.1))";
+        box_shadow(shadow: BoxShadow) => ".box_shadow(cpui::BoxShadow::new(8, cpui::Color::hex(0x000000).alpha(0.1)).offset(4, 2))";
         ring(width: impl Length, color: Color) => ".ring(3, cpui::Color::hex(0x2563eb).alpha(0.3))";
         opacity(opacity: f32) => ".opacity(0.5)";
     }
@@ -969,6 +975,74 @@ impl<'u, 'a> Container<'u, 'a> {
         self
     }
 
+    /// Scales the container's children and their subtrees by `factor`.
+    ///
+    /// Scaling pivots around the container's content top-left corner, for zoomable views such as
+    /// node graphs, diagrams or previews. The container's own box (size, padding, background,
+    /// border, radius, shadow and clip) stays in its parent's coordinate space; its children are
+    /// laid out at unscaled sizes and drawn, hit-tested, focused and described to assistive
+    /// technology at the scaled coordinates. A content-sized container fits the scaled bounds of
+    /// its children; a fixed or filling one gives its children `1 / factor` as much local room.
+    /// Pair with [`translate`](Container::translate) to pan and
+    /// [`overflow_hidden`](Container::overflow_hidden) to clip to a viewport.
+    ///
+    /// `factor` is clamped to `0.05..=16.0` (and composed nested scales stay within that range);
+    /// non-positive or non-finite values fall back to `1.0`. Text keeps its unscaled layout
+    /// advances and is rasterized crisply at the scaled size. Popups, menus, tooltips, selects,
+    /// comboboxes and overlays declared inside open in unscaled window coordinates, anchored to
+    /// the widget's transformed bounds. [`Ui::pointer`] and [`Response::rect`] report window
+    /// logical coordinates; divide their difference by [`Ui::subtree_scale`] to recover local
+    /// coordinates. A scroll area or an overlay ignores this method; place a scaled container
+    /// inside one, or a scroll area inside a scaled container, instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let zoom = 0.75_f32;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.stack().fill().overflow_hidden().scale(zoom).children(|ui| {
+    ///     ui.card().absolute().left(40).top(40).w(200).children(|ui| {
+    ///         ui.heading("Node A");
+    ///         ui.button("Run");
+    ///     });
+    /// });
+    /// # });
+    /// ```
+    pub fn scale(mut self, factor: f32) -> Self {
+        self.child_scale = sanitize_scale(factor);
+        self
+    }
+
+    /// Shifts the container's children and their subtrees by `(x, y)` logical pixels.
+    ///
+    /// The shift applies in the container's own coordinate space after
+    /// [`scale`](Container::scale): a child point `(lx, ly)` maps to
+    /// `(content_x + x + lx * scale, content_y + y + ly * scale)`. The container's own size does
+    /// not change. Non-finite values count as `0`. A scroll area or an overlay ignores it; place a
+    /// translated container inside one instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let (zoom, pan) = (1.25_f32, (80.0_f32, -40.0_f32));
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.stack()
+    ///     .fill()
+    ///     .overflow_hidden()
+    ///     .scale(zoom)
+    ///     .translate(pan.0, pan.1)
+    ///     .children(|ui| {
+    ///         ui.card().absolute().left(20).top(20).w(180).children(|ui| {
+    ///             ui.text("Panned and zoomed");
+    ///         });
+    ///     });
+    /// # });
+    /// ```
+    pub fn translate(mut self, x: impl Length, y: impl Length) -> Self {
+        self.child_translate = (sanitize_translate(x.px()), sanitize_translate(y.px()));
+        self
+    }
+
     /// Applies `f` when `condition` is true.
     ///
     /// # Examples
@@ -1138,12 +1212,25 @@ impl<'u, 'a> Container<'u, 'a> {
                 let disabled = ui.disabled;
                 let mut response = ui.respond(id);
                 let node = ui.open(self.style, Content::Box);
+                let outer_scale = ui.subtree_scale;
+                let total_scale = (outer_scale * self.child_scale).clamp(MIN_SCALE, MAX_SCALE);
+                let local_scale = total_scale / outer_scale;
+                let transform = Transform {
+                    scale: local_scale,
+                    x: self.child_translate.0,
+                    y: self.child_translate.1,
+                };
+                if !transform.is_identity() {
+                    ui.ctx.tree.set_child_transform(node, transform);
+                    ui.subtree_scale = total_scale;
+                }
                 let (widgets, focusables) = (ui.ctx.widgets.len(), ui.ctx.focusables.len());
                 let interactive = respond || states || self.drag_window;
                 if interactive && !disabled {
                     ui.ctx.widgets.push((id, node));
                 }
                 let result = ui.nested(id, f);
+                ui.subtree_scale = outer_scale;
                 ui.ctx.tree.close();
                 if self.drag_window && !disabled {
                     let ctx = &mut *ui.ctx;
@@ -1427,6 +1514,7 @@ impl<'a> Ui<'a> {
 
     /// A floating layer positioned by `place`. It takes no space, is not clipped by its container,
     /// stays inside the window, and its widgets get the pointer first.
+    /// Use [`Self::overlay_for`] when the placement should track a particular widget.
     ///
     /// # Examples
     ///
@@ -1455,6 +1543,30 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn overlay(&mut self, place: Place) -> Container<'_, 'a> {
-        Container::new(self, Style::column(), Mode::Overlay(place))
+        Container::new(self, Style::column(), Mode::Overlay(place.into()))
+    }
+
+    /// Declares a floating container that follows `anchor`. `place` still sets its geometry:
+    /// derive it from `anchor.rect()` in `App::ui`, even if the rectangle needs to be adjusted.
+    /// If the widget moves or changes size during layout, the overlay is rebuilt in that frame.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Place;
+    /// # cpui::doctest::show(move |ui| {
+    /// let help = ui.button("Help").response();
+    /// let place = Place::Below(help.rect().inset(2.0, 0.0));
+    /// ui.overlay_for(&help, place).p(8).bg_surface().children(|ui| {
+    ///     ui.text("Use F1 for more help");
+    /// });
+    /// # });
+    /// ```
+    pub fn overlay_for(&mut self, anchor: &Response, place: Place) -> Container<'_, 'a> {
+        Container::new(
+            self,
+            Style::column(),
+            Mode::Overlay(place.following(anchor.id)),
+        )
     }
 }

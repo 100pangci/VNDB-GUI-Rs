@@ -218,8 +218,7 @@ pub(super) struct View {
     pub(super) lifted: bool,
     /// When a trackpad gesture last ended, where the platform tells.
     wheel_ended: Option<Instant>,
-    /// Zero size because minimized (Windows, which sends no `WindowEvent::Occluded`). Neither draw
-    /// nor lay out then, or scroll positions would change.
+    /// Whether the window is minimized. Keep the layout and scroll positions until it returns.
     minimized: bool,
     /// The scale changed and no frame was drawn since.
     rescaled: bool,
@@ -557,14 +556,17 @@ impl View {
         app: &mut A,
         shared: &Shared,
         parent_shown: bool,
+        app_frame: bool,
     ) -> Option<FrameOutput> {
         let trace = shared.trace;
         let startup = trace && !self.shown && self.key == Window::MAIN;
+        let View { ctx, surface, .. } = self;
+        let surface = surface.as_mut()?;
+        #[cfg(windows)]
+        surface.native.clock.clear_frame();
         if self.minimized || !self.visible {
             return None;
         }
-        let View { ctx, surface, .. } = self;
-        let surface = surface.as_mut()?;
         if startup {
             shared.mark("first frame started");
         }
@@ -574,7 +576,7 @@ impl View {
         let tapped = self.lifted && ctx.input.pressed && !ctx.input.cancel;
         let zoom_before = ctx.zoom();
         ctx.native = Some(Arc::clone(&surface.window));
-        let mut output = ctx.draw(&mut surface.renderer, app);
+        let mut output = ctx.draw(&mut surface.renderer, app, app_frame);
         ctx.native = None;
         let zoom_after = ctx.zoom();
         #[cfg(target_arch = "wasm32")]
@@ -651,7 +653,7 @@ impl View {
             window.set_maximized(maximized);
         }
         if output.focus_window {
-            platform::focus_window(&window);
+            platform::focus_window(&window, None);
         }
         if let Some(wanted) = output.attention
             && let Some(attention) = self.attention.ask(wanted)
@@ -763,7 +765,7 @@ impl View {
         let parent = self.parent.as_ref().and_then(|(_, parent)| parent.upgrade());
         platform::show_window(window, self.options.focused, parent.as_deref());
         if std::mem::take(&mut self.focus_on_show) {
-            platform::focus_window(window);
+            platform::focus_window(window, None);
         }
         (self.shown, self.held) = (true, false);
     }
@@ -798,9 +800,8 @@ impl View {
     pub(super) fn hide(&mut self) {
         self.visible = false;
         (self.held, self.focus_on_show) = (false, false);
-        // Shown again where the pointer then is.
+        // Shown again where the pointer then is, with no press carried over.
         self.ctx.input.pointer = None;
-        self.ctx.input.down = false;
         self.edge = None;
         self.ctx.set_window_focused(false);
         let Some(surface) = &mut self.surface else {
@@ -835,9 +836,18 @@ impl View {
     /// Follows a new size or scale of the window.
     fn resized(&mut self) {
         // Keep the layout while minimized.
-        let size = self.window().map(|window| window.inner_size());
-        self.minimized = size.is_some_and(|size| size.width == 0 || size.height == 0);
+        self.minimized = self.window().is_some_and(|window| {
+            let size = window.inner_size();
+            size.width == 0
+                || size.height == 0
+                || (cfg!(windows) && window.is_minimized() == Some(true))
+        });
         if self.minimized {
+            #[cfg(windows)]
+            if let Some(surface) = &mut self.surface {
+                // A posted app wake reaches the loop even when Windows does not paint the window.
+                surface.native.set_animating(false);
+            }
             return;
         }
         if let Some(surface) = &mut self.surface {
@@ -985,8 +995,12 @@ impl View {
                     LogicalPosition::new(area.x, area.y),
                     LogicalSize::new(area.w, area.h),
                 );
+                platform::place_ime_composition(&window, area);
                 self.ime_area = sent;
             }
+            // Place the composition window on every frame that the IME is active: a keyboard
+            // layout switch does not change `ime_area`, so the cache above would skip it.
+            platform::place_ime_composition(&window, area);
         }
     }
 
@@ -1159,16 +1173,16 @@ impl View {
                     return;
                 }
                 self.ctx.input.pointer = Some((p.x, p.y));
+                self.ctx.pointer_outside = false;
                 // A mouse moved after a touch hovers again.
                 let was_touch = std::mem::take(&mut self.ctx.input.touch);
-                // Pointer motion redraws only on hover change or drag.
-                if was_touch || self.ctx.hover_changed() || self.ctx.input.down {
+                if was_touch || self.ctx.pointer_moved() {
                     self.redraw();
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.track_edge(None);
-                self.ctx.input.pointer = None;
+                self.ctx.pointer_left();
                 if self.ctx.hover_changed() || self.ctx.is_dragging() {
                     self.redraw();
                 }
@@ -1365,6 +1379,7 @@ impl View {
                 // Screens may have changed unannounced, as on Wayland, while it was in the back.
                 self.ctx.monitors.take();
                 if focused != self.ctx.window_focused {
+                    // Losing it drops a press or drag the window may never see the end of.
                     self.ctx.set_window_focused(focused);
                     self.redraw();
                 }
@@ -1515,13 +1530,9 @@ impl View {
                 }
             }
         }
+        let mut timer_due = self.wake.take_if(|time| now >= *time).is_some();
         if let Some(time) = self.wake {
-            if now >= time {
-                self.wake = None;
-                self.redraw();
-            } else {
-                at(time);
-            }
+            at(time);
         }
         // A browser draws a requested redraw with its next frame, in step with the display; a
         // timer there would only add its wait to the frame's.
@@ -1538,10 +1549,18 @@ impl View {
                 .and_then(|m| m.refresh_rate_millihertz());
             let next = self.last_frame + frame_interval(rate);
             if now >= next {
-                self.redraw();
+                timer_due = true;
             } else {
                 at(next);
             }
+        }
+        if timer_due {
+            #[cfg(windows)]
+            if let Some(surface) = &self.surface {
+                surface.native.clock.request_frame(&surface.window);
+            }
+            #[cfg(not(windows))]
+            self.redraw();
         }
         wake
     }

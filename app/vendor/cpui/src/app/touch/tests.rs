@@ -50,9 +50,11 @@ fn holding_still_becomes_a_secondary_press() {
     let (mut touch, mut ctx, now) = setup();
     touch.start(1, (50.0, 50.0), now, &mut ctx);
     assert_eq!(touch.poll(now, &mut ctx), (false, Some(now + TAP_TIME)));
-    // Resting, the widget under the finger looks pressed first.
-    let rested = touch.poll(now + TAP_TIME, &mut ctx);
-    assert_eq!(rested, (true, Some(now + LONG_PRESS)));
+    // Without a control under the finger, there is nothing to draw as pressed.
+    assert_eq!(
+        touch.poll(now + TAP_TIME, &mut ctx),
+        (false, Some(now + LONG_PRESS))
+    );
     let (fired, wake) = touch.poll(now + LONG_PRESS, &mut ctx);
     assert_eq!((fired, wake), (true, None));
     assert!(!ctx.input.pressed && ctx.input.secondary && ctx.input.cancel);
@@ -356,6 +358,31 @@ fn a_widget_looks_pressed_while_a_finger_rests_on_it_and_after_a_tap() {
     assert_eq!((d.app.clicks, d.app.pressed), (1, true));
     d.wait(100);
     assert!(!d.app.pressed);
+}
+
+#[test]
+fn a_tap_cannot_switch_controls_before_lift() {
+    let mut d = TouchDriver::new();
+    let button = d.app.button_rect;
+    let x = center(button).0;
+    let (inside, outside) = ((x, button.y + 2.0), (x, button.y - 2.0));
+    for (start, end) in [(outside, inside), (inside, outside)] {
+        d.start(1, start);
+        d.end(1, end);
+        assert_eq!(d.app.clicks, 0, "a tap must not cross the control boundary");
+
+        d.start(1, start);
+        d.move_to(1, end);
+        d.touch.poll(d.now + LONG_PRESS, &mut d.ctx);
+        assert!(!d.ctx.input.secondary);
+        assert!(d.ctx.touched.is_none());
+        d.end(1, end);
+    }
+
+    // Movement entirely within a control is still a tap.
+    d.start(1, inside);
+    d.end(1, (x + 4.0, inside.1));
+    assert_eq!(d.app.clicks, 1);
 }
 
 #[test]

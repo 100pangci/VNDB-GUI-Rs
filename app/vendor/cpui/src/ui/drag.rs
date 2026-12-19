@@ -24,6 +24,9 @@ pub(crate) struct PendingDrag {
 /// A drag in progress, carrying the value of its source.
 pub(crate) struct ActiveDrag {
     pub(crate) source: Id,
+    /// The source's rect when the drag started: the scroll area it is in still scrolls once the
+    /// pointer has left it, as when an item is carried past the end of its list.
+    pub(crate) origin: cpui_render::Rect,
     pub(crate) payload: Box<dyn Any>,
     /// Released this frame; targets have this frame to take the payload.
     pub(crate) dropped: bool,
@@ -259,6 +262,7 @@ impl<'a> Ui<'a> {
         ctx.menus.clear();
         ctx.drag = Some(ActiveDrag {
             source: id,
+            origin: response.rect(),
             payload: Box::new(payload()),
             dropped: false,
             outside,

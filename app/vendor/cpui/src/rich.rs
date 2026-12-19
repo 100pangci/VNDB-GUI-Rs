@@ -111,6 +111,8 @@ pub(crate) struct Piece {
     pub(crate) rtl: bool,
     /// Room drawn left and right of the text: a run's padding where it starts or ends here.
     pub(crate) pads: (f32, f32),
+    /// Whether it was shaped together with its neighbours, and so has to be drawn with them.
+    pub(crate) grouped: bool,
 }
 
 impl Piece {
@@ -153,29 +155,62 @@ impl Measure for RunWidths<'_> {
     fn width(&mut self, text: &str, range: Range<usize>) -> f32 {
         let (a, b) = (self.base + range.start as u32, self.base + range.end as u32);
         let first = self.runs.partition_point(|r| r.text.1 <= a);
+        let last = self.runs.partition_point(|r| r.text.0 < b);
         let digit = match text[range].contains('\t') {
             true => self.fonts.measure(self.font, "0"),
             false => 0.0,
         };
+        // A run the range cuts, one with padding, or one starting with a tab is measured on its
+        // own; neighbours of one font that a letter joins across are measured as one line, as
+        // [`Line::lay_out`] places and draws them.
+        let tab = |at: u32| text.as_bytes().get((at - self.base) as usize) == Some(&b'\t');
+        let whole = |i: usize| {
+            let run = &self.runs[i];
+            run.look.pad == 0.0 && !tab(run.text.0) && run.text.0 >= a && run.text.1 <= b
+        };
         let mut w = 0.0;
-        for run in self.runs[first..].iter().take_while(|r| r.text.0 < b) {
-            let (lo, hi) = (a.max(run.text.0), b.min(run.text.1));
-            if lo >= hi {
+        let mut i = first;
+        while i < last {
+            let run = &self.runs[i];
+            let mut end = i + 1;
+            if whole(i) {
+                while end < last {
+                    let prev = &self.runs[end - 1];
+                    let next = &self.runs[end];
+                    let joins = whole(end)
+                        && next.look.font == run.look.font
+                        && next.text.0 == prev.text.1
+                        && joined(text, prev.text.1 - self.base);
+                    if !joins {
+                        break;
+                    }
+                    end += 1;
+                }
+            }
+            if end - i > 1 {
+                let lo = (run.text.0 - self.base) as usize;
+                let hi = (self.runs[end - 1].text.1 - self.base) as usize;
+                w += self.fonts.measure(run.look.font, &text[lo..hi]);
+                i = end;
                 continue;
             }
-            if lo == run.text.0 {
-                w += run.look.pad;
-            }
-            let piece = (lo - self.base) as usize..(hi - self.base) as usize;
-            for (i, between) in text[piece].split('\t').enumerate() {
-                if i > 0 {
-                    w = tab_stop(w, digit);
+            let (lo, hi) = (a.max(run.text.0), b.min(run.text.1));
+            if lo < hi {
+                if lo == run.text.0 {
+                    w += run.look.pad;
                 }
-                w += self.fonts.measure(run.look.font, between);
+                let piece = (lo - self.base) as usize..(hi - self.base) as usize;
+                for (j, between) in text[piece].split('\t').enumerate() {
+                    if j > 0 {
+                        w = tab_stop(w, digit);
+                    }
+                    w += self.fonts.measure(run.look.font, between);
+                }
+                if hi == run.text.1 {
+                    w += run.look.pad;
+                }
             }
-            if hi == run.text.1 {
-                w += run.look.pad;
-            }
+            i += 1;
         }
         w
     }
@@ -185,6 +220,19 @@ impl Measure for RunWidths<'_> {
         let i = self.runs.partition_point(|r| r.text.1 <= at);
         (self.runs.get(i)).is_some_and(|r| r.kind == RunKind::Tag && r.text.0 < at)
     }
+}
+
+/// Whether the characters meeting at byte `at` of `text` are shaped as one, so that a letter
+/// takes the form its neighbours give it. Only letters join, and none of them is ASCII, so a
+/// seam of ASCII on either side is laid out, measured and drawn run by run as any other.
+fn joined(text: &str, at: u32) -> bool {
+    let (Some(before), Some(after)) = (
+        text[..at as usize].chars().next_back(),
+        text[at as usize..].chars().next(),
+    ) else {
+        return false;
+    };
+    !before.is_ascii() && !after.is_ascii()
 }
 
 /// Whether `text` has a character that runs right to left, or starts text that does.
@@ -259,36 +307,128 @@ impl Line<'_> {
         for &(lo, hi, rtl) in order.iter() {
             let first = self.runs.partition_point(|r| r.text.1 <= lo);
             let last = self.runs.partition_point(|r| r.text.0 < hi);
-            let mut place = |i: usize| {
+            let count = last - first;
+            // The runs of this visual run, left to right, without collecting them.
+            let nth = |k: usize| if rtl { last - 1 - k } else { first + k };
+            // A run this visual run cuts, one with padding, or one starting with a tab is placed
+            // on its own; neighbours that share a font are shaped together where a letter joins
+            // across the seam, so a word split by a style change keeps its joined forms.
+            let keeps = |i: usize| {
                 let run = &self.runs[i];
-                let (from, to) = (lo.max(run.text.0), hi.min(run.text.1));
-                if from >= to {
-                    return;
-                }
-                let pad = run.look.pad;
-                let (starts, ends) = (from == run.text.0, to == run.text.1);
-                let (left, right) = if rtl { (ends, starts) } else { (starts, ends) };
-                let pads = (if left { pad } else { 0.0 }, if right { pad } else { 0.0 });
-                let s = &self.strings[from as usize..to as usize];
-                let w = match tab(from) {
-                    true => tab_stop(x + pads.0, digit) - (x + pads.0),
-                    false => self.fonts.measure(run.look.font, s),
-                };
-                pieces.push(Piece {
-                    text: (from, to),
-                    run: self.first_run + i as u32,
-                    row,
-                    x: x + pads.0,
-                    w,
-                    rtl,
-                    pads,
-                });
-                x += pads.0 + w + pads.1;
+                run.look.pad == 0.0 && !tab(run.text.0) && run.text.0 >= lo && run.text.1 <= hi
             };
-            if rtl {
-                (first..last).rev().for_each(&mut place);
-            } else {
-                (first..last).for_each(&mut place);
+            let mut at = 0;
+            while at < count {
+                let mut end = at + 1;
+                if keeps(nth(at)) {
+                    let font = self.runs[nth(at)].look.font;
+                    while end < count {
+                        let prev = &self.runs[nth(end - 1)];
+                        let next = &self.runs[nth(end)];
+                        let seam = if rtl { prev.text.0 } else { prev.text.1 };
+                        let joins = keeps(nth(end))
+                            && next.look.font == font
+                            && joined(self.strings, seam)
+                            && if rtl {
+                                next.text.1 == prev.text.0
+                            } else {
+                                prev.text.1 == next.text.0
+                            };
+                        if !joins {
+                            break;
+                        }
+                        end += 1;
+                    }
+                }
+                if end - at == 1 {
+                    let i = nth(at);
+                    let run = &self.runs[i];
+                    let (from, to) = (lo.max(run.text.0), hi.min(run.text.1));
+                    if from < to {
+                        let pad = run.look.pad;
+                        let (starts, ends) = (from == run.text.0, to == run.text.1);
+                        let (left, right) = if rtl { (ends, starts) } else { (starts, ends) };
+                        let pads = (if left { pad } else { 0.0 }, if right { pad } else { 0.0 });
+                        let s = &self.strings[from as usize..to as usize];
+                        let w = match tab(from) {
+                            true => tab_stop(x + pads.0, digit) - (x + pads.0),
+                            false => self.fonts.measure(run.look.font, s),
+                        };
+                        pieces.push(Piece {
+                            text: (from, to),
+                            run: self.first_run + i as u32,
+                            row,
+                            x: x + pads.0,
+                            w,
+                            rtl,
+                            pads,
+                            grouped: false,
+                        });
+                        x += pads.0 + w + pads.1;
+                    }
+                } else {
+                    // Shape the whole group once and give each run the band its clusters take,
+                    // without allocating: clusters come in visual order, one run after another.
+                    let font = self.runs[nth(at)].look.font;
+                    let dir = if rtl { Direction::Rtl } else { Direction::Ltr };
+                    let (mut g_lo, mut g_hi) = (u32::MAX, 0u32);
+                    for k in at..end {
+                        let run = &self.runs[nth(k)];
+                        g_lo = g_lo.min(run.text.0);
+                        g_hi = g_hi.max(run.text.1);
+                    }
+                    let span = &self.strings[g_lo as usize..g_hi as usize];
+                    let mut pos = at;
+                    let mut band = (f32::INFINITY, f32::NEG_INFINITY);
+                    self.fonts.clusters(font, span, dir, |c| {
+                        // Clusters come left to right, so a run of a right-to-left group is done
+                        // once the cluster reaches back past its first byte; a left-to-right one
+                        // once the cluster moves past its last.
+                        while pos + 1 < end
+                            && match rtl {
+                                true => (self.runs[nth(pos)].text.0 - g_lo) as usize >= c.range.end,
+                                false => {
+                                    (self.runs[nth(pos)].text.1 - g_lo) as usize <= c.range.start
+                                }
+                            }
+                        {
+                            let run = &self.runs[nth(pos)];
+                            if band.1 > band.0 {
+                                pieces.push(Piece {
+                                    text: run.text,
+                                    run: self.first_run + nth(pos) as u32,
+                                    row,
+                                    x: x + band.0,
+                                    w: band.1 - band.0,
+                                    rtl,
+                                    pads: (0.0, 0.0),
+                                    grouped: true,
+                                });
+                            }
+                            band = (f32::INFINITY, f32::NEG_INFINITY);
+                            pos += 1;
+                        }
+                        band.0 = band.0.min(c.x);
+                        band.1 = band.1.max(c.x + c.width);
+                    });
+                    let run = &self.runs[nth(pos)];
+                    if band.1 > band.0 {
+                        pieces.push(Piece {
+                            text: run.text,
+                            run: self.first_run + nth(pos) as u32,
+                            row,
+                            x: x + band.0,
+                            w: band.1 - band.0,
+                            rtl,
+                            pads: (0.0, 0.0),
+                            grouped: true,
+                        });
+                    }
+                    // The group takes the room the line it is drawn as takes, so what follows it
+                    // starts where it does.
+                    x += self.fonts.measure_line(font, span, dir);
+                }
+                at = end;
             }
         }
         x
@@ -447,12 +587,48 @@ pub(crate) fn paint(
             }
         }
     }
+    // Neighbouring pieces that were shaped together are drawn together, so that letters joined
+    // across a style change keep their joined forms; each is still drawn in its own color.
+    let mut i = 0;
+    while i < p.pieces.len() {
+        let piece = &p.pieces[i];
+        let look = &p.runs[piece.run as usize].look;
+        let mut end = i + 1;
+        while end < p.pieces.len() {
+            let prev = &p.pieces[end - 1];
+            let next = &p.pieces[end];
+            let joins = prev.grouped && next.grouped && next.row == prev.row;
+            if !joins {
+                break;
+            }
+            end += 1;
+        }
+        let group = &p.pieces[i..end];
+        let y = baseline(frame, piece.row);
+        if group.len() == 1 {
+            let s = &p.strings[piece.range()];
+            let x = inner.x + piece.x;
+            frame.text_line(look.font, (x, y), s, piece.dir(), look.color, clip);
+        } else {
+            // The group was shaped as one line, so each run shows its own color over its own
+            // bytes of it: letters joined across a style change keep their joined forms, and
+            // every run is placed exactly where that line puts it.
+            let lo = group.iter().map(|q| q.text.0).min().unwrap_or(0);
+            let hi = group.iter().map(|q| q.text.1).max().unwrap_or(0);
+            let span = &p.strings[lo as usize..hi as usize];
+            let x = inner.x + group.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
+            for q in group {
+                let at = (q.text.0 - lo) as usize..(q.text.1 - lo) as usize;
+                let color = p.runs[q.run as usize].look.color;
+                frame.text_line_in(look.font, (x, y), (span, at), piece.dir(), color, clip);
+            }
+        }
+        i = end;
+    }
     for piece in p.pieces {
         let look = &p.runs[piece.run as usize].look;
-        let s = &p.strings[piece.range()];
         let y = baseline(frame, piece.row);
         let x = inner.x + piece.x;
-        frame.text_line(look.font, (x, y), s, piece.dir(), look.color, clip);
         let rm = frame.metrics(look.font);
         let thickness = (look.font.size / 14.0).max(1.0);
         let scale = frame.scale();

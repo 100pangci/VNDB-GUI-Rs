@@ -324,7 +324,7 @@ impl Ui<'_> {
         let mut at = start;
         let (mut focus, mut moved, mut range_move, mut select_all, mut toggle) =
             (None, None, false, false, None);
-        for &key in &ctx.input.keys {
+        for &key in ctx.input.widget_keys() {
             if multi && key == Key::SelectAll {
                 select_all = true;
                 continue;
@@ -436,7 +436,7 @@ impl Ui<'_> {
                 anchor = Some(lead);
                 TreeOp::Only(lead)
             }
-        } else if self.ctx.input.keys.contains(&Key::Space)
+        } else if self.ctx.input.widget_keys().contains(&Key::Space)
             && let Some(focused) = focus_now.and_then(on_line)
         {
             choose(focused, &mut anchor)
@@ -732,7 +732,7 @@ impl<'a, T: PartialEq + Hash> TreeItem<'_, '_, 'a, T> {
         let disabled = ui.disabled;
         let mut response = ui.respond(id);
         let (focused, ring) = ui.take_focus(id, KeySet::ACTIVATE);
-        let keys = &ui.ctx.input.keys;
+        let keys = ui.ctx.input.widget_keys();
         let (space, enter) = (
             focused && keys.contains(&Key::Space),
             focused && keys.contains(&Key::Enter),
@@ -935,7 +935,7 @@ impl<'a, T: PartialEq + Hash> TreeItem<'_, '_, 'a, T> {
             let body = Style::column().w_fill();
             let body_id = id.with("children");
             // A moving body shows its last height times the progress, as `begin_reveal` clips.
-            let shown = tree.ui.ctx.full_rect_of(body_id).map_or(0.0, |r| r.h) * turn;
+            let shown = tree.ui.ctx.local_rect_of(body_id).map_or(0.0, |r| r.h) * turn;
             let moving = tree.ui.begin_reveal(body_id, turn, body);
             let start = tree.y;
             let outer = (

@@ -121,24 +121,23 @@ impl Widget for Pagination<'_> {
         ui.decoration(id, node);
         ui.nested(id, |ui| {
             if simple {
-                let before = previous(ui, locale, current == 0);
+                let (first, last) = (current == 0, current + 1 >= pages);
+                let before = previous(ui, locale, first);
                 ui.text(format_args!("{} / {}", current + 1, pages)).text_sm();
-                let after = next(ui, locale, current + 1 >= pages);
+                let after = next(ui, locale, last);
+                // Transfer only once the new page has built the enabled destination.
+                if first && ui.ctx.focus == Some(before.id) {
+                    ui.focus(&after);
+                } else if last && ui.ctx.focus == Some(after.id) {
+                    ui.focus(&before);
+                }
                 if before.clicked() {
                     *page = current.saturating_sub(1);
                     response.changed = true;
-                    // The previous button is disabled now: keep the keyboard on the next one.
-                    if *page == 0 {
-                        ui.focus(&after);
-                    }
                 }
                 if after.clicked() {
                     *page = current + 1;
                     response.changed = true;
-                    // The next button is disabled now: keep the keyboard on the previous one.
-                    if *page == pages - 1 {
-                        ui.focus(&before);
-                    }
                 }
             } else {
                 // Each button stands under a key of its own, so that its id and focus stay as

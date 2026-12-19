@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use super::collapsible::ARROW;
-use super::{Element, IconSource, Kind, Response, Ui, Widget};
+use super::{Element, IconSource, Kind, OverlayPlace, Response, Ui, Widget};
 use crate::action::{Action, ActionKey};
 use crate::element::Content;
 use crate::id::Id;
@@ -225,7 +225,7 @@ impl<'a> Ui<'a> {
     /// count for an outer popover or menu unless the caller propagates it.
     pub(super) fn menu_panel<R>(
         &mut self,
-        place: Place,
+        place: impl Into<OverlayPlace>,
         style: impl FnOnce(Style) -> Style,
         role: accesskit::Role,
         f: impl FnOnce(&mut Ui<'a>) -> R,
@@ -234,7 +234,7 @@ impl<'a> Ui<'a> {
         let style = style(self.panel_style(4.0).gap(0).rounded(radius));
         let mut slot = None;
         let mut f = Some(f);
-        let outcome = self.menu_panel_inner(place, style, role, &mut |ui| {
+        let outcome = self.menu_panel_inner(place.into(), style, role, &mut |ui| {
             if let Some(f) = f.take() {
                 slot = Some(f(ui));
             }
@@ -244,7 +244,7 @@ impl<'a> Ui<'a> {
 
     fn menu_panel_inner(
         &mut self,
-        place: Place,
+        place: OverlayPlace,
         style: Style,
         role: accesskit::Role,
         f: &mut dyn FnMut(&mut Ui<'a>),
@@ -542,7 +542,7 @@ impl<'a> Submenu<'_, 'a> {
         let was_open = !disabled && ui.menu.is_some_and(|scope| scope.state.open == Some(id));
         let row = ui.respond(id);
         let focused = !disabled && ui.ctx.focus == Some(id);
-        let right = focused && ui.ctx.input.keys.contains(&Key::Right);
+        let right = focused && ui.ctx.input.widget_keys().contains(&Key::Right);
         let key_open = !disabled && (right || ui.activated(focused));
         let hover_opens = !disabled && row.hovered && ui.menu_hover_acts(id);
         let panel = ui.nested(id, |ui| ui.peek_id(Kind::Overlay));
@@ -550,7 +550,8 @@ impl<'a> Submenu<'_, 'a> {
         let mut open = was_open;
         let mut closed_by_key = false;
         if was_open {
-            let left = ui.ctx.input.keys.contains(&Key::Left) && ui.ctx.is_top_closer(panel);
+            let left =
+                ui.ctx.input.widget_keys().contains(&Key::Left) && ui.ctx.is_top_closer(panel);
             let escape = ui.ctx.escape_closes(panel);
             // The widget pressed decides, not the row's rect, which may be covered.
             let outside =
@@ -606,7 +607,8 @@ impl<'a> Submenu<'_, 'a> {
                 anchor: response.last_rect,
                 side: Side::Right,
                 align: Align::Start,
-            };
+            }
+            .following(response.id);
             let radius = ui.ctx.theme.radius;
             let style = ui.panel_style(4.0).gap(0).rounded(radius).min_w(MENU_MIN_WIDTH);
             let style = style.opacity(shown);

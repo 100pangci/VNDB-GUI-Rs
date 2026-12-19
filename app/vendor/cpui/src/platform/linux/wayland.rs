@@ -1,5 +1,6 @@
 //! A Wayland window exported through the xdg-foreign protocol, so that a dialog of the desktop
-//! portal, another application, stands over it as over its parent.
+//! portal, another application, stands over it as over its parent; and raised through the
+//! xdg-activation protocol, on the token of the user's own action.
 
 // Scope: this module. Every `unsafe` block has a `// SAFETY:` comment.
 #![allow(unsafe_code)] // winit's display and surface, shared through their raw pointers
@@ -14,6 +15,7 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
 use wayland_protocols::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
 
@@ -33,8 +35,9 @@ impl Drop for Exported {
     }
 }
 
-/// Exports `window` if it is a Wayland window; `None` otherwise or if the compositor cannot.
-pub(super) fn export(window: &Window) -> Option<Exported> {
+/// A connection to the display of the Wayland `window`, and its `wl_surface`; `None` if it is not
+/// a Wayland window.
+fn attach(window: &Window) -> Option<(Connection, WlSurface)> {
     let (Ok(RawWindowHandle::Wayland(surface)), Ok(RawDisplayHandle::Wayland(display))) = (
         window.window_handle().map(|handle| handle.as_raw()),
         window.display_handle().map(|handle| handle.as_raw()),
@@ -47,11 +50,17 @@ pub(super) fn export(window: &Window) -> Option<Exported> {
     // close it.
     let connection =
         Connection::from_backend(unsafe { Backend::from_foreign_display(display.cast()) });
-    let (globals, mut queue) = registry_queue_init::<Handle>(&connection).ok()?;
-    let exporter: ZxdgExporterV2 = globals.bind(&queue.handle(), 1..=1, ()).ok()?;
-    // SAFETY: the live window's `wl_surface`, used only for the request below.
+    // SAFETY: the live window's `wl_surface`, used only for the requests made on it.
     let surface = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) };
     let surface = WlSurface::from_id(&connection, surface.ok()?).ok()?;
+    Some((connection, surface))
+}
+
+/// Exports `window` if it is a Wayland window; `None` otherwise or if the compositor cannot.
+pub(super) fn export(window: &Window) -> Option<Exported> {
+    let (connection, surface) = attach(window)?;
+    let (globals, mut queue) = registry_queue_init::<Handle>(&connection).ok()?;
+    let exporter: ZxdgExporterV2 = globals.bind(&queue.handle(), 1..=1, ()).ok()?;
     let exported = exporter.export_toplevel(&surface, &queue.handle(), ());
     exporter.destroy();
     let mut handle = Handle(None);
@@ -67,6 +76,18 @@ pub(super) fn export(window: &Window) -> Option<Exported> {
         _queue: queue,
         connection,
     })
+}
+
+/// Asks the compositor to give the Wayland `window` the focus and bring it forward, as the user's
+/// own action `token` says to. `None` if the compositor has no xdg-activation or the request could
+/// not be made; it may still refuse the token.
+pub(super) fn activate(window: &Window, token: &str) -> Option<()> {
+    let (connection, surface) = attach(window)?;
+    let (globals, queue) = registry_queue_init::<Handle>(&connection).ok()?;
+    let activation: XdgActivationV1 = globals.bind(&queue.handle(), 1..=1, ()).ok()?;
+    activation.activate(token.to_owned(), &surface);
+    activation.destroy();
+    connection.flush().ok()
 }
 
 /// Makes the Wayland `window` stay over `parent`: the compositor keeps its toplevel above
@@ -111,6 +132,18 @@ impl Dispatch<ZxdgExporterV2, ()> for Handle {
         _: &mut Self,
         _: &ZxdgExporterV2,
         _: <ZxdgExporterV2 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgActivationV1, ()> for Handle {
+    fn event(
+        _: &mut Self,
+        _: &XdgActivationV1,
+        _: <XdgActivationV1 as Proxy>::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,

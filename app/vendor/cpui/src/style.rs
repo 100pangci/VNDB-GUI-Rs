@@ -1,6 +1,6 @@
 //! Layout and appearance styles. Lengths are logical pixels.
 
-use cpui_render::{Color, ColorStop, Corners, GradientShape};
+use cpui_render::{Color, ColorStop, Corners, GradientShape, Rect};
 
 use crate::theme::Theme;
 
@@ -275,12 +275,113 @@ impl Edges {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shadow {
-    /// Spread distance.
+    /// Distance over which the shadow fades at its edge.
     pub blur: f32,
     /// Downward offset.
     pub offset: f32,
     /// Color.
     pub color: Color,
+}
+
+/// A single outer box shadow, with lengths in logical pixels.
+///
+/// # Examples
+///
+/// ```
+/// # use cpui::BoxShadow;
+/// # cpui::doctest::show(move |ui| {
+/// let shadow = BoxShadow::new(12, ui.theme().shadow).offset(6, 2).spread(-2);
+/// ui.column().size(160, 80).bg_surface().rounded_md().box_shadow(shadow);
+/// # });
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxShadow {
+    pub(crate) blur: f32,
+    pub(crate) offset: (f32, f32),
+    pub(crate) spread: f32,
+    pub(crate) color: Color,
+}
+
+impl BoxShadow {
+    /// Returns a shadow with `blur` and `color`, centered on the box without spread.
+    /// With zero blur the edge is sharp. A negative blur or a non-finite length draws nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{BoxShadow, Color, Style};
+    ///
+    /// let raised = Style::column().box_shadow(BoxShadow::new(12, Color::hex(0).alpha(0.15)));
+    /// ```
+    pub fn new(blur: impl Length, color: Color) -> Self {
+        Self {
+            blur: blur.px(),
+            offset: (0.0, 0.0),
+            spread: 0.0,
+            color,
+        }
+    }
+
+    /// Moves the shadow by `x` to the right and `y` down, without moving the box.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{BoxShadow, Color};
+    /// let shadow = BoxShadow::new(8, Color::hex(0).alpha(0.15)).offset(-4, 2);
+    /// ```
+    pub fn offset(mut self, x: impl Length, y: impl Length) -> Self {
+        self.offset = (x.px(), y.px());
+        self
+    }
+
+    /// Expands the shape that casts the shadow by `distance` on each side, before blurring it.
+    /// A negative value shrinks it; if either side reaches zero, the shadow stops drawing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{BoxShadow, Color};
+    /// let tight = BoxShadow::new(12, Color::hex(0).alpha(0.15)).spread(-4);
+    /// ```
+    pub fn spread(mut self, distance: impl Length) -> Self {
+        self.spread = distance.px();
+        self
+    }
+
+    /// The box casting the shadow, after spread and offset and before blur.
+    pub(crate) fn caster(self, rect: Rect) -> Option<Rect> {
+        let mut caster = rect.inset(-self.spread, -self.spread);
+        caster.x += self.offset.0;
+        caster.y += self.offset.1;
+        let edges = [
+            caster.x - self.blur,
+            caster.y - self.blur,
+            caster.right() + self.blur,
+            caster.bottom() + self.blur,
+        ];
+        (caster.w > 0.0 && caster.h > 0.0 && edges.into_iter().all(f32::is_finite))
+            .then_some(caster)
+    }
+
+    /// The caster's radii, leaving sharp corners sharp when the shadow expands.
+    pub(crate) fn caster_radii(self, rect: Rect, radii: Corners) -> Corners {
+        if self.spread == 0.0 {
+            return radii;
+        }
+        let limit = rect.w.min(rect.h) / 2.0;
+        radii.map(|r| {
+            let r = r.min(limit).max(0.0);
+            // For small corners taper the growth to zero, as CSS box shadows do.
+            let added = if r < self.spread {
+                let q = r / self.spread - 1.0;
+                self.spread * (1.0 + q * q * q)
+            } else {
+                self.spread
+            };
+            (r + added).max(0.0)
+        })
+    }
 }
 
 /// A background gradient: from one color through an optional middle one to another, laid out
@@ -542,8 +643,13 @@ pub struct Style {
     ///
     /// For sizing, see [`overflow_hidden`](Style::overflow_hidden).
     pub clip: bool,
-    /// Shadow.
+    /// The outer shadow, with its vertical offset. `None` disables it.
     pub shadow: Option<Shadow>,
+    /// The shadow's horizontal offset, ignored when `shadow` is `None`.
+    pub shadow_offset_x: f32,
+    /// Distance to grow the shadow on each side before blurring, ignored when `shadow` is `None`.
+    /// Negative values shrink it.
+    pub shadow_spread: f32,
     /// Focus ring outside the border: width and color.
     pub ring: Option<(f32, Color)>,
     /// Subtree opacity, 0–1.
@@ -602,6 +708,8 @@ impl Default for Style {
             border: None,
             clip: false,
             shadow: None,
+            shadow_offset_x: 0.0,
+            shadow_spread: 0.0,
             ring: None,
             opacity: 1.0,
             wrap: false,
@@ -1911,7 +2019,7 @@ impl Style {
         self
     }
 
-    /// Sets a shadow.
+    /// Sets an outer shadow with a vertical `offset`, no horizontal offset and no spread.
     ///
     /// # Examples
     ///
@@ -1923,12 +2031,30 @@ impl Style {
     /// let style = Style::column().shadow(12, 2, Color::hex(0x000000).alpha(0.1));
     /// assert!(style.shadow.is_some());
     /// ```
-    pub fn shadow(mut self, blur: impl Length, offset: impl Length, color: Color) -> Style {
+    pub fn shadow(self, blur: impl Length, offset: impl Length, color: Color) -> Style {
+        self.box_shadow(BoxShadow::new(blur, color).offset(0, offset))
+    }
+
+    /// Sets a single outer `shadow`, replacing any shadow already set.
+    /// The shadow does not affect the box's layout or hit area.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{BoxShadow, Style};
+    /// # cpui::doctest::show(move |ui| {
+    /// let shadow = BoxShadow::new(8, ui.theme().shadow).offset(4, 2);
+    /// ui.container(Style::column().size(160, 80).box_shadow(shadow));
+    /// # });
+    /// ```
+    pub fn box_shadow(mut self, shadow: BoxShadow) -> Style {
         self.shadow = Some(Shadow {
-            blur: blur.px(),
-            offset: offset.px(),
-            color,
+            blur: shadow.blur,
+            offset: shadow.offset.1,
+            color: shadow.color,
         });
+        self.shadow_offset_x = shadow.offset.0;
+        self.shadow_spread = shadow.spread;
         self
     }
 
@@ -1996,11 +2122,30 @@ impl Style {
         }
     }
 
-    /// How far shadow and ring extend past the node.
-    pub(crate) fn outset(&self) -> f32 {
-        let shadow = self.shadow.map_or(0.0, |s| s.blur + s.offset.abs());
-        let ring = self.ring.map_or(0.0, |(w, _)| w);
-        shadow.max(ring)
+    /// Whether an outer decoration prevents treating this box as a plain fill.
+    pub(crate) fn has_outset(&self) -> bool {
+        self.ring.is_some_and(|(w, _)| w > 0.0) || self.visible_shadow().is_some()
+    }
+
+    /// Returns the shadow only if it can paint outside the box.
+    pub(crate) fn visible_shadow(&self) -> Option<BoxShadow> {
+        self.outer_shadow().filter(|s| {
+            s.color.a > 0.0 && (s.blur > 0.0 || s.offset != (0.0, 0.0) || s.spread > 0.0)
+        })
+    }
+
+    /// Keeps transparent ends so they can take part in style transitions.
+    pub(crate) fn outer_shadow(&self) -> Option<BoxShadow> {
+        let s = self.shadow?;
+        let offset = (self.shadow_offset_x, s.offset);
+        let spread = self.shadow_spread;
+        (s.blur >= 0.0 && [s.blur, offset.0, offset.1, spread].into_iter().all(f32::is_finite))
+            .then_some(BoxShadow {
+                blur: s.blur,
+                offset,
+                spread,
+                color: s.color,
+            })
     }
 }
 
@@ -2012,13 +2157,14 @@ pub(crate) struct Look {
     border: Option<Option<(f32, Color)>>,
     border_style: Option<BorderStyle>,
     radius: Option<Corners>,
-    shadow: Option<Option<Shadow>>,
+    shadow: Option<Option<BoxShadow>>,
     ring: Option<Option<(f32, Color)>>,
     opacity: Option<f32>,
 }
 
 impl Look {
     pub(crate) fn diff(base: &Style, changed: &Style) -> Look {
+        let shadow = changed.outer_shadow();
         Look {
             background: (changed.background != base.background).then_some(changed.background),
             gradient: (changed.gradient != base.gradient).then_some(changed.gradient),
@@ -2026,7 +2172,7 @@ impl Look {
             border_style: (changed.border_style != base.border_style)
                 .then_some(changed.border_style),
             radius: (changed.radius != base.radius).then_some(changed.radius),
-            shadow: (changed.shadow != base.shadow).then_some(changed.shadow),
+            shadow: (shadow != base.outer_shadow()).then_some(shadow),
             ring: (changed.ring != base.ring).then_some(changed.ring),
             opacity: (changed.opacity != base.opacity).then_some(changed.opacity),
         }
@@ -2060,13 +2206,11 @@ impl Look {
             style.radius = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t).into();
         }
         if let Some(to) = self.shadow {
-            let from = base.shadow.map(|s| (s.blur, s.offset, s.color));
-            let to = to.map(|s| (s.blur, s.offset, s.color));
-            style.shadow = blend_pair(from, to, t).map(|(blur, offset, color)| Shadow {
-                blur,
-                offset,
-                color,
-            });
+            if let Some(shadow) = blend_shadow(base.outer_shadow(), to, t) {
+                style = style.box_shadow(shadow);
+            } else {
+                style.shadow = None;
+            }
         }
         if let Some(to) = self.ring {
             style.ring = blend_line(base.ring, to, t);
@@ -2170,8 +2314,12 @@ impl Style {
 
 /// A missing color is the other one, fully transparent.
 fn blend_color(from: Option<Color>, to: Option<Color>, t: f32) -> Option<Color> {
-    let (from, to) = (from.map(|c| (0.0, 0.0, c)), to.map(|c| (0.0, 0.0, c)));
-    blend_pair(from, to, t).map(|(_, _, c)| c)
+    match (from, to) {
+        (None, None) => None,
+        (Some(a), Some(b)) => Some(a.mix(b, t)),
+        (None, Some(b)) => Some(b.alpha(b.a * t)),
+        (Some(a), None) => Some(a.alpha(a.a * (1.0 - t))),
+    }
 }
 
 fn blend_line(
@@ -2179,9 +2327,10 @@ fn blend_line(
     to: Option<(f32, Color)>,
     t: f32,
 ) -> Option<(f32, Color)> {
-    let from = from.map(|(w, c)| (w, 0.0, c));
-    let to = to.map(|(w, c)| (w, 0.0, c));
-    blend_pair(from, to, t).map(|(w, _, c)| (w, c))
+    let (a, _) = from.or(to)?;
+    let b = to.map_or(a, |(w, _)| w);
+    let color = blend_color(from.map(|(_, c)| c), to.map(|(_, c)| c), t)?;
+    Some((a + (b - a) * t, color))
 }
 
 /// A missing end takes the other's layout with transparent colors. Ends of different shapes
@@ -2216,17 +2365,24 @@ fn blend_gradient(from: Option<Gradient>, to: Option<Gradient>, t: f32) -> Optio
     Some(blended)
 }
 
-/// A missing end takes the other's values with a transparent color.
-fn blend_pair(
-    from: Option<(f32, f32, Color)>,
-    to: Option<(f32, f32, Color)>,
-    t: f32,
-) -> Option<(f32, f32, Color)> {
-    let lerp = |a: f32, b: f32| a + (b - a) * t;
-    match (from, to) {
-        (None, None) => None,
-        (Some((a1, a2, a)), Some((b1, b2, b))) => Some((lerp(a1, b1), lerp(a2, b2), a.mix(b, t))),
-        (None, Some((b1, b2, b))) => Some((b1, b2, b.alpha(b.a * t))),
-        (Some((a1, a2, a)), None) => Some((a1, a2, a.alpha(a.a * (1.0 - t)))),
+/// A missing end takes the other's geometry with a transparent color.
+fn blend_shadow(from: Option<BoxShadow>, to: Option<BoxShadow>, t: f32) -> Option<BoxShadow> {
+    if t >= 1.0 {
+        return to;
     }
+    let (a, b) = match (from, to) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            let mut shadow = from.or(to)?;
+            shadow.color.a *= if from.is_some() { 1.0 - t } else { t };
+            return Some(shadow);
+        }
+    };
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    Some(BoxShadow {
+        blur: lerp(a.blur, b.blur),
+        offset: (lerp(a.offset.0, b.offset.0), lerp(a.offset.1, b.offset.1)),
+        spread: lerp(a.spread, b.spread),
+        color: a.color.mix(b.color, t),
+    })
 }

@@ -73,6 +73,8 @@ pub(crate) enum Content {
         advance: f32,
         placeholder: bool,
         focused: bool,
+        /// Whether the caret shows in this frame: it blinks while the input keeps focus.
+        caret: bool,
         size: f32,
         /// In the monospace font.
         mono: bool,
@@ -94,6 +96,8 @@ pub(crate) enum Content {
         on: f32,
         hover: f32,
         press: f32,
+        /// Resolved at build time so painting and damage use the same color.
+        thumb: Color,
     },
     /// Recorded by [`Ui::canvas`](crate::Ui::canvas) at `size`, taken from the previous frame.
     Drawing {
@@ -154,7 +158,7 @@ pub(crate) enum Cmd {
     Path { index: u32, hash: [u32; 2] },
 }
 
-const _: () = assert!(std::mem::size_of::<Cmd>() == 44);
+const _: () = assert!(std::mem::size_of::<Cmd>() == 48);
 
 /// Draws a recorded path. Set only once a canvas paints one, so apps that never do link no path
 /// rasterizer.

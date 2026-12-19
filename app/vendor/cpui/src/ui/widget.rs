@@ -8,7 +8,6 @@ use cpui_render::Rect;
 use super::{Kind, Ui};
 use crate::id::Id;
 use crate::input::Shortcut;
-use crate::layout::Side;
 use crate::style::{Align, Edges, Inset, Length, Style};
 
 /// A widget's interaction result.
@@ -560,7 +559,8 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
 
     /// Disables the widget when `disabled` is true.
     ///
-    /// It is dimmed, ignores pointer and keyboard, and Tab skips it.
+    /// It is dimmed, ignores activation, and Tab skips it unless a button explicitly
+    /// [stays focusable while disabled](Element::focusable_when_disabled).
     ///
     /// # Examples
     ///
@@ -1137,7 +1137,12 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
 
     fn place(&mut self) -> Response {
         let widget = self.widget.take().expect("an element is placed once");
-        let outer = (self.ui.disabled, self.ui.tooltip_pending);
+        let outer = (
+            self.ui.disabled,
+            self.ui.disabled_by_parent,
+            self.ui.tooltip_pending,
+        );
+        self.ui.disabled_by_parent = self.ui.disabled;
         self.ui.disabled |= self.disabled;
         // A widget's inner elements may carry its tooltip, as an icon-only button in a custom
         // widget does.
@@ -1153,7 +1158,11 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
         } else {
             widget.show(self.ui)
         };
-        (self.ui.disabled, self.ui.tooltip_pending) = outer;
+        (
+            self.ui.disabled,
+            self.ui.disabled_by_parent,
+            self.ui.tooltip_pending,
+        ) = outer;
         if std::mem::replace(&mut self.ui.ctx.composite, around) {
             let from = (parts, focusables);
             self.ui.take_from_parts(&mut response, from, self.disabled);
@@ -1203,14 +1212,7 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
             ctx.decorations.push((response.id, first as u32));
         }
         if let Some(text) = self.tooltip.take() {
-            self.ui.tooltip_range(
-                &response,
-                text,
-                self.tooltip_key,
-                Side::Bottom,
-                Align::Start,
-                None,
-            );
+            self.ui.tooltip_range(&response, text, self.tooltip_key);
         }
         response
     }

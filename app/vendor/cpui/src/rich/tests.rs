@@ -166,3 +166,31 @@ fn a_tab_reaches_its_stop_from_the_start_of_the_line_across_runs() {
     let whole = widths_of(&fonts, &runs, text, 0..text.len());
     assert_eq!(whole, stop + fonts.measure(Font::ui(SIZE), "c"));
 }
+
+#[test]
+fn a_word_split_across_runs_of_one_font_is_shaped_as_one() {
+    let fonts = fonts();
+    // An Arabic word is laid out at its joined width whether it comes in one run or two of the
+    // same font, so its letters keep the forms they take within the word.
+    let word = "مرحبا";
+    let whole = {
+        let mut run = Run::new((0, word.len() as u32), RunKind::Text);
+        run.look.font = Font::ui(SIZE);
+        vec![run]
+    };
+    let expected: f32 = lay_out(&fonts, word, &whole, Direction::Rtl).iter().map(|p| p.w).sum();
+    for at in [2, 4, 6] {
+        let mut first = Run::new((0, at), RunKind::Text);
+        first.look.font = Font::ui(SIZE);
+        let mut second = Run::new((at, word.len() as u32), RunKind::Text);
+        second.look.font = Font::ui(SIZE);
+        let split: f32 = lay_out(&fonts, word, &[first, second], Direction::Rtl)
+            .iter()
+            .map(|p| p.w)
+            .sum();
+        assert!(
+            (split - expected).abs() < 0.01,
+            "split at {at}: {split} against {expected}"
+        );
+    }
+}

@@ -6,7 +6,7 @@ use std::ops::Range;
 use cpui_render::Rect;
 
 use super::resizable::STEP;
-use super::scroll::ScrollSetup;
+use super::scroll::{ScrollSetup, with_body_viewport};
 use super::{IconName, Kind, Response, Ui};
 use crate::element::Content;
 use crate::id::Id;
@@ -218,6 +218,32 @@ impl<'u, 'a> FloatingPanel<'u, 'a> {
         self.children_with_response(f).0
     }
 
+    /// Declares the content with `f` and passes it the clipped viewport of the scrolling body.
+    ///
+    /// The title bar is outside the viewport. The rectangle is in window logical pixels, as of
+    /// the latest layout, or `None` before it is measured. Returns the closure's result and the
+    /// panel's [`Response`], like [`Self::children_with_response`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut at = (24.0, 24.0);
+    /// # cpui::doctest::show(move |ui| {
+    /// let (_, panel) = ui.floating_panel(&mut at).title("Log").children_with_viewport(|ui, view| {
+    ///     ui.text("Ready");
+    ///     let _height = view.map(|view| view.h);
+    /// });
+    /// let _moving = panel.pressed();
+    /// # });
+    /// ```
+    pub fn children_with_viewport<R>(
+        self,
+        f: impl FnOnce(&mut Ui<'a>, Option<Rect>) -> R,
+    ) -> (R, Response) {
+        let owner = self.ui.peek_id(Kind::Overlay);
+        self.children_with_response(with_body_viewport(owner, f))
+    }
+
     /// Declares the content with `f`, and returns its result with the panel's [`Response`]:
     /// [`closed`](Response::closed) tells when the close button is pressed, and
     /// [`pressed`](Response::pressed) while a press that began in the panel is held, for bringing
@@ -366,7 +392,7 @@ impl<'a> Ui<'a> {
             return;
         }
         let shift = self.ctx.input.shift;
-        for &key in &self.ctx.input.keys {
+        for &key in self.ctx.input.widget_keys() {
             let (dx, dy) = match key {
                 Key::Left => (-STEP, 0.0),
                 Key::Right => (STEP, 0.0),

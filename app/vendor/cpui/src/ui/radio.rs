@@ -36,7 +36,7 @@ impl Ui<'_> {
         let mut at = items.iter().position(|&id| Some(id) == ctx.focus)?;
         ctx.claim_keys(if ends { ENDS } else { ARROWS });
         let (n, start) = (items.len(), at);
-        for &key in &ctx.input.keys {
+        for &key in ctx.input.widget_keys() {
             at = match key {
                 Key::Up | Key::Left => (at + n - 1) % n,
                 Key::Down | Key::Right => (at + 1) % n,

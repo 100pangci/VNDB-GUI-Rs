@@ -167,7 +167,8 @@ pub(crate) struct Requests {
     pub(crate) close: Vec<Window>,
     /// Windows to close if the app agrees.
     pub(crate) request_close: Vec<Window>,
-    pub(crate) focus: Vec<Window>,
+    /// Windows to bring forward, each with the token that lets a compositor allow it.
+    pub(crate) focus: Vec<(Window, Option<String>)>,
     pub(crate) minimize: Vec<Window>,
     /// Windows to hide or, with `true`, show.
     pub(crate) show: Vec<(Window, bool)>,
@@ -374,8 +375,9 @@ impl<'a> AppControl<'a> {
 
     /// Brings `window` to the front with the keyboard after `update` returns, showing it if hidden
     /// and restoring it if minimized, as [`Ui::focus_window`](crate::Ui::focus_window) does for the current window. A
-    /// window that is not open is ignored. On Wayland it asks for attention instead, and on the
-    /// web and mobile it is ignored.
+    /// window that is not open is ignored. On Wayland it asks for attention instead, unless
+    /// [`Self::focus_window_with_token`] gives the compositor the user's own action to go by, and
+    /// on the web and mobile it is ignored.
     ///
     /// # Examples
     ///
@@ -389,7 +391,30 @@ impl<'a> AppControl<'a> {
     /// # });
     /// ```
     pub fn focus_window(&mut self, window: Window) {
-        self.requests.focus.push(window);
+        self.requests.focus.push((window, None));
+    }
+
+    /// As [`Self::focus_window`], with the activation `token` that the desktop gave the user's
+    /// action, such as the launch of the program that was handed over to this one. A Wayland
+    /// compositor takes it for that action and raises the window, where without it the window
+    /// only asks for attention. `None` is as `focus_window`, and so is a token the compositor
+    /// does not accept, as one that was used already or is old. The token is ignored elsewhere.
+    ///
+    /// `cpui_desktop::Activation::activation_token` is the one of a launch that was turned away
+    /// by the running instance.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Window;
+    /// # cpui::doctest::update(|app| {
+    /// // A second launch started by the user, with the token its desktop gave it.
+    /// let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    /// app.focus_window_with_token(Window::MAIN, token.as_deref());
+    /// # });
+    /// ```
+    pub fn focus_window_with_token(&mut self, window: Window, token: Option<&str>) {
+        self.requests.focus.push((window, token.map(str::to_owned)));
     }
 
     /// Minimizes `window`; [`focus_window`](AppControl::focus_window) brings it back. A hidden
