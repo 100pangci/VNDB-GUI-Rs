@@ -437,6 +437,27 @@ impl Ui<'_> {
         self.ctx.maximize_window = Some(maximized);
     }
 
+    /// Shows or hides the system's title bar and border after this frame.
+    ///
+    /// [`Options::decorations`] sets how the window opens. You can pass a setting every frame:
+    /// CPUI asks the system only when the setting changes, even if the system has since changed
+    /// the decorations. A change asked for while the window is full screen takes effect when it
+    /// leaves full screen. Ignored on the web and mobile and for transparent windows on Windows,
+    /// which always have no decorations.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut system_bar = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.checkbox(&mut system_bar, "System title bar");
+    /// ui.set_decorations(system_bar);
+    /// # });
+    /// ```
+    pub fn set_decorations(&mut self, decorations: bool) {
+        self.ctx.window_decorations = Some(decorations);
+    }
+
     /// Lets the pointer through the window to what is behind it, or stops doing so; see
     /// [`Options::click_through`]. A window the pointer goes through gets no clicks to turn this
     /// off with: do it from another window, a shortcut or a timer, through the state the windows

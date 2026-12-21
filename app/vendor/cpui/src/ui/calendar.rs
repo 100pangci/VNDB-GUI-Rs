@@ -9,6 +9,7 @@ use crate::date::Date;
 use crate::element::Content;
 use crate::input::{Key, KeySet};
 use crate::layout::Place;
+use crate::motion::MotionEffect;
 use crate::platform::Instant;
 use crate::style::{Sizing, Style};
 
@@ -1143,7 +1144,11 @@ fn picker(
         }
         let confirmed = !ranged && !button.opened && ui.activated(on_grid);
         // A range stays for a moment once it is whole, to be seen before the calendar closes.
-        let linger = Duration::from_secs_f32(t.motion * LINGER);
+        let linger = if t.motion_enabled(MotionEffect::Popup) {
+            Duration::from_secs_f32(t.motion * LINGER)
+        } else {
+            Duration::ZERO
+        };
         let now = ui.ctx.now();
         let mut closing = ui.local((button.id, "closing"), || None::<Instant>);
         if done && ranged && !linger.is_zero() {

@@ -239,7 +239,15 @@ impl Context {
         };
         let reachable = |&(id, node): &(Id, u32)| {
             let n = node as usize;
-            if layers[n] < floor || self.opacities[n] <= 0.0 {
+            let opacity = if self.opacities[n] > 0.0 {
+                self.opacities[n]
+            } else {
+                self.reveal_on_focus
+                    .iter()
+                    .find(|&&(target, _)| target == id)
+                    .map_or(0.0, |&(_, gate)| self.opacities[gate as usize])
+            };
+            if layers[n] < floor || opacity <= 0.0 {
                 return false;
             }
             let Some((seen, full)) = self.focus_rects(id, node) else {

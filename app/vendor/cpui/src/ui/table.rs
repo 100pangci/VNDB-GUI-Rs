@@ -1397,6 +1397,30 @@ impl<'a> TableRow<'_, 'a> {
         result
     }
 
+    /// The row's response, for what is built on a whole row, such as [`Ui::drag_out`]: its clicks,
+    /// hover and presses go to the table as they do without asking for it, and the table keeps
+    /// its selection and keys.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{DragOut, TableColumn};
+    /// # let paths = ["/tmp/a.txt", "/tmp/b.txt"];
+    /// # cpui::doctest::show(move |ui| {
+    /// let columns = [TableColumn::new("Name")];
+    /// ui.table(&columns, paths.len()).show(|row, i| {
+    ///     let response = row.response();
+    ///     row.cell(|ui| {
+    ///         ui.text(paths[i]).truncate();
+    ///         ui.drag_out(&response, || DragOut::files([paths[i]]));
+    ///     });
+    /// });
+    /// # });
+    /// ```
+    pub fn response(&self) -> Response {
+        self.hit
+    }
+
     /// Shows `text`, formatted only on hover, in a tooltip over this row.
     ///
     /// # Examples

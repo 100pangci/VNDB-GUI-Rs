@@ -142,7 +142,7 @@ fn text_event<'local>(
     };
     let event = match kind {
         0 => TextEvent::Commit(text),
-        1 => TextEvent::Preedit(text),
+        1 => TextEvent::Preedit(text, None),
         2 => TextEvent::Key(Key::Backspace),
         3 => TextEvent::Key(Key::Enter),
         4 => match Key::named(&text) {

@@ -4,6 +4,7 @@ use std::fmt::Display;
 use std::ops::Range;
 
 use super::collapsible::REVEAL;
+use super::indicator;
 use super::menu::check_mark;
 use super::scroll::ScrollSetup;
 use super::select::{CHEVRON, chevron, widest};
@@ -12,7 +13,9 @@ use crate::element::Content;
 use crate::id::Id;
 use crate::input::{Key, KeySet};
 use crate::layout::Place;
+use crate::motion::MotionEffect;
 use crate::style::{Sizing, Style};
+use cpui_render::Rect;
 
 /// Maximum list height in logical pixels at a text scale of 1; more scrolls.
 const LIST_MAX: f32 = 240.0;
@@ -76,6 +79,9 @@ struct State {
     exact: bool,
     /// The text of the row that creates the typed text, while there is one.
     create: Option<Range<u32>>,
+    /// List keys that came with text the input has yet to take: the next pass handles them,
+    /// with the options the text leaves.
+    later: Vec<Key>,
 }
 
 impl State {
@@ -445,10 +451,26 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
 
         // Arrows and Enter are handled here: the input would move its caret on Up and Down.
         let mut chosen = None;
+        if !focused {
+            // Keys held for a pass that did not come are stale once focus is gone.
+            state.later.clear();
+        }
         if focused {
             let keys = [Key::Up, Key::Down, Key::Enter];
             let taken = if open { &keys[..] } else { &keys[..2] };
-            for &key in ui.ctx.input.widget_keys() {
+            // The list stays as it is while an input method composes. Keys that came with text
+            // wait for the input to take it, so they act on the options it leaves.
+            let composing = !ui.ctx.input.preedit.is_empty();
+            let pending = !ui.ctx.input.widget_text().is_empty() || ui.ctx.input.widget_pasted();
+            let replay = std::mem::take(&mut state.later);
+            let held = replay.iter().map(|&key| (true, key));
+            let fresh = ui.ctx.input.widget_keys().iter().map(|&key| (false, key));
+            for (replayed, key) in held.chain(fresh).filter(|_| !composing) {
+                if pending && !replayed && keys.contains(&key) {
+                    state.later.push(key);
+                    ui.ctx.relayout = true;
+                    continue;
+                }
                 match key {
                     Key::Up | Key::Down if !open => (open, opened) = (true, true),
                     Key::Down => {
@@ -473,7 +495,7 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
                         }
                     }
                     // Backspace with nothing typed removes the last chosen option that can be.
-                    Key::Backspace if state.query.is_empty() => {
+                    Key::Backspace if state.query.is_empty() && !pending => {
                         if let Chosen::Many(values) = &mut value {
                             let removable = |v: &V| {
                                 let at = options.iter().position(|(o, _)| o == v);
@@ -490,8 +512,14 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
                 }
                 state.reveal = true;
             }
-            ui.ctx.input.widget_keys_mut().retain(|key| !taken.contains(key));
-            ui.ctx.claim_keys(KeySet::of(taken));
+            // A key held for the next pass leaves the input as the list would have taken it,
+            // so the text field under it does not also act on it.
+            let take = match pending {
+                true => &keys[..],
+                false => taken,
+            };
+            ui.ctx.input.widget_keys_mut().retain(|key| !take.contains(key));
+            ui.ctx.claim_keys(KeySet::of(take));
         }
         if opened {
             let first = match &value {
@@ -522,7 +550,10 @@ impl<V: PartialEq + Clone, T: Display> Widget for Combobox<'_, V, T> {
         let ring = ui.ctx.animate(id, 1, if focused { 1.0 } else { 0.0 });
         // As the chosen options wrap onto another line the field grows smoothly, not at once.
         let natural = ui.ctx.local_rect_of(chosen_box).map(|r| r.h.max(height));
-        let eased = natural.map(|h| (h, ui.ctx.animate_length(id, 2, h, REVEAL)));
+        let eased = natural.map(|h| {
+            let shown = ui.ctx.animate_length_effect(id, 2, h, REVEAL, MotionEffect::Popup);
+            (h, shown)
+        });
         // Always the eased height once it is known: the frame an option is added draws the old
         // height, and the next ones ease to the new.
         let sized = match eased {
@@ -789,13 +820,14 @@ fn panel<V, T: Display>(
     is_chosen: impl Fn(usize) -> bool,
 ) -> Option<Row> {
     let anchor = response.last_rect;
+    let width = ui.ctx.local_rect_of(response.id).map_or(anchor.w, |r| r.w);
     let t = ui.ctx.theme;
     let locale = ui.ctx.locale;
     let mut chosen = None;
     let count = matches.map_or(options.len(), <[_]>::len);
     let create = state.create.clone();
     let rows_len = count + usize::from(create.is_some());
-    let style = ui.panel_style(0.0).gap(0).w(anchor.w).rounded(t.radius).opacity(shown);
+    let style = ui.panel_style(0.0).gap(0).w(width).rounded(t.radius).opacity(shown);
     // An option is a row tall, or its text's line if taller.
     let height = t.row_height.max(ui.glyph_height(t.font_size));
     let layer = |ui: &mut Ui<'_>| {
@@ -824,15 +856,36 @@ fn panel<V, T: Display>(
                     ui.widget_text(locale.no_results).text_sm().muted();
                     ui.ctx.tree.close();
                 }
-                let mut rows = ui.begin_culled(list.with("rows"), height);
+                let rows_id = list.with("rows");
+                let mut rows = ui.begin_culled(rows_id, height);
+                // The highlight follows the active row by its key, sliding between rows.
+                let active = if state.active < count {
+                    let i = match matches {
+                        Some(matches) => matches[state.active].0,
+                        None => state.active,
+                    };
+                    (!ui.is_off(off, i)).then_some(Row::Option(i))
+                } else if state.active == count && create.is_some() {
+                    Some(Row::Create)
+                } else {
+                    None
+                };
+                let rect = active.and_then(|_| {
+                    let width = ui.ctx.full_rect_of(rows_id)?.w;
+                    Some(Rect::new(0.0, state.active as f32 * height, width, height))
+                });
+                if active.is_some() && rect.is_none() {
+                    // The column's width is known once it has been laid out.
+                    ui.ctx.settle = true;
+                }
+                indicator::show(ui, rows_id, active.zip(rect));
                 for n in 0..rows_len {
                     if !ui.culled_row(&mut rows, n == state.active) {
                         continue;
                     }
                     if let (true, Some(text)) = (n == count, &create) {
                         // The row after the options is under a key no option has.
-                        let lit = n == state.active;
-                        let row = ui.key(options.len(), |ui| option(ui, text.clone(), false, lit));
+                        let row = ui.key(options.len(), |ui| option(ui, text.clone(), false));
                         ui.set_position(n);
                         if row.clicked {
                             chosen = Some(Row::Create);
@@ -848,8 +901,7 @@ fn panel<V, T: Display>(
                     };
                     let (outer, locked) = (ui.disabled, ui.is_off(off, i));
                     ui.disabled |= locked;
-                    let lit = n == state.active && !locked;
-                    let row = ui.key(i, |ui| option(ui, text, is_chosen(i), lit));
+                    let row = ui.key(i, |ui| option(ui, text, is_chosen(i)));
                     ui.disabled = outer;
                     ui.set_position(n);
                     if row.clicked {
@@ -872,13 +924,12 @@ fn panel<V, T: Display>(
     chosen
 }
 
-fn option(ui: &mut Ui<'_>, text: Range<u32>, selected: bool, active: bool) -> Response {
+fn option(ui: &mut Ui<'_>, text: Range<u32>, selected: bool) -> Response {
     let id = ui.next_id(Kind::Button);
     let response = ui.respond(id);
     let t = ui.ctx.theme;
-    let lit = ui.ctx.animate(id, 0, if active { 1.0 } else { 0.0 });
     let disabled = ui.disabled;
-    let style = Style::item(&t, lit).dimmed(&t, disabled);
+    let style = Style::item(&t, 0.0).dimmed(&t, disabled);
     let node = ui.open(style, Content::Box);
     if !disabled {
         ui.ctx.widgets.push((id, node));

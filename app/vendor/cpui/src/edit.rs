@@ -11,9 +11,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::id::FxHasher;
 use crate::platform::Instant;
 
-/// The character a caret is drawn against where its two neighbors are drawn apart, as where
-/// right-to-left and left-to-right text meet: there one byte index has two places on screen, and
-/// two indices can share one.
+/// Where a caret is drawn when its byte index has more than one place on screen: against the
+/// character on one side where its two neighbors are drawn apart, as where right-to-left and
+/// left-to-right text meet, and on either row where a soft wrap shares it between two. Two
+/// indices can also share one place.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Affinity {
     /// Against the character before it, as after typing.
@@ -21,6 +22,9 @@ pub(crate) enum Affinity {
     Before,
     /// Against the character after it.
     After,
+    /// At the end of the row before, where a soft wrap shares the index with the next row and a
+    /// caret is otherwise drawn at the start of that row.
+    RowEnd,
 }
 
 /// A selection from `anchor` to `caret`, in byte indices; empty if equal.

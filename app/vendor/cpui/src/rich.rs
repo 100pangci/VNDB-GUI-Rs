@@ -616,11 +616,13 @@ pub(crate) fn paint(
             let lo = group.iter().map(|q| q.text.0).min().unwrap_or(0);
             let hi = group.iter().map(|q| q.text.1).max().unwrap_or(0);
             let span = &p.strings[lo as usize..hi as usize];
-            let x = inner.x + group.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
+            // In visual order, each range ends at the next drawing origin, even when
+            // punctuation shares space across a color change.
+            let mut x = inner.x + piece.x;
             for q in group {
                 let at = (q.text.0 - lo) as usize..(q.text.1 - lo) as usize;
                 let color = p.runs[q.run as usize].look.color;
-                frame.text_line_in(look.font, (x, y), (span, at), piece.dir(), color, clip);
+                x = frame.text_line_in(look.font, (x, y), (span, at), piece.dir(), color, clip);
             }
         }
         i = end;

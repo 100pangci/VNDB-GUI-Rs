@@ -42,8 +42,8 @@ pub(crate) use inserted::{capture_inserted_text, with_inserted_text};
 pub(crate) use text_field::{focus as focus_text_field, take_events as take_text_events};
 #[cfg(target_os = "macos")]
 pub(crate) use title_bar::{
-    DoubleClick, double_click as title_bar_double_click, is_zoomed, keep_window_drags,
-    title_bar_insets,
+    DoubleClick, double_click as title_bar_double_click, is_fullscreen, is_zoomed,
+    keep_window_drags, title_bar_insets,
 };
 
 use std::ffi::{CStr, c_char};

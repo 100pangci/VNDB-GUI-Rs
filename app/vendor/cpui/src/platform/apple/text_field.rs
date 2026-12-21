@@ -60,11 +60,11 @@ extern "C-unwind" fn changed(_this: *mut AnyObject, _cmd: Sel, field: *mut AnyOb
             if !text.is_empty() {
                 push(TextEvent::Commit(text));
             }
-            push(TextEvent::Preedit(String::new()));
+            push(TextEvent::Preedit(String::new(), None));
             let _: () = msg_send![field, setText: std::ptr::null::<AnyObject>()];
         } else {
             let preedit = rust_string(msg_send![field, textInRange: marked]);
-            push(TextEvent::Preedit(preedit));
+            push(TextEvent::Preedit(preedit, None));
         }
     }
 }

@@ -70,8 +70,16 @@ pub(crate) fn title_bar_insets(window: &Window) -> TitleBarInsets {
             return TitleBarInsets::default();
         };
         let mask: usize = msg_send![ns_window, styleMask];
-        if mask & FULL_SIZE_CONTENT_VIEW == 0 || mask & FULL_SCREEN != 0 {
+        if mask & TITLED == 0 || mask & FULL_SCREEN != 0 {
             return TitleBarInsets::default();
+        }
+        // winit replaces the style mask when restoring decorations. Reapply the integrated
+        // bar once the window is titled again, including after leaving full screen.
+        if mask & FULL_SIZE_CONTENT_VIEW == 0 {
+            let _: () = msg_send![ns_window, setStyleMask: mask | FULL_SIZE_CONTENT_VIEW];
+            let _: () = msg_send![ns_window, setTitlebarAppearsTransparent: Bool::YES];
+            let _: () = msg_send![ns_window, setTitleVisibility: 1_isize]; // NSWindowTitleHidden
+            let _: Bool = msg_send![ns_window, makeFirstResponder: view];
         }
         let frame: CGRect = msg_send![ns_window, frame];
         let content: CGRect = msg_send![ns_window, contentLayoutRect];
@@ -136,6 +144,22 @@ struct CGSize {
 // SAFETY: matches CoreGraphics' 64-bit `CGSize`: two `double`s, `#[repr(C)]`, same order.
 unsafe impl Encode for CGSize {
     const ENCODING: Encoding = Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]);
+}
+
+/// Whether `window` is full screen, including while its transition is still running.
+pub(crate) fn is_fullscreen(window: &Window) -> bool {
+    let Some(view) = ns_view(window) else {
+        return false;
+    };
+    // SAFETY: public AppKit methods on a live view's window, on the main thread.
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        let Some(ns_window) = ns_window.as_ref() else {
+            return false;
+        };
+        let mask: usize = msg_send![ns_window, styleMask];
+        mask & FULL_SCREEN != 0
+    }
 }
 
 /// Whether `window` is zoomed. The system tells only for a window with a title bar that may be

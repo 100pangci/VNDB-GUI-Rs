@@ -13,6 +13,7 @@ fn what_is_dragged_out_reads_as_what_a_window_takes_and_ends_as_the_system_asks(
     let out = DragOut {
         text: Some("a\nb".into()),
         files: vec![PathBuf::from(r"C:\x\a.txt"), PathBuf::from(r"C:\x\ü b.txt")],
+        later: None,
     };
     let data: IDataObject = Data::new(&out).into();
 
@@ -44,4 +45,21 @@ fn what_is_dragged_out_reads_as_what_a_window_takes_and_ends_as_the_system_asks(
             DRAGDROP_S_CANCEL
         );
     }
+}
+
+#[test]
+fn deferred_files_are_made_when_asked_for_not_when_asked_about() {
+    let made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = made.clone();
+    let out = DragOut::files_later(1, move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        vec![PathBuf::from(r"C:\x\a.txt")]
+    });
+    let data: IDataObject = Data::new(&out).into();
+    // Passing over a window only asks which formats there are.
+    assert!(kinds_of(&data).files);
+    assert_eq!(made.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(files_of(&data), [PathBuf::from(r"C:\x\a.txt")]);
+    assert_eq!(files_of(&data), [PathBuf::from(r"C:\x\a.txt")]);
+    assert_eq!(made.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

@@ -17,7 +17,7 @@ use winit::window::{
 use super::runner::Event;
 use super::touch::Touch;
 use super::{App, Appearance, Options, TextScale, Waker};
-use crate::context::{Context, FrameOutput};
+use crate::context::{Context, FrameOutput, MOMENTUM_HANDOFF};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::drag_out::drag_image;
 use crate::drag_out::{DragEnd, DragOut};
@@ -28,9 +28,6 @@ use crate::platform::{self, Instant, MOBILE, Native, screens};
 use crate::theme::Theme;
 use crate::window::{Attention, Window};
 use crate::wrap;
-
-/// Momentum that starts this soon after a finger lifts from a trackpad goes on with its gesture.
-const MOMENTUM_HANDOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Whether a window without decorations is resized by its edges here, in [`EDGE`]. macOS does
 /// it itself, and the web and mobile have no windows to resize.
@@ -171,6 +168,11 @@ pub(super) struct View {
     pub(super) cursor: CursorIcon,
     /// Whether the window keeps alpha: asked for in the options and shown by the system.
     pub(super) transparent: bool,
+    /// The decoration setting, initially from the options and then as last requested.
+    decorations: bool,
+    /// The decoration setting last sent to the window. It trails `decorations` while full
+    /// screen, where the change waits for the window to leave.
+    applied_decorations: bool,
     /// Whether the pointer goes through the window, as last sent to it.
     click_through: bool,
     /// The edge of a window without decorations under the pointer, which a press resizes by.
@@ -213,6 +215,9 @@ pub(super) struct View {
     pub(super) ime_area: Option<(Rect, f64)>,
     /// IME target of the previous frame.
     pub(super) ime_target: Option<Id>,
+    /// Whether the platform handled the IME on the previous frame (iOS, Android, and CPUI's XIM
+    /// client on X11); false means winit does.
+    ime_handled: bool,
     pub(super) touch: Touch,
     /// A finger just lifted: clear the pointer after this frame, as touch has no hover.
     pub(super) lifted: bool,
@@ -265,6 +270,16 @@ impl Asked {
     }
 }
 
+/// Filters repeated requests and windows whose decorations cannot change.
+fn decoration_change(current: bool, wanted: Option<bool>, transparent: bool) -> Option<bool> {
+    wanted.filter(|&value| {
+        value != current
+            && !MOBILE
+            && !cfg!(target_arch = "wasm32")
+            && !(cfg!(windows) && transparent)
+    })
+}
+
 impl View {
     /// The system window is created later.
     pub(super) fn new(key: Window, options: Options, style: Style, shared: &Shared) -> View {
@@ -286,6 +301,8 @@ impl View {
             desktop && options.centered && options.position.is_none() && !options.fills_screen();
         View {
             key,
+            decorations: options.decorations,
+            applied_decorations: options.decorations,
             options,
             ctx,
             surface: None,
@@ -313,6 +330,7 @@ impl View {
             ime: None,
             ime_area: None,
             ime_target: None,
+            ime_handled: false,
             touch: Touch::default(),
             lifted: false,
             wheel_ended: None,
@@ -376,19 +394,19 @@ impl View {
 
     /// Whether the content extends into the title bar, which a window has only with decorations.
     fn integrated(&self) -> bool {
-        self.options.integrated_title_bar && self.options.decorations
+        self.options.integrated_title_bar && self.decorations
     }
 
     /// Whether the window has the system's title bar and border. Windows shows a `transparent`
     /// window, which keeps alpha, from a bitmap that covers all of it.
     fn decorated(&self, transparent: bool) -> bool {
-        self.options.decorations && !(cfg!(windows) && transparent)
+        self.decorations && !(cfg!(windows) && transparent)
     }
 
     /// Whether the window keeps the system's sizing frame outside its content: on Windows, one
     /// without decorations that the user may resize, unless it keeps alpha.
     pub(super) fn has_sizing_frame(&self, transparent: bool) -> bool {
-        cfg!(windows) && !self.options.decorations && self.options.resizable && !transparent
+        cfg!(windows) && !self.decorations && self.options.resizable && !transparent
     }
 
     /// Created invisible; shown after the first frame. `transparent` tells whether the window
@@ -599,6 +617,14 @@ impl View {
         let window = Arc::clone(&surface.window);
         if startup {
             shared.mark("first frame drawn");
+        }
+        // Apply before a size request so it includes the right frame.
+        if let Some(decorations) =
+            decoration_change(self.decorations, output.decorations, self.transparent)
+        {
+            self.decorations = decorations;
+            self.track_edge(None);
+            self.apply_decorations(&window);
         }
         // Placed before it shows, so as not to show where it was first.
         if let Some((x, y)) = output.window_position.filter(|_| !MOBILE) {
@@ -850,6 +876,9 @@ impl View {
             }
             return;
         }
+        if let Some(window) = self.window().cloned() {
+            self.apply_decorations(&window);
+        }
         if let Some(surface) = &mut self.surface {
             surface.renderer.resize();
         }
@@ -895,13 +924,35 @@ impl View {
         self.ctx.set_window_maximized(maximized);
     }
 
+    /// Sends a decoration change to the window. A window that is full screen takes it when it
+    /// leaves, as winit restores the style mask as it exits and would drop the change.
+    fn apply_decorations(&mut self, window: &WinitWindow) {
+        if self.decorations == self.applied_decorations || platform::is_fullscreen(window) {
+            return;
+        }
+        self.applied_decorations = self.decorations;
+        #[cfg(windows)]
+        if self.options.resizable {
+            platform::set_sizing_frame(window, !self.decorations);
+        }
+        window.set_decorations(self.decorations);
+        if let Some(surface) = &mut self.surface {
+            surface.renderer.resize();
+        }
+        if self.options.integrated_title_bar {
+            self.sync_insets();
+        }
+        window.request_redraw();
+    }
+
     /// Whether a press on an edge resizes the window: one without decorations that the user may
-    /// resize, not while it fills the screen or a press that began elsewhere is held.
+    /// resize, not while it fills the screen or a mouse button is held.
     fn resizes_by_edges(&self) -> bool {
         RESIZES_BY_EDGES
             && !self.decorated(self.transparent)
             && self.options.resizable
             && !self.ctx.input.down
+            && !self.ctx.input.middle_down
             && (self.window()).is_some_and(|w| w.fullscreen().is_none() && !w.is_maximized())
     }
 
@@ -975,15 +1026,22 @@ impl View {
         let ime_area = output
             .ime_area
             .map(|a| Rect::new(a.x * zoom, a.y * zoom, a.w * zoom, a.h * zoom));
-        if platform::sync_text_field(&window, output.ime, ime_area, switched) {
+        let handled = platform::sync_text_field(&window, output.ime, ime_area, switched);
+        // The platform stopped handling the IME (for example, CPUI's XIM connection failed):
+        // winit may still have it disabled, so sync it again.
+        let resumed = std::mem::replace(&mut self.ime_handled, handled) && !handled;
+        if handled {
             return;
         }
-        if changed || switched {
+        if changed || switched || resumed {
             if trace && switched {
                 eprintln!("cpui: ime reset");
             }
             if switched {
                 window.set_ime_allowed(false);
+                self.ime_area = None;
+            }
+            if resumed {
                 self.ime_area = None;
             }
             window.set_ime_allowed(output.ime);
@@ -1012,8 +1070,12 @@ impl View {
         };
         let mut changed = false;
         let zoom = self.ctx.zoom();
-        if self.integrated() {
-            let bar = platform::title_bar_insets(&window);
+        if self.options.integrated_title_bar {
+            let bar = if self.integrated() {
+                platform::title_bar_insets(&window)
+            } else {
+                Default::default()
+            };
             let bar = if zoom != 1.0 {
                 crate::window::TitleBarInsets::new(
                     bar.left / zoom,
@@ -1107,10 +1169,11 @@ impl View {
         let scale = self.input_scale() as f32;
         let (x, y) = self.turned(-motion.pan.0 / scale, -motion.pan.1 / scale);
         let input = &mut self.ctx.input;
+        input.scroll_began |= motion.began;
+        input.scroll_ended |= motion.ended;
         if (x, y) != (0.0, 0.0) {
             input.scroll_x += x;
             input.scroll += y;
-            input.scroll_began |= motion.began;
             input.scroll_at.get_or_insert(Instant::now());
         }
         if motion.zoom != 1.0
@@ -1227,6 +1290,9 @@ impl View {
                 button: MouseButton::Middle,
                 ..
             } => {
+                if state == ElementState::Pressed {
+                    self.track_edge(None);
+                }
                 let input = &mut self.ctx.input;
                 input.touch = false;
                 match state {
@@ -1298,11 +1364,15 @@ impl View {
                 // A finger touching a trackpad starts a gesture, where the platform tells; the
                 // momentum that starts as it lifts goes on with it.
                 let now = Instant::now();
-                let handoff = (x, y) != (0.0, 0.0)
+                let handoff = phase == TouchPhase::Started
                     && (self.wheel_ended)
                         .is_some_and(|at| now.saturating_duration_since(at) < MOMENTUM_HANDOFF);
                 self.ctx.input.scroll_began |= phase == TouchPhase::Started && !handoff;
-                self.wheel_ended = (phase == TouchPhase::Ended).then_some(now);
+                self.ctx.input.scroll_ended |=
+                    matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled);
+                if phase == TouchPhase::Ended {
+                    self.wheel_ended = Some(now);
+                }
                 self.ctx.input.scroll_at.get_or_insert(now);
                 self.ctx.input.scroll_x += x;
                 self.ctx.input.scroll += y;
@@ -1333,6 +1403,15 @@ impl View {
                 ..
             } => {
                 let event = platform::key_event(event);
+                // The input method CPUI owns (X11) sees the key first and may consume it.
+                if !is_synthetic
+                    && let Some(window) = self.window().cloned()
+                    && platform::ime_key(&window, event.state == ElementState::Pressed)
+                {
+                    self.touched = true;
+                    self.redraw();
+                    return;
+                }
                 // Alt + Space shows the window menu, which winit keeps from the system (Windows).
                 let space = winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Space);
                 let window_menu = cfg!(windows)
@@ -1382,6 +1461,9 @@ impl View {
                     // Losing it drops a press or drag the window may never see the end of.
                     self.ctx.set_window_focused(focused);
                     self.redraw();
+                }
+                if let Some(window) = self.window().cloned() {
+                    platform::ime_focus(&window, focused);
                 }
                 // Activated while a file dialog is open (taskbar, Alt+Tab): raise the dialog.
                 #[cfg(windows)]
@@ -1622,6 +1704,23 @@ fn named_key(key: NamedKey) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decorations_change_only_when_the_setting_changes() {
+        assert_eq!(decoration_change(true, None, false), None);
+        for current in [true, false] {
+            assert_eq!(decoration_change(current, Some(current), false), None);
+            let supported = !MOBILE && !cfg!(target_arch = "wasm32");
+            assert_eq!(
+                decoration_change(current, Some(!current), false),
+                supported.then_some(!current)
+            );
+            assert_eq!(
+                decoration_change(current, Some(!current), true),
+                (supported && !cfg!(windows)).then_some(!current)
+            );
+        }
+    }
 
     #[test]
     fn an_old_dialog_cannot_consume_a_new_request_with_the_same_id() {

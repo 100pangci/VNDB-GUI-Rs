@@ -24,7 +24,7 @@ pub(crate) use caption::set_maximize_button;
 pub(crate) use drag::drag_out;
 pub(crate) use drop::DropTarget;
 pub(crate) use file_dialog::{raise as raise_file_dialog, show as show_file_dialog};
-pub(crate) use frame::{keep_sizing_frame, request_inner_size};
+pub(crate) use frame::{keep_sizing_frame, request_inner_size, set_sizing_frame};
 pub(crate) use frame_clock::FrameClock;
 pub(crate) use ime::place_composition;
 pub(crate) use rescale::follow as follow_suggested_place;

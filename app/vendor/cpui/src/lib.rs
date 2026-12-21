@@ -149,10 +149,10 @@ pub use app::{App, AppControl, Appearance, Error, Options, TextScale, Waker, run
 pub use clipboard::ClipboardImage;
 pub use context::{Context, FrameOutput};
 pub use cpui_render::{
-    Color, ColorStop, Corners, Covered, Direction as TextDirection, FillRule, Font, FontError,
-    FontKind, FontSet, FontSpec, FontStack, FontSystem, FontWeight, FontWeights, Frame,
-    GenericFamily, GradientShape, LineCap, LineJoin, Metrics, Path, Rect, Snapshot, Stroke,
-    StrokeStyle, SubpixelOrder, TextAntialias, TextCluster,
+    CellSpan, Color, ColorStop, Corners, Covered, Direction as TextDirection, FillRule, Font,
+    FontError, FontFeature, FontFeatures, FontKind, FontSet, FontSpec, FontStack, FontSystem,
+    FontWeight, FontWeights, Frame, GenericFamily, GradientShape, LineCap, LineJoin, Metrics, Path,
+    Rect, Snapshot, Stroke, StrokeStyle, SubpixelOrder, TextAntialias, TextCluster,
 };
 pub use date::{Date, Time};
 pub use drag_out::{DragEnd, DragOut};
@@ -162,7 +162,7 @@ pub use input::{CursorIcon, Input, Key, KeyCode, Mods, Pinch, Shortcut};
 pub use inspect::{FocusChange, FocusVia, FrameTiming};
 pub use layout::{Place, Side};
 pub use locale::{Locale, preferred_languages};
-pub use motion::{Easing, Motion};
+pub use motion::{Easing, Motion, MotionEffect, MotionEffects, Spring};
 
 /// Looks up a message of the installed [translations](i18n::Translations) in the current
 /// language, with arguments as `name = value`. The result displays as the translated text, so
@@ -208,7 +208,7 @@ pub use ui::{
     Drawer, DropTarget, DropdownMenu, Element, Empty, Field, FloatingPanel, Form, HoverCard, Icon,
     IconCategory, IconName, IconSource, Image, Ime, Kbd, KeyedList, List, Menu, MenuBar, MenuItem,
     Num, NumberInput, Pagination, Painter, Popover, Progress, Radio, RadioGroup, RadioGroupUi,
-    RadioItem, RangeSlider, Reorderable, Resizable, ResizableSecond, Response, RichText,
+    RadioItem, RangeSlider, Reorderable, Resizable, ResizableSecond, Response, Reveal, RichText,
     RichTextUi, ScrollMetrics, Scrollbar, Segmented, SegmentedItem, SegmentedUi, Select, Sheet,
     SidebarItem, Slider, Sort, SortDirection, Spinner, StepItem, Steps, StepsUi, Submenu, Switch,
     Table, TableColumn, TableResponse, TableRow, Tabs, Text, TextInput, TextRun, TextSelection,

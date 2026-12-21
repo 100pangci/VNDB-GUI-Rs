@@ -908,7 +908,9 @@ impl Options {
         self
     }
 
-    /// Sets whether the window has the system's title bar and border.
+    /// Sets whether the window opens with the system's title bar and border.
+    ///
+    /// Change this later with [`Ui::set_decorations`](crate::Ui::set_decorations).
     ///
     /// Without them, let a part of the interface move the window with
     /// [`Container::drag_window`](crate::Container::drag_window), and draw the window's buttons

@@ -772,6 +772,9 @@ pub struct Input {
     /// scroll that follows starts in the innermost area that can move, and keeps to it. Without
     /// it, a pause between scrolls starts a gesture.
     pub scroll_began: bool,
+    /// A trackpad gesture or its momentum ended this frame, where the platform tells. Momentum
+    /// that starts just after still belongs to its gesture; the next direct gesture starts afresh.
+    pub scroll_ended: bool,
     /// When the first scroll of this frame arrived, `None` for the frame time. A wheel's glide
     /// starts from it, not from when the frame reads it.
     pub scroll_at: Option<crate::platform::Instant>,
@@ -1032,7 +1035,12 @@ impl Input {
         (self.middle_pressed, self.middle_released) = (false, false);
         (self.back, self.forward) = (false, false);
         (self.scroll, self.scroll_x, self.touch_scroll) = (0.0, 0.0, false);
-        (self.scroll_notches, self.scroll_began, self.scroll_at) = (false, false, None);
+        (
+            self.scroll_notches,
+            self.scroll_began,
+            self.scroll_ended,
+            self.scroll_at,
+        ) = (false, false, false, None);
         (self.pinch, self.wheel_control) = (None, false);
         self.keys.clear();
         self.key_text.clear();

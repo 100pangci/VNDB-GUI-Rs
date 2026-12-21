@@ -1,4 +1,4 @@
-use super::Easing;
+use super::{Easing, Spring, SpringValue};
 
 const ALL: [Easing; 5] = [
     Easing::Linear,
@@ -75,4 +75,31 @@ fn steep_and_flat_bezier_curves_are_solved() {
         wide.at(0.3),
         Easing::CubicBezier(0.0, 0.0, 1.0, 1.0).at(0.3)
     );
+}
+
+#[test]
+fn a_critically_damped_spring_settles_from_rest_without_overshoot() {
+    let spring = Spring::critically_damped();
+    let mut value = SpringValue::at(0.0);
+    let mut steps = 0;
+    while steps < 600 && !value.step(1.0, 1.0 / 120.0, spring) {
+        assert!(
+            (0.0..=1.0).contains(&value.value) && value.velocity >= 0.0,
+            "step {steps}: {} at {}",
+            value.value,
+            value.velocity
+        );
+        steps += 1;
+    }
+    assert!(steps < 120, "took {steps} steps");
+    assert_eq!(value.value, 1.0);
+}
+
+#[test]
+fn a_long_pause_settles_a_spring_cleanly() {
+    let spring = Spring::critically_damped();
+    let mut value = SpringValue::at(0.0);
+    value.step(1.0, 0.016, spring);
+    assert!(value.step(1.0, 30.0, spring));
+    assert_eq!(value.value, 1.0);
 }

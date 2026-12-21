@@ -17,6 +17,7 @@ use crate::context::{DialogFocus, DialogState};
 use crate::id::Id;
 use crate::input::{Key, KeySet, Shortcut};
 use crate::layout::{FLOAT_GAP, Place, Side};
+use crate::motion::MotionEffect;
 use crate::platform::Instant;
 use crate::style::{Align, Edges, Sizing, Style};
 
@@ -474,6 +475,45 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Fades a temporary subtree in and out, keeping it inert while it fades out.
+    ///
+    /// The content declared with [`Reveal::children`] is built while `open` or while it fades
+    /// out. Once closed, it stays drawn for the fade, but takes no pointer input, is skipped by
+    /// Tab and assistive technology, and focus inside it is cleared. It is not built once fully
+    /// hidden. Reopening while it fades out resumes from the progress it shows; with motion or
+    /// the `Popup` motion effect off it closes at once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut open = true;
+    /// # let mut pinned = false;
+    /// # cpui::doctest::show(move |ui| {
+    /// let tools = ui.button("Tools").response();
+    /// if tools.clicked() {
+    ///     open = !open;
+    /// }
+    /// ui.reveal("tools", open)
+    ///     .restore_focus(&tools)
+    ///     .children(|ui, shown| {
+    ///         ui.row().opacity(shown).children(|ui| {
+    ///             if ui.button("Pin").clicked() {
+    ///                 pinned = !pinned;
+    ///             }
+    ///         });
+    ///     });
+    /// # });
+    /// ```
+    pub fn reveal(&mut self, key: impl Hash, open: bool) -> Reveal<'_, 'a> {
+        let id = self.parent.with(("reveal", key));
+        Reveal {
+            ui: self,
+            id,
+            open,
+            restore: None,
+        }
+    }
+
     /// Opens the dialog `key`; [`Ui::dialog`] or [`Ui::alert_dialog`] shows it from the next pass.
     ///
     /// However the dialog, sheet or drawer closes, focus then goes back to the widget that had
@@ -857,18 +897,24 @@ impl<'a> Ui<'a> {
     /// How far the dialog `id` is shown, from 0 to 1: it fades in as it opens and out once
     /// closed. At 0 it is not drawn.
     fn dialog_shown(&mut self, id: Id, open: bool) -> f32 {
-        self.ctx.fade(id, 0, open, REVEAL)
+        self.ctx.fade_effect(id, 0, open, REVEAL, MotionEffect::Popup)
     }
 
     /// How far the floating panel of `key` is shown, from 0 to 1: it fades in as it opens and
     /// out once closed. At 0 it is not drawn.
     pub(crate) fn float_shown(&mut self, key: Id, open: bool) -> f32 {
-        self.ctx.fade(key.with("shown"), 0, open, 1.0)
+        self.ctx.fade_effect(key.with("shown"), 0, open, 1.0, MotionEffect::Popup)
     }
 
     /// Runs `f`, which declares a panel. Once closed, while it fades out, nothing in it takes
     /// input or focus or is told to assistive technology, and focus left in it is gone.
     pub(crate) fn inert_unless<R>(&mut self, open: bool, f: impl FnOnce(&mut Ui<'a>) -> R) -> R {
+        self.inert_unless_with(open, f).0
+    }
+
+    /// Like [`Self::inert_unless`], also returning whether focus was inside the closed subtree
+    /// and was cleared.
+    fn inert_unless_with<R>(&mut self, open: bool, f: impl FnOnce(&mut Ui<'a>) -> R) -> (R, bool) {
         let ctx = &mut *self.ctx;
         let before = (ctx.widgets.len(), ctx.focusables.len(), ctx.access.len());
         let focus = if open { ctx.focus } else { ctx.focus.take() };
@@ -876,15 +922,21 @@ impl<'a> Ui<'a> {
         self.inert |= !open;
         let result = f(self);
         self.inert = inert;
+        let mut cleared = false;
         if !open {
             let ctx = &mut *self.ctx;
             let inside = ctx.widgets[before.0..].iter().any(|&(id, _)| Some(id) == focus);
             ctx.widgets.truncate(before.0);
             ctx.focusables.truncate(before.1);
             ctx.access.truncate(before.2);
-            ctx.focus = if inside { None } else { focus };
+            ctx.focus = if inside {
+                cleared = true;
+                None
+            } else {
+                focus
+            };
         }
-        result
+        (result, cleared)
     }
 
     /// The panel of a dialog `width` wide: in the middle of the window, fading and rising in
@@ -1115,7 +1167,7 @@ impl<'a> Popover<'_, 'a> {
         // Menu items in it can open submenus.
         let panel = ui.peek_id(Kind::Overlay);
         let ((result, panel, node), _) = ui.inert_unless(open, |ui| {
-            ui.menu_scope(panel, |ui| ui.panel_layer(place, style, FLOAT_GAP, f))
+            ui.menu_scope(panel, |ui| ui.menu_body(panel, place, style, f))
         });
         if ui.chosen && open {
             ui.ctx.popups.remove(&id);
@@ -1126,6 +1178,99 @@ impl<'a> Popover<'_, 'a> {
         }
         ui.describe(panel, node, accesskit::Role::Group);
         Some(result)
+    }
+}
+
+/// A temporary subtree that fades out while inert after it closes, created by [`Ui::reveal`].
+///
+/// # Examples
+///
+/// ```
+/// # let mut open = true;
+/// # cpui::doctest::show(move |ui| {
+/// let tools = ui.button("Tools").response();
+/// if tools.clicked() {
+///     open = !open;
+/// }
+/// ui.reveal("tools", open).children(|ui, shown| {
+///     ui.row().opacity(shown).children(|ui| {
+///         ui.button("Pin");
+///     });
+/// });
+/// # });
+/// ```
+#[must_use = "a reveal is declared by `children`"]
+pub struct Reveal<'u, 'a> {
+    ui: &'u mut Ui<'a>,
+    id: Id,
+    open: bool,
+    restore: Option<Response>,
+}
+
+impl<'a> Reveal<'_, 'a> {
+    /// Gives focus back to `trigger` when the content closes with focus inside it. Focus
+    /// elsewhere stays where it is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut open = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// let tools = ui.button("Tools").response();
+    /// if tools.clicked() {
+    ///     open = !open;
+    /// }
+    /// ui.reveal("tools", open)
+    ///     .restore_focus(&tools)
+    ///     .children(|ui, shown| {
+    ///         ui.row().opacity(shown).children(|ui| {
+    ///             ui.button("Pin");
+    ///         });
+    ///     });
+    /// # });
+    /// ```
+    pub fn restore_focus(mut self, trigger: &Response) -> Self {
+        self.restore = Some(*trigger);
+        self
+    }
+
+    /// Declares the content with `f` while it shows, giving how far it is shown (0–1) to draw
+    /// it. Returns the result of `f` while open, or `None` while closing or hidden.
+    ///
+    /// While closing, `f` still runs so that the content can be drawn, but nothing in it takes
+    /// pointer input, is reached by Tab, or is exposed to assistive technology.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut open = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.reveal("tools", open).children(|ui, shown| {
+    ///     ui.column().opacity(shown).children(|ui| {
+    ///         ui.button("Pin");
+    ///     });
+    /// });
+    /// # });
+    /// ```
+    pub fn children<R>(self, f: impl FnOnce(&mut Ui<'a>, f32) -> R) -> Option<R> {
+        let Reveal {
+            ui,
+            id,
+            open,
+            restore,
+        } = self;
+        let shown = ui.ctx.fade_effect(id, 0, open, 1.0, MotionEffect::Popup);
+        if shown <= 0.0 {
+            return None;
+        }
+        let (result, focus_cleared) = ui.inert_unless_with(open, |ui| f(ui, shown));
+        if open {
+            return Some(result);
+        }
+        if focus_cleared && let Some(trigger) = restore {
+            ui.focus(&trigger);
+        }
+        None
     }
 }
 
@@ -1424,7 +1569,7 @@ impl<'a> ContextMenu<'_, 'a> {
             (ui.ctx).claim_keys(KeySet::of(&[Key::Up, Key::Down]));
         }
         let at = ui.local(key, || (0.0, 0.0));
-        let place = Place::At(at.0, at.1);
+        let place = Place::At(at.0, at.1).at_pointer();
         let style = |s: Style| s.min_w(MENU_MIN_WIDTH).opacity(shown);
         let (result, outcome) = ui.inert_unless(open, |ui| {
             ui.menu_panel(place, style, accesskit::Role::Menu, f)
@@ -1927,7 +2072,8 @@ impl<'a> Drawer<'_, 'a> {
                 ui.dismiss_dialog(self.id);
                 open = false;
             } else if open && drag.down > 0.0 {
-                drag.down = ui.ctx.animate_length(self.id, 1, 0.0, REVEAL);
+                drag.down =
+                    ui.ctx.animate_length_effect(self.id, 1, 0.0, REVEAL, MotionEffect::Popup);
             }
         }
         let shown = ui.dialog_shown(self.id, open);

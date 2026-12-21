@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "cpui"
-version = "0.4.0"
+version = "0.4.3"
 authors = [
     "Chenyme",
     "DEEIX AI",
@@ -119,11 +119,11 @@ version = "0.25"
 version = "0.34"
 
 [dependencies.cpui-icons]
-version = "0.4.0"
+version = "0.4.3"
 default-features = false
 
 [dependencies.cpui-render]
-version = "0.4.0"
+version = "0.4.3"
 
 [dependencies.fluent-bundle]
 version = "0.16"
@@ -176,6 +176,9 @@ default-features = false
 [dev-dependencies.accesskit_consumer]
 version = "0.39"
 
+[target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))'.dependencies.encoding_rs]
+version = "0.8"
+
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))'.dependencies.wayland-backend]
 version = "0.3"
 features = ["client_system"]
@@ -194,6 +197,11 @@ default-features = false
 
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))'.dependencies.x11rb]
 version = "0.13"
+default-features = false
+
+[target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))'.dependencies.zed-xim]
+version = "0.4.0-zed"
+features = ["x11rb-client"]
 default-features = false
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.js-sys]

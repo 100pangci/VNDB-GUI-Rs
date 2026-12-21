@@ -199,9 +199,11 @@ fn paint_rounded_clip<A: App>(
     let node = &ctx.tree.nodes[i];
     let style = &node.style;
     let scale = frame.scale();
+    let inside = ring_inside(ctx, i);
     if style.has_outset() {
         in_place(ctx, frame, i, |frame, rect, clip| {
-            decorate_outer(frame, style, boxed(style, rect, scale), clip, false)
+            let rect = boxed(style, rect, frame.scale());
+            decorate_outer(frame, style, rect, clip, inside)
         });
     }
     let border = style.border.filter(|&(w, c)| w > 0.0 && c.a > 0.0);
@@ -222,7 +224,7 @@ fn paint_rounded_clip<A: App>(
                     frame.rect_clipped(rect, 0.0, bg, clip);
                 }
                 if let Some(gradient) = style.gradient {
-                    let w = solid_width(style, scale);
+                    let w = solid_width(style, frame.scale());
                     let (stops, n) = gradient.stops();
                     let inner = rect.inset(w, w);
                     frame.fill_gradient(inner, 0.0, gradient.shape, &stops[..n], clip);
@@ -231,17 +233,24 @@ fn paint_rounded_clip<A: App>(
             });
         }
         paint_range(ctx, frame, app, layer, i + 1, node.end as usize);
-        if let Some((w, color)) = border {
-            let w = line_width(w, scale);
+        if border.is_some() || inside {
             in_place(ctx, frame, i, |frame, rect, clip| {
-                let rect = boxed(style, rect, scale);
-                match style.border_style {
-                    BorderStyle::Solid => {
-                        paint_clipped_border(frame, rect, style.radius, w, color, clip)
+                // Under a subtree scale the frame's scale is the display scale times it.
+                let scale = frame.scale();
+                if let Some((w, color)) = border {
+                    let w = line_width(w, scale);
+                    let rect = boxed(style, rect, scale);
+                    match style.border_style {
+                        BorderStyle::Solid => {
+                            paint_clipped_border(frame, rect, style.radius, w, color, clip)
+                        }
+                        broken => {
+                            paint_broken_border(frame, rect, style.radius, (w, color, broken), clip)
+                        }
                     }
-                    broken => {
-                        paint_broken_border(frame, rect, style.radius, (w, color, broken), clip)
-                    }
+                }
+                if inside {
+                    paint_inset_ring(frame, style, rect, clip);
                 }
             });
         }
@@ -550,7 +559,14 @@ fn paint_node<A: App>(
         }
     }
     // Over what the node draws, such as a canvas's own hover fill.
-    if let Some((w, color)) = style.ring.filter(|_| inside) {
+    if inside {
+        paint_inset_ring(frame, style, rect, clip);
+    }
+}
+
+/// Strokes the ring of `style` inside the box at `rect`.
+fn paint_inset_ring(frame: &mut Frame<'_>, style: &Style, rect: Rect, clip: Rect) {
+    if let Some((w, color)) = style.ring {
         let middle = boxed(style, rect, frame.scale()).inset(w / 2.0, w / 2.0);
         let path = Stroke::rounded_rect(middle, style.radius.map(|r| (r - w / 2.0).max(0.0)));
         frame.stroke(&path, w, color, clip);

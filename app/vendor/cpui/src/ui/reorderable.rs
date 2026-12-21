@@ -9,6 +9,7 @@ use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeyCode, KeySet};
 use crate::layout::Place;
+use crate::motion::MotionEffect;
 use crate::style::{Length, Style};
 use cpui_render::Corners;
 
@@ -227,21 +228,20 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
             None => Box::default(),
         };
         let mut moved = None;
-        // A drop moves the carried item; a drag ended otherwise, as by Escape, puts it back.
-        if let Some(lift) = order.lift {
+        // The carried item ends when its drag is dropped, or ended otherwise, as by Escape. A drop
+        // is committed below, once the list and the pointer of this pass are known.
+        let mut ended = None;
+        if order.lift.is_some() {
             let ours =
                 |d: &ActiveDrag| d.payload.downcast_ref::<Lifted>().is_some_and(|l| l.0 == id);
             match ui.ctx.drag.as_ref().filter(|d| ours(d)).map(|d| d.dropped) {
                 Some(false) => {}
                 dropped => {
-                    if dropped == Some(true) {
+                    let dropped = dropped == Some(true);
+                    if dropped {
                         (ui.ctx.drag, ui.ctx.settle) = (None, true);
-                        if lift.from != lift.to {
-                            move_item(items, lift.from, lift.to);
-                            moved = Some((lift.from, lift.to));
-                        }
                     }
-                    (order.lift, order.landing, order.settling) = (None, Some(lift.item), true);
+                    ended = Some(dropped);
                 }
             }
         }
@@ -311,6 +311,19 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
             }
             lift.to = to;
         }
+        if let Some(dropped) = ended {
+            // A drop moves the carried item to the slot found above, in the list as it is now. A
+            // drop whose item is gone, or a drag ended otherwise, moves nothing.
+            if let Some(lift) = order.lift.take() {
+                if dropped && lift.from != lift.to {
+                    move_item(items, lift.from, lift.to);
+                    move_item(&mut laid, lift.from, lift.to);
+                    moved = Some((lift.from, lift.to));
+                }
+                order.landing = Some(lift.item);
+            }
+            order.settling = true;
+        }
         // The order shown: the carried item at the place it would take. Items slide when it
         // changes, and while they do; otherwise they follow their size at once.
         let mut shown = std::mem::take(&mut order.shown);
@@ -342,7 +355,9 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
                         ui.ctx.hold_length(item, 0, at);
                         at
                     }
-                    None => ui.ctx.animate_length(item, 0, slot, REVEAL),
+                    None => {
+                        ui.ctx.animate_length_effect(item, 0, slot, REVEAL, MotionEffect::Reorder)
+                    }
                 };
                 let landed = carried.is_none() && (at - slot).abs() <= 0.5;
                 sliding |= carried.is_none() && !landed;
@@ -350,7 +365,13 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
                     order.landing = None;
                 }
                 // Raised while carried, settling as it lands.
-                let raised = ui.ctx.animate_slower(item, 1, f32::from(carried.is_some()), REVEAL);
+                let raised = ui.ctx.animate_slower_effect(
+                    item,
+                    1,
+                    f32::from(carried.is_some()),
+                    REVEAL,
+                    MotionEffect::Reorder,
+                );
                 let empty = if row {
                     Style::default().w(size)
                 } else {
@@ -362,7 +383,7 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
                 continue;
             }
             let at = match order.settling {
-                true => ui.ctx.animate_length(item, 0, slot, REVEAL),
+                true => ui.ctx.animate_length_effect(item, 0, slot, REVEAL, MotionEffect::Reorder),
                 false => {
                     ui.ctx.hold_length(item, 0, slot);
                     slot

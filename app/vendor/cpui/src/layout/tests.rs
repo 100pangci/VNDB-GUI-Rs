@@ -284,7 +284,7 @@ fn a_menu_at_a_point_opens_up_and_left_when_it_does_not_fit() {
     let place = |(x, y): (f32, f32), (w, h): (f32, f32)| {
         let mut t = Tree::default();
         t.open(fixed(400.0, 300.0));
-        let menu = t.open_float(Style::default(), Place::At(x, y));
+        let menu = t.open_pointer_float(Style::default(), Place::At(x, y));
         t.leaf(fixed(w, h), (0.0, 0.0));
         t.close();
         t.layout();

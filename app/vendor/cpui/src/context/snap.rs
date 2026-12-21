@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::{Context, ScrollState};
 use crate::id::Id;
 use crate::inertia::Inertia;
+use crate::motion::MotionEffect;
 use crate::style::Align;
 
 /// How long a wheel or trackpad has not scrolled an area before it snaps; momentum after a
@@ -59,7 +60,7 @@ impl Context {
             if (delta * self.scale).abs() < 0.5 {
                 continue;
             }
-            if self.theme.motion > 0.0 {
+            if self.theme.motion_enabled(MotionEffect::Scroll) {
                 self.inertia[axis].snap(id, delta, now, self.dt);
                 self.repaint = true;
             } else if let Some(state) = self.scroll.get_mut(&id) {
