@@ -8,6 +8,7 @@ use super::Context;
 use crate::action::Keymap;
 use crate::app::{Appearance, TextScale, Waker};
 use crate::locale::Locale;
+use crate::motion::MotionEffect;
 use crate::theme::{TEXT_SCALES, Theme};
 use crate::window::Window;
 
@@ -292,7 +293,9 @@ impl Context {
         self.settle = true;
         // Once something is on screen, colors fade from what it shows; sizes change at once.
         let recolored = theme.blend(&shown, 0.0) != shown;
-        let fades = theme.motion > 0.0 && self.painted_with.is_some() && recolored;
+        let fades = theme.motion_enabled(MotionEffect::Feedback)
+            && self.painted_with.is_some()
+            && recolored;
         self.theme_fade = fades.then_some((shown, theme, 0.0));
         let next = if fades {
             shown.blend(&theme, 0.0)
@@ -311,7 +314,7 @@ impl Context {
             return;
         };
         *done += self.dt / (2.0 * to.motion);
-        if *done >= 1.0 {
+        if *done >= 1.0 || !to.motion_enabled(MotionEffect::Feedback) {
             self.theme = *to;
             self.theme_fade = None;
         } else {

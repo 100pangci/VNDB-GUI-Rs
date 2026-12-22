@@ -97,6 +97,7 @@ impl Tracker {
     /// A gesture begins.
     pub(crate) fn begin(&mut self) {
         self.gesture = Gesture::None;
+        self.motion.ended = false;
     }
 
     /// The gesture ended. Returns whether the content has to go back to where it started, which
@@ -104,6 +105,7 @@ impl Tracker {
     pub(crate) fn end(&mut self) -> bool {
         self.gesture = Gesture::None;
         self.from = (1.0, 0.0, 0.0);
+        self.motion.ended = true;
         std::mem::take(&mut self.away)
     }
 

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cpui_render::{FontSet, Renderer};
 use winit::application::ApplicationHandler;
@@ -160,7 +161,10 @@ impl<A: App> Runner<A> {
             return;
         };
         let settings = platform::desktop_text(&surface.window);
-        if !surface.renderer.font_system().set_desktop_settings(settings) {
+        let contrast = platform::desktop_text_contrast();
+        let fonts = surface.renderer.font_system();
+        let changed = fonts.set_desktop_settings(settings) | fonts.set_text_contrast(contrast);
+        if !changed {
             return;
         }
         for view in &mut self.views {
@@ -384,7 +388,9 @@ impl<A: App> Runner<A> {
             let _ = proxy.send_event(Event::Settings);
         });
         // Windows share the fonts, which the first window gives the settings before drawing.
-        (renderer.font_system()).set_desktop_settings(platform::desktop_text(&window));
+        let fonts = renderer.font_system();
+        fonts.set_desktop_settings(platform::desktop_text(&window));
+        fonts.set_text_contrast(platform::desktop_text_contrast());
         platform::attach_badge(&window);
         let native = Native::attach(&window);
         // Must attach before the window is first shown.
@@ -405,13 +411,16 @@ impl<A: App> Runner<A> {
             access,
         });
         if view.has_sizing_frame(view.transparent)
-            && let Some(window) = view.window()
+            && let Some(window) = view.window().cloned()
         {
-            platform::keep_sizing_frame(window);
+            platform::keep_sizing_frame(&window);
             if view.options.fullscreen {
                 window.set_fullscreen(Some(Fullscreen::Borderless(None)));
             } else if view.options.fills_screen() {
                 window.set_maximized(true);
+            }
+            if let Some(surface) = &mut view.surface {
+                surface.renderer.resize();
             }
         }
         view.set_click_through(Some(view.options.click_through));
@@ -455,7 +464,8 @@ impl<A: App> Runner<A> {
     /// Reads native input that arrived between frames, for either redraw source.
     fn redraw_frame(&mut self, event_loop: &ActiveEventLoop, index: usize, app_frame: bool) {
         let view = &mut self.views[index];
-        platform::take_text(&mut view.ctx.input, self.shared.trace);
+        let window = view.window().cloned();
+        platform::take_text(window.as_deref(), &mut view.ctx.input, self.shared.trace);
         view.read_touchpad();
         #[cfg(any(windows, target_os = "macos"))]
         view.read_drops();
@@ -627,6 +637,9 @@ impl<A: App> Runner<A> {
     fn remove(&mut self, index: usize) {
         for window in closing(&self.parents(), self.views[index].key) {
             if let Some(index) = self.views.iter().position(|v| v.key == window) {
+                if let Some(window) = self.views[index].window().cloned() {
+                    platform::ime_close(&window);
+                }
                 self.views.remove(index);
             }
         }
@@ -806,8 +819,15 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(windows)]
         self.draw_app_frames(event_loop);
+        if platform::ime_poll() {
+            self.redraw_all();
+        }
         let now = Instant::now();
-        let wake = self.views.iter_mut().filter_map(|view| view.poll(now)).min();
+        let mut wake = self.views.iter_mut().filter_map(|view| view.poll(now)).min();
+        if let Some(every) = platform::ime_polling() {
+            let next = now + Duration::from_secs_f64(every.as_secs_f64());
+            wake = Some(wake.map_or(next, |wake: Instant| wake.min(next)));
+        }
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

@@ -2,6 +2,7 @@
 
 use cpui_render::Color;
 
+use crate::motion::{MotionEffect, MotionEffects};
 use crate::style::Length;
 
 /// Design tokens.
@@ -111,8 +112,11 @@ pub struct Theme {
     pub row_height: f32,
     /// Base unit of spacing.
     pub spacing: f32,
-    /// Transition seconds; 0 disables.
+    /// Transition seconds; 0 disables all motion. Individual effects can be turned off with
+    /// [`Theme::with_motion_effect`].
     pub motion: f32,
+    /// Which built-in motion effects play when [`Theme::motion`] is not 0.
+    pub motion_effects: MotionEffects,
     /// Disabled opacity (0–1).
     pub disabled_opacity: f32,
 }
@@ -252,6 +256,7 @@ impl Theme {
             row_height: 28.0,
             spacing: 8.0,
             motion: 0.12,
+            motion_effects: MotionEffects::all(),
             disabled_opacity: 0.5,
         }
     }
@@ -272,6 +277,75 @@ impl Theme {
     /// ```
     pub fn is_dark(&self) -> bool {
         luminance(self.background) < 0.5
+    }
+
+    /// Whether the built-in motion `effect` plays: false when [`motion`](Self::motion) is 0 or
+    /// the effect is turned off. Custom controls can follow it to match the built-in ones.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{MotionEffect, Theme};
+    ///
+    /// let theme = Theme::light().with_motion_effect(MotionEffect::Scroll, false);
+    /// assert!(!theme.motion_enabled(MotionEffect::Scroll));
+    /// assert!(theme.motion_enabled(MotionEffect::Feedback));
+    /// assert!(!Theme { motion: 0.0, ..theme }.motion_enabled(MotionEffect::Feedback));
+    /// ```
+    pub fn motion_enabled(&self, effect: MotionEffect) -> bool {
+        self.motion > 0.0 && self.motion_effects.enabled(effect)
+    }
+
+    /// Turns the built-in motion `effect` on or off, keeping the others. The theme's
+    /// [`motion`](Self::motion) duration still turns all of them off when it is 0; setting it back
+    /// restores these preferences.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{MotionEffect, Theme};
+    ///
+    /// let theme = Theme::light().with_motion_effect(MotionEffect::Scroll, false);
+    /// assert!(!theme.motion_enabled(MotionEffect::Scroll));
+    /// assert!(theme.motion_enabled(MotionEffect::Feedback));
+    /// ```
+    #[must_use]
+    pub fn with_motion_effect(self, effect: MotionEffect, on: bool) -> Theme {
+        let mut motion_effects = self.motion_effects;
+        match effect {
+            MotionEffect::Scroll => motion_effects.scroll = on,
+            MotionEffect::Reorder => motion_effects.reorder = on,
+            MotionEffect::Popup => motion_effects.popup = on,
+            MotionEffect::Feedback => motion_effects.feedback = on,
+        }
+        Theme {
+            motion_effects,
+            ..self
+        }
+    }
+
+    /// Sets which built-in motion effects play. The theme's [`motion`](Self::motion) duration
+    /// still turns all of them off when it is 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{MotionEffect, MotionEffects, Theme};
+    ///
+    /// let effects = MotionEffects {
+    ///     scroll: false,
+    ///     ..MotionEffects::all()
+    /// };
+    /// let theme = Theme::light().with_motion_effects(effects);
+    /// assert!(!theme.motion_enabled(MotionEffect::Scroll));
+    /// assert!(theme.motion_enabled(MotionEffect::Reorder));
+    /// ```
+    #[must_use]
+    pub fn with_motion_effects(self, motion_effects: MotionEffects) -> Theme {
+        Theme {
+            motion_effects,
+            ..self
+        }
     }
 
     /// Sets the grays: backgrounds, text, borders and muted fills, from one of the Tailwind gray

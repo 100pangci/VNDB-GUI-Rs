@@ -1,4 +1,107 @@
-//! Durations and easing curves for [`Ui::animate_with`](crate::Ui::animate_with).
+//! Durations, easing curves and effect preferences for motion.
+
+/// A built-in motion effect that can be turned off on its own.
+///
+/// A theme's [`motion`](crate::Theme::motion) duration is the master switch: 0 turns every effect
+/// off. [`Theme::with_motion_effect`](crate::Theme::with_motion_effect) turns one off while the
+/// others keep moving, and [`Theme::motion_enabled`](crate::Theme::motion_enabled) tells whether
+/// an effect plays.
+///
+/// # Examples
+///
+/// ```
+/// use cpui::{MotionEffect, Theme};
+///
+/// let theme = Theme::light().with_motion_effect(MotionEffect::Scroll, false);
+/// assert!(!theme.motion_enabled(MotionEffect::Scroll));
+/// assert!(theme.motion_enabled(MotionEffect::Feedback));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MotionEffect {
+    /// Wheel smoothing, smooth list scrolling and scroll snapping.
+    Scroll,
+    /// Items sliding into place in a reorderable list.
+    Reorder,
+    /// Popups, menus, dialogs and toasts fading or sliding in and out.
+    Popup,
+    /// Hover, focus, press, selection and other control state changes.
+    Feedback,
+}
+
+/// Which built-in motion effects a theme plays.
+///
+/// Every effect plays by default. A theme's [`motion`](crate::Theme::motion) duration still turns
+/// all of them off when it is 0.
+///
+/// # Examples
+///
+/// ```
+/// use cpui::{MotionEffects, Theme};
+///
+/// let effects = MotionEffects { scroll: false, ..MotionEffects::all() };
+/// let theme = Theme::light().with_motion_effects(effects);
+/// assert!(!theme.motion_effects.scroll);
+/// assert!(theme.motion_effects.feedback);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MotionEffects {
+    /// Wheel smoothing, smooth list scrolling and scroll snapping.
+    pub scroll: bool,
+    /// Items sliding into place in a reorderable list.
+    pub reorder: bool,
+    /// Popups, menus, dialogs and toasts fading or sliding in and out.
+    pub popup: bool,
+    /// Hover, focus, press, selection and other control state changes.
+    pub feedback: bool,
+}
+
+impl MotionEffects {
+    /// Every effect on, as in [`Theme::light`](crate::Theme::light).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::MotionEffects;
+    ///
+    /// assert_eq!(MotionEffects::all(), MotionEffects::default());
+    /// ```
+    #[must_use]
+    pub const fn all() -> MotionEffects {
+        MotionEffects {
+            scroll: true,
+            reorder: true,
+            popup: true,
+            feedback: true,
+        }
+    }
+
+    /// Whether `effect` is on.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{MotionEffect, MotionEffects};
+    ///
+    /// let effects = MotionEffects { popup: false, ..MotionEffects::all() };
+    /// assert!(!effects.enabled(MotionEffect::Popup));
+    /// ```
+    #[must_use]
+    pub const fn enabled(&self, effect: MotionEffect) -> bool {
+        match effect {
+            MotionEffect::Scroll => self.scroll,
+            MotionEffect::Reorder => self.reorder,
+            MotionEffect::Popup => self.popup,
+            MotionEffect::Feedback => self.feedback,
+        }
+    }
+}
+
+impl Default for MotionEffects {
+    fn default() -> MotionEffects {
+        MotionEffects::all()
+    }
+}
 
 /// How a value moves toward its target: the seconds a change across the whole range takes, and
 /// the curve it follows.
@@ -125,6 +228,181 @@ impl Motion {
     pub fn easing(mut self, easing: Easing) -> Motion {
         self.easing = easing;
         self
+    }
+}
+
+/// A spring that carries velocity across target changes, so a reversal makes a smooth turn
+/// rather than starting a new curve from rest.
+///
+/// Values are scalars in whatever units the caller works in, such as logical pixels. A new key
+/// starts at its target; changing the target keeps the current position and velocity. A theme
+/// with [`motion`](crate::Theme::motion) 0 snaps to the target.
+///
+/// # Examples
+///
+/// ```
+/// use cpui::{Rect, Spring, Ui};
+///
+/// fn indicator(ui: &mut Ui<'_>, target_x: f32) {
+///     let spring = Spring::critically_damped();
+///     let x = ui.spring_with("indicator", target_x, spring);
+///     ui.canvas(200, 8).paint(|p| {
+///         let accent = p.theme().accent;
+///         p.rect(Rect::new(x, 0.0, 8.0, 8.0), accent);
+///     });
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Spring {
+    /// Natural frequency in radians per second; larger values move faster. 25 by default.
+    pub frequency: f32,
+    /// Damping ratio: 1 is critically damped and settles without overshoot; below 1 oscillates,
+    /// above 1 returns more slowly.
+    pub damping: f32,
+}
+
+impl Spring {
+    /// A critically damped spring at the default frequency, settling without overshoot.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Spring;
+    ///
+    /// let spring = Spring::critically_damped();
+    /// assert_eq!((spring.frequency, spring.damping), (25.0, 1.0));
+    /// ```
+    #[must_use]
+    pub const fn critically_damped() -> Spring {
+        Spring {
+            frequency: 25.0,
+            damping: 1.0,
+        }
+    }
+
+    /// Sets the natural frequency in radians per second.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Spring;
+    ///
+    /// assert_eq!(Spring::critically_damped().frequency(32.0).frequency, 32.0);
+    /// ```
+    #[must_use]
+    pub fn frequency(mut self, frequency: f32) -> Spring {
+        self.frequency = frequency;
+        self
+    }
+
+    /// Sets the damping ratio, 1 for critical damping.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Spring;
+    ///
+    /// assert_eq!(Spring::critically_damped().damping(0.8).damping, 0.8);
+    /// ```
+    #[must_use]
+    pub fn damping(mut self, damping: f32) -> Spring {
+        self.damping = damping;
+        self
+    }
+
+    /// Whether the spring settles: its frequency and damping must be positive and finite.
+    pub(crate) fn settles(self) -> bool {
+        self.frequency.is_finite()
+            && self.frequency > 0.0
+            && self.damping.is_finite()
+            && self.damping > 0.0
+    }
+
+    /// Advances a value and its velocity toward `target` over `dt` seconds.
+    pub(crate) fn step(self, value: f32, velocity: f32, target: f32, dt: f32) -> (f32, f32) {
+        if dt <= 0.0 || !dt.is_finite() {
+            return (value, velocity);
+        }
+        let omega = self.frequency;
+        let zeta = self.damping;
+        let d0 = value - target;
+        let v0 = velocity;
+        let (d, v) = if (zeta - 1.0).abs() < 1e-3 {
+            // (A + Bt) e^-ωt
+            let decay = (-omega * dt).exp();
+            let b = v0 + omega * d0;
+            ((d0 + b * dt) * decay, (v0 - omega * b * dt) * decay)
+        } else if zeta < 1.0 {
+            // e^-ζωt (A cos(ωd t) + B sin(ωd t))
+            let wobble = omega * (1.0 - zeta * zeta).sqrt();
+            let decay = (-zeta * omega * dt).exp();
+            let (sin, cos) = (wobble * dt).sin_cos();
+            let b = (v0 + zeta * omega * d0) / wobble;
+            let d = decay * (d0 * cos + b * sin);
+            let v = decay * (v0 * cos - ((zeta * omega * v0 + omega * omega * d0) / wobble) * sin);
+            (d, v)
+        } else {
+            // C1 e^r1 t + C2 e^r2 t
+            let root = omega * (zeta * zeta - 1.0).sqrt();
+            let (r1, r2) = (-zeta * omega + root, -zeta * omega - root);
+            let denom = r1 - r2;
+            let c1 = (v0 - r2 * d0) / denom;
+            let c2 = d0 - c1;
+            let (e1, e2) = ((r1 * dt).exp(), (r2 * dt).exp());
+            let d = c1 * e1 + c2 * e2;
+            let v = c1 * r1 * e1 + c2 * r2 * e2;
+            (d, v)
+        };
+        let (value, velocity) = (target + d, v);
+        if value.is_finite() && velocity.is_finite() {
+            (value, velocity)
+        } else {
+            (target, 0.0)
+        }
+    }
+}
+
+impl Default for Spring {
+    fn default() -> Spring {
+        Spring::critically_damped()
+    }
+}
+
+/// A scalar moving under a [`Spring`], kept by [`Context`](crate::Context) for each key.
+#[derive(Clone, Copy)]
+pub(crate) struct SpringValue {
+    pub(crate) value: f32,
+    velocity: f32,
+}
+
+impl SpringValue {
+    /// At rest at `value`.
+    pub(crate) fn at(value: f32) -> SpringValue {
+        SpringValue {
+            value,
+            velocity: 0.0,
+        }
+    }
+
+    /// Places it at rest at `value`, clearing any velocity.
+    pub(crate) fn snap(&mut self, value: f32) {
+        *self = SpringValue::at(value);
+    }
+
+    /// Moves toward `target` over `dt` seconds, keeping velocity across target changes. Returns
+    /// whether it has settled, snapping to `target` once it is close enough.
+    pub(crate) fn step(&mut self, target: f32, dt: f32, spring: Spring) -> bool {
+        (self.value, self.velocity) = spring.step(self.value, self.velocity, target, dt);
+        // Close enough that the rest of the way cannot be seen.
+        const DISTANCE: f32 = 0.001;
+        const SPEED: f32 = 0.01;
+        if (self.value - target).abs() <= DISTANCE && self.velocity.abs() <= SPEED {
+            self.snap(target);
+            true
+        } else {
+            false
+        }
     }
 }
 

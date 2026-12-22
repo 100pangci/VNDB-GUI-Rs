@@ -16,6 +16,8 @@ mod time;
 pub(crate) mod web;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::set_sizing_frame;
 
 pub(crate) use time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
@@ -305,6 +307,18 @@ pub(crate) fn desktop_text(window: &Window) -> DesktopTextSettings {
     )))]
     {
         DesktopTextSettings::default()
+    }
+}
+
+/// The desktop's `ClearType` text contrast (`1000..=2200`) on Windows, or `None` elsewhere.
+pub(crate) fn desktop_text_contrast() -> Option<u16> {
+    #[cfg(windows)]
+    {
+        windows::appearance::text_contrast()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -613,6 +627,14 @@ pub(crate) fn is_maximized(window: &Window) -> bool {
     window.is_maximized()
 }
 
+/// Whether `window` is full screen, including while it enters or leaves full screen.
+pub(crate) fn is_fullscreen(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    return apple::is_fullscreen(window) || window.fullscreen().is_some();
+    #[cfg(not(target_os = "macos"))]
+    window.fullscreen().is_some()
+}
+
 /// Whether keys follow Apple's conventions. A page in a browser follows the machine it runs on.
 pub(crate) fn apple_keys() -> bool {
     #[cfg(target_arch = "wasm32")]
@@ -804,6 +826,8 @@ pub(crate) struct TouchpadMotion {
     pub(crate) zoom: f32,
     /// A pan began.
     pub(crate) began: bool,
+    /// The gesture and its momentum ended.
+    pub(crate) ended: bool,
 }
 
 impl Default for TouchpadMotion {
@@ -812,6 +836,7 @@ impl Default for TouchpadMotion {
             pan: (0.0, 0.0),
             zoom: 1.0,
             began: false,
+            ended: false,
         }
     }
 }
@@ -930,21 +955,30 @@ pub(crate) fn key_event(event: KeyEvent) -> KeyEvent {
     event
 }
 
-/// Text input from a system control (iOS, Android).
-#[cfg(any(target_os = "ios", target_os = "android"))]
+/// Text input from a system control or CPUI's input method (iOS, Android, X11).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(
+        target_os = "ios",
+        target_os = "android",
+        all(unix, not(any(target_vendor = "apple", target_os = "android")))
+    )),
+    allow(dead_code)
+)]
 pub(crate) enum TextEvent {
     Commit(String),
-    /// Composing text; empty ends composition.
-    Preedit(String),
+    /// Composing text and the input method's cursor in it (a byte range; `None` is the end);
+    /// empty text ends composition.
+    Preedit(String, Option<(usize, usize)>),
     /// A key the control leaves to the text input, such as Enter, an arrow, or Backspace with
     /// nothing left in the control.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     Key(crate::input::Key),
 }
 
-/// Syncs the system text control and returns true, where one handles input (iOS, and `CpuiActivity`
-/// on Android). It shows or hides the keyboard by focus and resets when focus switches inputs. On
-/// false the caller toggles the IME through winit.
+/// Syncs the system text control and returns true, where one handles input (iOS, `CpuiActivity`
+/// on Android, and CPUI's XIM client on X11). It shows or hides the keyboard by focus and resets
+/// when focus switches inputs. On false the caller toggles the IME through winit.
 #[cfg_attr(not(target_os = "ios"), allow(unused_variables))]
 pub(crate) fn sync_text_field(
     window: &Arc<Window>,
@@ -961,10 +995,62 @@ pub(crate) fn sync_text_field(
     {
         android::sync_text_input(focused, switched)
     }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    {
+        linux::ime_sync(window, focused, area, switched)
+    }
+    #[cfg(not(any(
+        target_os = "ios",
+        target_os = "android",
+        all(unix, not(any(target_vendor = "apple", target_os = "android")))
+    )))]
     {
         false
     }
+}
+
+/// Forwards a key event to the input method CPUI owns (X11); returns whether it consumed the key.
+pub(crate) fn ime_key(window: &Window, pressed: bool) -> bool {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    return linux::ime_key(window, pressed);
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    {
+        let _ = (window, pressed);
+        false
+    }
+}
+
+/// Tells the input method CPUI owns (X11) that the window gained or lost the keyboard focus.
+pub(crate) fn ime_focus(window: &Window, focused: bool) {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    linux::ime_focus(window, focused);
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    let _ = (window, focused);
+}
+
+/// Removes the input context of a closed window.
+pub(crate) fn ime_close(window: &Window) {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    linux::ime_close(window);
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    let _ = window;
+}
+
+/// How often to check the input method CPUI owns (X11) while a text field wants it.
+pub(crate) fn ime_polling() -> Option<std::time::Duration> {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    return linux::ime_polling();
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    None
+}
+
+/// Handles the pending messages of the input method CPUI owns (X11) and returns whether any text
+/// changed.
+pub(crate) fn ime_poll() -> bool {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    return linux::ime_poll();
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    false
 }
 
 /// Places the composition window of the IME at the caret `area`, in logical pixels, after winit
@@ -976,28 +1062,40 @@ pub(crate) fn place_ime_composition(window: &Window, area: Rect) {
     let _ = (window, area);
 }
 
-/// Merges system control input into `input` (iOS, Android); `trace` logs to stderr.
-#[cfg(any(target_os = "ios", target_os = "android"))]
-pub(crate) fn take_text(input: &mut Input, trace: bool) {
+/// Merges system control or input method text into `input`; `trace` logs to stderr.
+pub(crate) fn take_text(window: Option<&Window>, input: &mut Input, trace: bool) {
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    let _ = window;
     #[cfg(target_os = "ios")]
     let events = apple::take_text_events();
     #[cfg(target_os = "android")]
     let events = android::take_text_events();
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    let events = linux::ime_take_text(window);
+    #[cfg(not(any(
+        target_os = "ios",
+        target_os = "android",
+        all(unix, not(any(target_vendor = "apple", target_os = "android")))
+    )))]
+    let events: Vec<TextEvent> = Vec::new();
     for event in events {
         if trace {
             eprintln!("cpui: text {event:?}");
         }
         match event {
-            TextEvent::Commit(text) => input.text.push_str(&text),
-            TextEvent::Preedit(text) => (input.preedit, input.preedit_cursor) = (text, None),
+            TextEvent::Commit(text) => {
+                input.preedit.clear();
+                input.preedit_cursor = None;
+                input.text.push_str(&text);
+            }
+            TextEvent::Preedit(text, cursor) => {
+                (input.preedit, input.preedit_cursor) = (text, cursor);
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             TextEvent::Key(key) => input.push_key(key),
         }
     }
 }
-
-/// No system text control here.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub(crate) fn take_text(_input: &mut Input, _trace: bool) {}
 
 #[cfg(test)]
 mod tests;

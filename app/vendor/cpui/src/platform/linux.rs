@@ -10,10 +10,13 @@ mod dbus;
 mod file_dialog;
 pub(crate) mod portal;
 mod wayland;
+mod xim;
 pub(crate) mod xsettings;
 
 pub(crate) use file_dialog::show as show_file_dialog;
 pub(crate) use wayland::Exported;
+
+use crate::platform::TextEvent;
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -35,6 +38,54 @@ pub(crate) fn is_wayland(window: &winit::window::Window) -> bool {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = window.window_handle().map(|handle| handle.as_raw());
     matches!(handle, Ok(RawWindowHandle::Wayland(_)))
+}
+
+/// Enables or disables the input method for an X11 window's focused text field. Returns whether
+/// CPUI handles its input; false leaves it to winit.
+pub(crate) fn ime_sync(
+    window: &winit::window::Window,
+    enabled: bool,
+    area: Option<cpui_render::Rect>,
+    switched: bool,
+) -> bool {
+    if is_wayland(window) {
+        return false;
+    }
+    xim::sync(window, enabled, area, switched)
+}
+
+/// Tells the input method that an X11 window gained or lost the keyboard focus.
+pub(crate) fn ime_focus(window: &winit::window::Window, focused: bool) {
+    if !is_wayland(window) {
+        xim::focus(window, focused);
+    }
+}
+
+/// Forwards a key event of an X11 window to the input method; returns whether it consumed it.
+pub(crate) fn ime_key(window: &winit::window::Window, pressed: bool) -> bool {
+    !is_wayland(window) && xim::key(window, pressed)
+}
+
+/// Removes the input context of a closed window.
+pub(crate) fn ime_close(window: &winit::window::Window) {
+    if !is_wayland(window) {
+        xim::close(window);
+    }
+}
+
+/// How often to check the input method while a text field wants it on some window.
+pub(crate) fn ime_polling() -> Option<std::time::Duration> {
+    xim::active().then_some(xim::POLL)
+}
+
+/// Handles the input method's pending messages and returns whether any text changed.
+pub(crate) fn ime_poll() -> bool {
+    xim::poll()
+}
+
+/// Takes the text the input method produced for `window`.
+pub(crate) fn ime_take_text(window: Option<&winit::window::Window>) -> Vec<TextEvent> {
+    xim::take_text(window)
 }
 
 /// Asks the compositor to raise the Wayland `window` on the strength of `token`, which the desktop

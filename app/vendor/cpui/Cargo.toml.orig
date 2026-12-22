@@ -106,6 +106,8 @@ jni.workspace = true
 
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))'.dependencies]
 x11rb.workspace = true
+zed-xim.workspace = true
+encoding_rs.workspace = true
 wayland-backend.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true

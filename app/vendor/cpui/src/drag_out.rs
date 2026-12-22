@@ -1,6 +1,63 @@
 //! Dragging text or files out of the window to another program.
 
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Files whose paths are made when a program takes them: not before.
+#[derive(Clone)]
+pub(crate) struct Later {
+    count: usize,
+    prepared: Arc<Mutex<Prepared>>,
+}
+
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and macOS take the files")
+)]
+enum Prepared {
+    Pending(Box<dyn FnOnce() -> Vec<PathBuf> + Send>),
+    Ready(Vec<PathBuf>),
+}
+
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and macOS take the files")
+)]
+impl Later {
+    /// How many files the drag shows, whatever the paths turn out to be.
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The paths, made by the first call and kept for the ones after.
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Prepared::Ready(paths) = &*prepared {
+            return paths.clone();
+        }
+        let Prepared::Pending(make) =
+            std::mem::replace(&mut *prepared, Prepared::Ready(Vec::new()))
+        else {
+            return Vec::new();
+        };
+        let paths = make();
+        *prepared = Prepared::Ready(paths.clone());
+        paths
+    }
+}
+
+impl fmt::Debug for Later {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Later").field("count", &self.count).finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Later {
+    fn eq(&self, other: &Later) -> bool {
+        Arc::ptr_eq(&self.prepared, &other.prepared)
+    }
+}
 
 /// What a drag out of the window carries to the program it is dropped on: text, files or both.
 ///
@@ -20,6 +77,7 @@ use std::path::PathBuf;
 pub struct DragOut {
     pub(crate) text: Option<String>,
     pub(crate) files: Vec<PathBuf>,
+    pub(crate) later: Option<Later>,
 }
 
 impl DragOut {
@@ -28,6 +86,7 @@ impl DragOut {
         DragOut {
             text: Some(text.into()),
             files: Vec::new(),
+            later: None,
         }
     }
 
@@ -36,6 +95,39 @@ impl DragOut {
         DragOut {
             text: None,
             files: paths.into_iter().map(Into::into).collect(),
+            later: None,
+        }
+    }
+
+    /// A drag of `count` files whose paths `prepare` makes only when a program takes them, such
+    /// as files that first have to be extracted from an archive: the drag starts at once, and
+    /// releasing the button early does not lose it.
+    ///
+    /// `prepare` runs once, on the thread of the window, when the program the files are dropped
+    /// on asks for them, and the window waits for it, as it does for a program that is slow to
+    /// answer. It returns `count` paths; a drag of none does not start. If no program takes the
+    /// drag, `prepare` never runs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::DragOut;
+    ///
+    /// let drag = DragOut::files_later(2, || vec!["/tmp/a.txt".into(), "/tmp/b.txt".into()]);
+    /// assert_eq!(drag.label(), "2 files");
+    /// assert!(drag.as_files().is_empty(), "the paths are not made yet");
+    /// ```
+    pub fn files_later(
+        count: usize,
+        prepare: impl FnOnce() -> Vec<PathBuf> + Send + 'static,
+    ) -> DragOut {
+        DragOut {
+            text: None,
+            files: Vec::new(),
+            later: Some(Later {
+                count,
+                prepared: Arc::new(Mutex::new(Prepared::Pending(Box::new(prepare)))),
+            }),
         }
     }
 
@@ -44,19 +136,29 @@ impl DragOut {
         self.text.as_deref()
     }
 
-    /// The files dragged.
+    /// The files dragged, by their paths. Empty for the files of [`DragOut::files_later`].
     pub fn as_files(&self) -> &[PathBuf] {
         &self.files
     }
 
     /// Whether the drag carries nothing, which no program could take.
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.text.as_deref().is_none_or(str::is_empty)
+        self.files.is_empty()
+            && self.later.as_ref().is_none_or(|later| later.count == 0)
+            && self.text.as_deref().is_none_or(str::is_empty)
     }
 
     /// A line that says what is dragged, shown beside the pointer: the name of the file, how many
     /// files, or the first line of the text.
     pub fn label(&self) -> String {
+        if self.files.is_empty()
+            && let Some(later) = &self.later
+        {
+            return match later.count {
+                1 => "1 file".to_owned(),
+                count => format!("{count} files"),
+            };
+        }
         match (self.files.as_slice(), &self.text) {
             ([file], _) => file.file_name().map_or_else(
                 || file.display().to_string(),
@@ -205,5 +307,36 @@ mod tests {
         assert_eq!(short.pixels[0] >> 24, 0);
         let middle = short.pixels[(short.height / 2 * short.width) as usize + 2];
         assert_eq!(middle >> 24, 0xff);
+    }
+}
+
+#[cfg(test)]
+mod deferred {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn deferred_files_are_counted_at_once_and_made_once_when_asked_for() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let counter = made.clone();
+        let drag = DragOut::files_later(2, move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            vec!["/tmp/a.txt".into(), "/tmp/b.txt".into()]
+        });
+        assert!(!drag.is_empty());
+        assert_eq!(drag.label(), "2 files");
+        assert_eq!(
+            made.load(Ordering::Relaxed),
+            0,
+            "not made before a program asks"
+        );
+
+        let later = drag.clone().later.expect("deferred");
+        assert_eq!(later.paths(), later.paths());
+        assert_eq!(made.load(Ordering::Relaxed), 1, "made once, and kept");
+
+        assert_eq!(DragOut::files_later(1, Vec::new).label(), "1 file");
+        assert!(DragOut::files_later(0, Vec::new).is_empty());
     }
 }

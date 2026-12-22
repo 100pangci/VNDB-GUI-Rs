@@ -110,12 +110,37 @@ pub(crate) fn keep_sizing_frame(window: &Window) {
     }
 }
 
-pub(super) fn keep(hwnd: HWND) {
+/// winit recalculates the frame as it switches decorations. Install or remove our handler
+/// first, without growing the window on every switch.
+pub(crate) fn set_sizing_frame(window: &Window, keep: bool) {
+    if let Some(hwnd) = hwnd(window) {
+        if keep {
+            install(hwnd);
+        } else {
+            remove(hwnd);
+        }
+    }
+}
+
+fn remove(hwnd: HWND) {
+    FRAMES.with(|f| f.borrow_mut().remove(&(hwnd as usize)));
+    // SAFETY: removes this subclass from a live window on its thread.
+    unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS) };
+}
+
+fn install(hwnd: HWND) -> bool {
     // SAFETY: `hwnd` is a live window of this thread; the subclass keeps no data of its own.
     if unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, 0) } == 0 {
-        return;
+        return false;
     }
     FRAMES.with(|f| f.borrow_mut().insert(hwnd as usize, 0));
+    true
+}
+
+pub(super) fn keep(hwnd: HWND) {
+    if !install(hwnd) {
+        return;
+    }
     // The system measures the frame as it lays it out.
     let r = RECT {
         left: 0,
@@ -177,11 +202,66 @@ unsafe extern "system" fn subclass(
             result
         }
         WM_NCDESTROY => {
-            FRAMES.with(|f| f.borrow_mut().remove(&(hwnd as usize)));
-            // SAFETY: removes this subclass from `hwnd`.
-            unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS) };
+            remove(hwnd);
             next()
         }
         _ => next(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetClientRect, WS_CAPTION,
+    };
+    use windows_sys::w;
+
+    use super::*;
+
+    #[test]
+    fn switching_the_frame_restores_the_caption_without_growing_the_window() {
+        // SAFETY: a hidden top-level window of a system class, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                std::ptr::null(),
+                WS_CAPTION | WS_THICKFRAME,
+                0,
+                0,
+                640,
+                480,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let outer = size(hwnd);
+        let height = || {
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            set_pos(hwnd, r, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE);
+            // SAFETY: a valid out parameter for a live window.
+            unsafe { GetClientRect(hwnd, &mut r) };
+            r.bottom
+        };
+        let decorated = height();
+        for _ in 0..2 {
+            assert!(install(hwnd));
+            assert!(height() > decorated);
+            assert_ne!(added(hwnd), (0, 0));
+            remove(hwnd);
+            assert_eq!(height(), decorated);
+            assert_eq!(added(hwnd), (0, 0));
+            assert_eq!(size(hwnd), outer);
+        }
+        // SAFETY: this thread created the window and no longer uses it.
+        unsafe { DestroyWindow(hwnd) };
     }
 }

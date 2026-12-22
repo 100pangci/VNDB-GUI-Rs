@@ -1,5 +1,5 @@
 diff --git a/src/context.rs b/src/context.rs
-index cb56fbbaa27d0bd3e8404b15d0a1e9a24bd44ff4..df6b90d903bb2a1674eafd883e6c59364935c9e1 100644
+index 44d9628251736630fe59cc3f4c0aae86722ab6d2..39a9c8e545b1f289667a47bd000d3520f6529687 100644
 --- a/src/context.rs
 +++ b/src/context.rs
 @@ -11,7 +11,7 @@ mod snap;
@@ -41,7 +41,7 @@ index c2ed5fa0f7882cc07cf2eb46f44c2d993707f383..3b5b92dbd74e760ccb9b7837548d8853
              Content::Text { text, .. } | Content::Rich { text, .. } => {
                  &self.strings[text.start as usize..text.end as usize]
 diff --git a/src/lib.rs b/src/lib.rs
-index e870fb5a89f62470a45558f54fe29f86e5a60b99..3ea85a7090603b77f25a82b3a0ebb5fd8a4f5a31 100644
+index e462f0b8895edbf622ad8409917bf9e663cdba44..695ce85ccf7b3b69e56669cd0a2a73c42634feeb 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -197,6 +197,7 @@ pub use offscreen::Offscreen;
@@ -53,10 +53,10 @@ index e870fb5a89f62470a45558f54fe29f86e5a60b99..3ea85a7090603b77f25a82b3a0ebb5fd
  pub use ui::ImageError;
  pub use ui::{
 diff --git a/src/ui.rs b/src/ui.rs
-index f04984b61295dc7722dc3b16177e1068485eaecc..f640b72b0391f4e377ffef6291e5a5a49738b615 100644
+index 9321c087c57fcf23f9d815fe65f1905afe91843f..0c58c96972273119b6e8de77be06cc80181030b1 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
-@@ -901,6 +901,30 @@ impl<'a> Ui<'a> {
+@@ -913,6 +913,30 @@ impl<'a> Ui<'a> {
          }
      }
  
@@ -88,10 +88,10 @@ index f04984b61295dc7722dc3b16177e1068485eaecc..f640b72b0391f4e377ffef6291e5a5a4
      /// `None` if it holds none. An image [copied](Self::copy_image) earlier in this frame is
      /// returned, and text copied then leaves none.
 diff --git a/src/ui/text_input.rs b/src/ui/text_input.rs
-index 0e6f2eaada382febfd75af1301c4bd156c592203..f14a5315541302435c163c01402f4590f0d9e3ca 100644
+index cc7dfe6d1d67849e3d1b5754c310663bd8b9c413..e311e1e6b9f062e772b1ea7d28c5c96fdb32fdf1 100644
 --- a/src/ui/text_input.rs
 +++ b/src/ui/text_input.rs
-@@ -803,7 +803,9 @@ impl Widget for TextInput<'_> {
+@@ -812,7 +812,9 @@ impl Widget for TextInput<'_> {
          if focused && ctx.touch.owner == Some(id) {
              editor.touch(ctx, to_text);
          }

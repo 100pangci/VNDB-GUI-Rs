@@ -22,6 +22,7 @@ mod floating_panel;
 mod form;
 mod icon;
 mod image;
+mod indicator;
 pub(crate) mod list;
 mod menu;
 mod menu_bar;
@@ -83,7 +84,8 @@ pub use number::{Num, NumberInput};
 pub use pagination::Pagination;
 pub use painter::Painter;
 pub use popup::{
-    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popover, Sheet, Tooltip,
+    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popover, Reveal, Sheet,
+    Tooltip,
 };
 pub use radio::{Radio, RadioGroup, RadioGroupUi, RadioItem};
 pub use reorderable::Reorderable;
@@ -126,7 +128,7 @@ use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeyCode, KeySet, Shortcut};
 use crate::layout::{NONE, Place, float_room};
-use crate::motion::Motion;
+use crate::motion::{Motion, Spring};
 use crate::paint::Ink;
 use crate::style::{Align, Sizing, Style};
 use crate::theme::Theme;
@@ -206,19 +208,25 @@ impl Size {
     }
 }
 
-/// Geometry and, when known, the widget it came from.
+/// Geometry, the widget it came from when known, and whether it is a point such as the pointer.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct OverlayPlace(Place, Option<Id>);
+pub(crate) struct OverlayPlace(Place, Option<Id>, bool);
 
 impl From<Place> for OverlayPlace {
     fn from(place: Place) -> Self {
-        Self(place, None)
+        Self(place, None, false)
     }
 }
 
 impl Place {
     pub(crate) fn following(self, widget: Id) -> OverlayPlace {
-        OverlayPlace(self, Some(widget))
+        OverlayPlace(self, Some(widget), false)
+    }
+
+    /// A [`Place::At`] that is a point such as the pointer, which a float opens away from when
+    /// down or right runs short.
+    pub(crate) fn at_pointer(self) -> OverlayPlace {
+        OverlayPlace(self, None, true)
     }
 }
 
@@ -741,7 +749,9 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn focus(&mut self, response: &Response) {
-        self.ctx.request_widget_focus(response.id);
+        if !self.inert {
+            self.ctx.request_widget_focus(response.id);
+        }
     }
 
     /// Nominates the initial keyboard focus of the regular dialog being built.
@@ -802,7 +812,9 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn clear_focus(&mut self) {
-        self.ctx.clear_focus();
+        if !self.inert {
+            self.ctx.clear_focus();
+        }
     }
 
     /// Scrolls the enclosing scroll areas just enough to show the widget of `response`, this or
@@ -1324,9 +1336,12 @@ impl<'a> Ui<'a> {
         f: impl FnOnce(&mut Ui<'a>) -> R,
     ) -> (R, Id, u32) {
         let id = self.next_id(Kind::Overlay);
-        let OverlayPlace(place, widget) = place.into();
+        let OverlayPlace(place, widget, at_pointer) = place.into();
         self.ctx.track_overlay_anchor(place, widget);
-        let node = self.ctx.tree.open_float(style, place);
+        let node = match at_pointer {
+            true => self.ctx.tree.open_pointer_float(style, place),
+            false => self.ctx.tree.open_float(style, place),
+        };
         self.ctx.elements.push(Content::Box);
         if interactive {
             self.ctx.widgets.push((id, node));
@@ -1540,6 +1555,80 @@ impl<'a> Ui<'a> {
         self.ctx.animate_with(id, 0, target, motion)
     }
 
+    /// Moves a value toward `target` with a critically damped spring, keeping its velocity when
+    /// the target changes. A new key starts at `target`; a theme with `motion` 0 snaps to it.
+    ///
+    /// The value is a scalar in whatever units the caller uses, such as logical pixels. Redraws
+    /// are requested only until it settles.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Rect;
+    /// # let mut selected = 0;
+    /// # cpui::doctest::show(move |ui| {
+    /// let target = 60.0 * selected as f32;
+    /// let x = ui.spring("marker", target);
+    /// ui.canvas(200, 8).paint(|p| {
+    ///     let accent = p.theme().accent;
+    ///     p.rect(Rect::new(x, 0.0, 8.0, 8.0), accent);
+    /// });
+    /// # });
+    /// ```
+    pub fn spring(&mut self, key: impl Hash, target: f32) -> f32 {
+        self.spring_with(key, target, Spring::critically_damped())
+    }
+
+    /// Like [`Ui::spring`], with its own [`Spring`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{Rect, Spring};
+    /// # let mut open = false;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.checkbox(&mut open, "Show details");
+    /// let spring = Spring::critically_damped().frequency(30.0);
+    /// let y = ui.spring_with("details", if open { 0.0 } else { -40.0 }, spring);
+    /// ui.canvas(200, 8).paint(|p| {
+    ///     let accent = p.theme().accent;
+    ///     p.rect(Rect::new(0.0, y + 40.0, 200.0, 8.0), accent);
+    /// });
+    /// # });
+    /// ```
+    pub fn spring_with(&mut self, key: impl Hash, target: f32, spring: Spring) -> f32 {
+        let id = self.parent.with(("spring", key));
+        self.ctx.spring_with(id, target, spring)
+    }
+
+    /// Places the spring under `key` at `value`, at rest, clearing its velocity. Use it when a
+    /// custom widget takes over direct manipulation, then call [`Ui::spring`] again when it
+    /// lets go.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Rect;
+    /// # let mut dragging = false;
+    /// # let pointer_x = 40.0;
+    /// # cpui::doctest::show(move |ui| {
+    /// let x = if dragging {
+    ///     ui.snap_spring("marker", pointer_x)
+    /// } else {
+    ///     ui.spring("marker", 60.0)
+    /// };
+    /// ui.canvas(200, 8).paint(|p| {
+    ///     let accent = p.theme().accent;
+    ///     p.rect(Rect::new(x, 0.0, 8.0, 8.0), accent);
+    /// });
+    /// # });
+    /// ```
+    pub fn snap_spring(&mut self, key: impl Hash, value: f32) -> f32 {
+        let id = self.parent.with(("spring", key));
+        self.ctx.snap_spring(id, value);
+        value
+    }
+
     /// Returns a copy of the state under `key`, created with `init` the first time.
     ///
     /// Kept while declared each frame. Keys are scoped to the container. See [`Ui::local_mut`].
@@ -1638,7 +1727,7 @@ impl<'a> Ui<'a> {
     /// focused, and the strength of its ring, which fades in. Also call [`Self::focus_order`] once
     /// the node exists.
     fn take_focus(&mut self, id: Id, keys: KeySet) -> (bool, f32) {
-        if self.disabled {
+        if self.disabled || self.inert {
             return (false, 0.0);
         }
         let ctx = &mut *self.ctx;
@@ -2081,7 +2170,7 @@ impl<'a> Ui<'a> {
     }
 
     fn respond_with_focus(&mut self, id: Id, focusable: bool) -> Response {
-        let live = !self.disabled;
+        let live = !self.disabled && !self.inert;
         let focused = focusable && self.ctx.focus == Some(id);
         if focused {
             self.ctx.focus_holders.push(id);

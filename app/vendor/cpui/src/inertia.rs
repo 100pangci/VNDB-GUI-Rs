@@ -180,6 +180,13 @@ impl Inertia {
         }
     }
 
+    /// Finishes a wheel or snap glide at once, returning where its area ends up.
+    pub(crate) fn finish_glide(&mut self) -> Option<(Id, f32)> {
+        let glide = self.glide.take()?;
+        self.notched = None;
+        Some((glide.id, glide.left() + glide.carried))
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.fling.is_some() || self.glide.is_some()
     }

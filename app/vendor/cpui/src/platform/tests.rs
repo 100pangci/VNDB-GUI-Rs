@@ -64,8 +64,10 @@ fn a_touchpad_viewport_reports_pans_and_pinches() {
     assert_eq!((pinch.pan, pinch.zoom), ((0.0, 0.0), 1.5));
     // The content goes back once, and the next gesture counts from there.
     assert!(pad.end());
+    assert!(pad.take().expect("the end of the gesture").ended);
     pad.content(1.0, 0.0, 0.0);
-    assert!(!pad.end() && pad.take().is_none());
+    assert!(!pad.end());
+    assert!(pad.take().expect("the end of an empty gesture").ended);
 }
 
 #[cfg(windows)]

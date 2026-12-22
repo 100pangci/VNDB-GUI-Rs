@@ -16,8 +16,8 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FE_FONTSMOOTHINGCLEARTYPE, FE_FONTSMOOTHINGORIENTATIONBGR, SPI_GETFONTSMOOTHING,
-    SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE, SYSTEM_PARAMETERS_INFO_ACTION,
-    SystemParametersInfoW,
+    SPI_GETFONTSMOOTHINGCONTRAST, SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE,
+    SYSTEM_PARAMETERS_INFO_ACTION, SystemParametersInfoW,
 };
 
 /// The key holding `AppsUseLightTheme`, under `HKEY_CURRENT_USER`.
@@ -43,19 +43,20 @@ pub(crate) fn text_scale() -> f32 {
     }
 }
 
+fn spi_u32(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<u32> {
+    let mut value: u32 = 0;
+    // SAFETY: these actions write one BOOL or UINT, both 32 bits, to `value`.
+    let ok = unsafe { SystemParametersInfoW(action, 0, (&raw mut value).cast(), 0) };
+    (ok != 0).then_some(value)
+}
+
 /// Font smoothing, as the system's text settings set it: subpixel in its stripe order, standard
 /// smoothing in grayscale, or none.
 pub(crate) fn text() -> DesktopTextSettings {
-    let get = |action: SYSTEM_PARAMETERS_INFO_ACTION| {
-        let mut value: u32 = 0;
-        // SAFETY: these actions write one BOOL or UINT, both 32 bits, to `value`.
-        let ok = unsafe { SystemParametersInfoW(action, 0, (&raw mut value).cast(), 0) };
-        (ok != 0).then_some(value)
-    };
-    let antialias = get(SPI_GETFONTSMOOTHING).map(|smooth| match smooth {
+    let antialias = spi_u32(SPI_GETFONTSMOOTHING).map(|smooth| match smooth {
         0 => DesktopAntialias::None,
-        _ if get(SPI_GETFONTSMOOTHINGTYPE) == Some(FE_FONTSMOOTHINGCLEARTYPE) => {
-            DesktopAntialias::Subpixel(match get(SPI_GETFONTSMOOTHINGORIENTATION) {
+        _ if spi_u32(SPI_GETFONTSMOOTHINGTYPE) == Some(FE_FONTSMOOTHINGCLEARTYPE) => {
+            DesktopAntialias::Subpixel(match spi_u32(SPI_GETFONTSMOOTHINGORIENTATION) {
                 Some(FE_FONTSMOOTHINGORIENTATIONBGR) => SubpixelOrder::Bgr,
                 _ => SubpixelOrder::Rgb,
             })
@@ -65,6 +66,18 @@ pub(crate) fn text() -> DesktopTextSettings {
     DesktopTextSettings {
         antialias,
         hinting: None,
+    }
+}
+
+/// `ClearType` contrast (`1000..=2200`), or `None` when font smoothing is off or the value is out
+/// of range.
+pub(crate) fn text_contrast() -> Option<u16> {
+    if spi_u32(SPI_GETFONTSMOOTHING) == Some(0) {
+        return None;
+    }
+    match spi_u32(SPI_GETFONTSMOOTHINGCONTRAST) {
+        Some(value @ 1000..=2200) => Some(value as u16),
+        _ => None,
     }
 }
 
@@ -157,7 +170,7 @@ fn follow(changed: &dyn Fn()) {
     }
     let events: Vec<HANDLE> = watched.iter().map(|w| w.event).collect();
     // The keys hold other values too: notify only when the results change.
-    let read = || (dark(), text_scale(), text());
+    let read = || (dark(), text_scale(), text(), text_contrast());
     let mut last = read();
     loop {
         // SAFETY: `events` holds valid event handles, as many as its length says.

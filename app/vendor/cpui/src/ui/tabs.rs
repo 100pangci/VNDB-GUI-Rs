@@ -281,20 +281,37 @@ const CLOSE_KEYS: &[Key] = if cfg!(any(target_os = "macos", target_os = "ios")) 
 };
 
 impl Ui<'_> {
-    /// Scrolls the tab bar `list` to show the tab `selected` once the selection moves or the
-    /// bar's width does. Scrolled elsewhere by the user since, it stays.
+    /// Scrolls the tab bar `list` to show the tab `selected` once the selection moves, or the
+    /// tab's place or width or the bar's width change. Scrolled elsewhere by the user since, it
+    /// stays.
     fn show_tab(&mut self, strip: Id, list: Id, selected: Option<Id>, pad: f32) {
         let Some(tab) = selected else {
             return;
         };
-        let (Some(bar), Some(rect)) = (self.ctx.local_rect_of(list), self.ctx.local_rect_of(tab))
-        else {
+        let (Some(bar), Some(rect), Some(row)) = (
+            self.ctx.local_rect_of(list),
+            self.ctx.local_rect_of(tab),
+            self.ctx.local_rect_of(strip),
+        ) else {
             // Not laid out yet: the next pass shows it.
             self.ctx.relayout = true;
             return;
         };
-        let seen = Some((tab, bar.w.to_bits()));
-        if self.local((list, "shown"), || None::<(Id, u32)>) == seen {
+        // The tab's place within the scrolled row, which scrolling does not change.
+        let seen = (tab, [rect.x - row.x, rect.w, bar.w]);
+        let same = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+        let shown = self.local_mut(
+            (list, "shown"),
+            || None,
+            |shown: &mut Option<(Id, [f32; 3])>| {
+                let known = shown.is_some_and(|(id, at)| id == seen.0 && same(&at, &seen.1));
+                if !known {
+                    *shown = Some(seen);
+                }
+                known
+            },
+        );
+        if shown {
             return;
         }
         let (left, right) = (bar.x + pad, bar.right() - pad);
@@ -302,7 +319,6 @@ impl Ui<'_> {
         if let Some(state) = self.ctx.scroll.get_mut(&strip) {
             state.offset = (state.offset + by).max(0.0);
         }
-        self.local_mut((list, "shown"), || None, |shown| *shown = seen);
     }
 }
 

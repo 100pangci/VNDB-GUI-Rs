@@ -212,6 +212,8 @@ enum Steppers {
     End,
     /// − before the field and + after it.
     Around,
+    /// Neither button is shown.
+    None,
 }
 
 impl<'a> Ui<'a> {
@@ -324,6 +326,20 @@ impl<N: Num> Element<'_, '_, NumberInput<'_, N>> {
     /// ```
     pub fn steppers_around(self) -> Self {
         self.with(|n| n.steppers = Steppers::Around)
+    }
+
+    /// Omits the − and + buttons; Up and Down still step the value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut count = 1_u32;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.number_input(&mut count, 1..=9).no_steppers();
+    /// # });
+    /// ```
+    pub fn no_steppers(self) -> Self {
+        self.with(|n| n.steppers = Steppers::None)
     }
 
     /// The small size.
@@ -458,13 +474,14 @@ impl<N: Num> Widget for NumberInput<'_, N> {
             }
             // In the order they are laid out. A button declared before the field changes the
             // text the field then shows.
-            let parts: [Option<bool>; 3] = match steppers {
-                Steppers::Start => [Some(false), Some(true), None],
-                Steppers::End => [None, Some(false), Some(true)],
-                Steppers::Around => [Some(false), None, Some(true)],
+            let parts: &[Option<bool>] = match steppers {
+                Steppers::Start => &[Some(false), Some(true), None],
+                Steppers::End => &[None, Some(false), Some(true)],
+                Steppers::Around => &[Some(false), None, Some(true)],
+                Steppers::None => &[None],
             };
             let mut input = None;
-            for part in parts {
+            for &part in parts {
                 let Some(up) = part else {
                     let field = ui.text_input(&mut text).w(inner).control_size(size);
                     let field = field.min_text_width(widest).response();

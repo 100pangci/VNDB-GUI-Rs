@@ -40,7 +40,7 @@ CPUI is a native UI framework for Rust desktop applications. It renders entirely
 
 ```toml
 [dependencies]
-cpui = "0.4.0"
+cpui = "0.4.3"
 ```
 
 ```rust

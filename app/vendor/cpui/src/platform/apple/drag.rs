@@ -5,13 +5,13 @@ use std::cell::{OnceCell, RefCell};
 use std::sync::{Arc, OnceLock};
 
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
+use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
 use winit::window::Window;
 
 use super::clipboard::ns_string;
 use super::{CGPoint, CGRect, CGSize, ns_view};
-use crate::drag_out::{DragEnd, DragImage, DragOut};
+use crate::drag_out::{DragEnd, DragImage, DragOut, Later};
 
 #[link(name = "AppKit", kind = "framework")]
 // SAFETY: matches AppKit's symbol, a global NSString valid for the whole process.
@@ -32,6 +32,92 @@ thread_local! {
     /// The source of every session: it holds nothing of its own, and lives as long as the thread,
     /// as the session does not keep it alive.
     static SOURCE: OnceCell<Retained<AnyObject>> = const { OnceCell::new() };
+    /// The files made as the drop asks for them, and the providers of their items, one each in
+    /// the order of the files. An item does not keep its provider alive, so they stay until the
+    /// next drag, in case the program takes its data after this one ended.
+    static LATER: RefCell<Option<(Later, Vec<Retained<AnyObject>>)>> = const { RefCell::new(None) };
+}
+
+/// The class of the objects that make the file of a dragged item as a program takes it.
+fn provider_class() -> Option<&'static AnyClass> {
+    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+    *CLASS.get_or_init(|| {
+        let mut class = ClassBuilder::new(c"CpuiFileProvider", class!(NSObject))?;
+        type Provide = extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+        );
+        if let Some(protocol) = AnyProtocol::get(c"NSPasteboardItemDataProvider") {
+            class.add_protocol(protocol);
+        }
+        // SAFETY: the signature matches `Provide`, that of the method of
+        // `NSPasteboardItemDataProvider`.
+        unsafe {
+            class.add_method(
+                sel!(pasteboard:item:provideDataForType:),
+                provide as Provide,
+            );
+        }
+        Some(class.register())
+    })
+}
+
+/// Gives the item the file URL of its path, which the first item to be asked makes.
+extern "C-unwind" fn provide(
+    this: *mut AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+    item: *mut AnyObject,
+    kind: *mut AnyObject,
+) {
+    let path = LATER.with_borrow(|later| {
+        let (later, providers) = later.as_ref()?;
+        let index = providers.iter().position(|p| Retained::as_ptr(p).cast_mut() == this)?;
+        later.paths().into_iter().nth(index)
+    });
+    let Some(path) = path else { return };
+    // SAFETY: public AppKit and Foundation methods on the main thread; `item` and `kind` are live
+    // objects the system passes for the call, and the URL string is a new object.
+    unsafe {
+        let Some(path) = ns_string(&path.to_string_lossy()) else {
+            return;
+        };
+        let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: &*path];
+        if url.is_null() {
+            return;
+        }
+        let text: *mut AnyObject = msg_send![url, absoluteString];
+        let _: bool = msg_send![item, setString: text, forType: kind];
+    }
+}
+
+/// The items of `later`'s files, which make their paths as a program takes them.
+fn lazy_items(later: &Later) -> Option<Vec<Retained<AnyObject>>> {
+    let class = provider_class()?;
+    let mut providers = Vec::new();
+    let mut items = Vec::new();
+    // SAFETY: public AppKit and Foundation methods on the main thread, with live objects. The
+    // provider is kept in `LATER`, as the item does not keep it.
+    unsafe {
+        let kind = ns_string("public.file-url")?;
+        let kinds: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*kind];
+        for _ in 0..later.count() {
+            let provider: Retained<AnyObject> = msg_send![class, new];
+            let item: Allocated<AnyObject> = msg_send![class!(NSPasteboardItem), alloc];
+            let item: Retained<AnyObject> = msg_send![item, init];
+            let set: bool = msg_send![&*item, setDataProvider: &*provider, forTypes: &*kinds];
+            if !set {
+                return None;
+            }
+            providers.push(provider);
+            items.push(item);
+        }
+    }
+    LATER.set(Some((later.clone(), providers)));
+    Some(items)
 }
 
 /// The class of the object that tells the system what a drag allows and hears how it ended.
@@ -205,6 +291,7 @@ pub(crate) fn drag_out(
                 msg_send![class!(NSURL), fileURLWithPath: &*path];
             writers.extend(url);
         }
+        writers.extend(out.later.as_ref().and_then(lazy_items).into_iter().flatten());
         writers.extend(out.text.as_deref().filter(|t| !t.is_empty()).and_then(ns_string));
         if writers.is_empty() {
             return false;

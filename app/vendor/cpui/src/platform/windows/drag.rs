@@ -2,6 +2,8 @@
 //! system's own loop until the button is released.
 
 use std::mem::ManuallyDrop;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
@@ -26,15 +28,51 @@ use windows::Win32::UI::Shell::{
 use windows::core::{BOOL, implement};
 
 use super::drop::format;
-use crate::drag_out::{DragEnd, DragImage, DragOut};
+use crate::drag_out::{DragEnd, DragImage, DragOut, Later};
 
 /// What a drag carries, in the formats of the clipboard.
 #[implement(IDataObject)]
 struct Data {
     /// The text as UTF-16 with a NUL at its end and `\r\n` for line breaks.
     text: Option<Vec<u8>>,
-    /// A `DROPFILES` header and the paths as UTF-16, each ended by a NUL, and one more at the end.
-    files: Option<Vec<u8>>,
+    /// The files, made when a program first asks for them if they were not given.
+    files: Files,
+}
+
+/// The files of a drag: a `DROPFILES` header and the paths as UTF-16, each ended by a NUL, and
+/// one more at the end.
+struct Files {
+    now: Vec<PathBuf>,
+    later: Option<Later>,
+    bytes: OnceLock<Option<Vec<u8>>>,
+}
+
+impl Files {
+    /// Whether there are files to offer, before their paths are known.
+    fn any(&self) -> bool {
+        !self.now.is_empty() || self.later.as_ref().is_some_and(|later| later.count() > 0)
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        let bytes = self.bytes.get_or_init(|| {
+            let mut paths = self.now.clone();
+            paths.extend(self.later.iter().flat_map(Later::paths));
+            (!paths.is_empty()).then(|| {
+                const HEADER: u32 = 20;
+                // `pFiles`, `pt` (two coordinates), `fNC` and `fWide`: wide characters.
+                let mut bytes: Vec<u8> =
+                    [HEADER, 0, 0, 0, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+                for path in &paths {
+                    let path = path.as_os_str();
+                    let units = std::os::windows::ffi::OsStrExt::encode_wide(path).chain([0]);
+                    bytes.extend(units.flat_map(u16::to_le_bytes));
+                }
+                bytes.extend([0, 0]);
+                bytes
+            })
+        });
+        bytes.as_deref()
+    }
 }
 
 impl Data {
@@ -44,19 +82,11 @@ impl Data {
             let units = text.encode_utf16().chain([0]);
             units.flat_map(u16::to_le_bytes).collect()
         });
-        let files = (!out.files.is_empty()).then(|| {
-            const HEADER: u32 = 20;
-            // `pFiles`, `pt` (two coordinates), `fNC` and `fWide`: wide characters.
-            let mut bytes: Vec<u8> =
-                [HEADER, 0, 0, 0, 1].into_iter().flat_map(u32::to_le_bytes).collect();
-            for path in &out.files {
-                let path = path.as_os_str();
-                let units = std::os::windows::ffi::OsStrExt::encode_wide(path).chain([0]);
-                bytes.extend(units.flat_map(u16::to_le_bytes));
-            }
-            bytes.extend([0, 0]);
-            bytes
-        });
+        let files = Files {
+            now: out.files.clone(),
+            later: out.later.clone(),
+            bytes: OnceLock::new(),
+        };
         Data { text, files }
     }
 
@@ -64,18 +94,27 @@ impl Data {
     fn bytes(&self, format: u16) -> Option<&[u8]> {
         match format {
             f if f == CF_UNICODETEXT.0 => self.text.as_deref(),
-            f if f == CF_HDROP.0 => self.files.as_deref(),
+            f if f == CF_HDROP.0 => self.files.bytes(),
             _ => None,
         }
     }
 
+    /// Whether the format is carried, which does not make the files: a program asks as it passes
+    /// over the window, long before it drops.
+    fn carries(&self, format: u16) -> bool {
+        match format {
+            f if f == CF_UNICODETEXT.0 => self.text.is_some(),
+            f if f == CF_HDROP.0 => self.files.any(),
+            _ => false,
+        }
+    }
+
     fn formats(&self) -> Vec<FORMATETC> {
-        let formats = [(CF_HDROP.0, &self.files), (CF_UNICODETEXT.0, &self.text)];
-        formats
-            .iter()
-            .filter(|(_, bytes)| bytes.is_some())
-            .map(|(f, _)| format(*f))
-            .collect()
+        let formats = [
+            (CF_HDROP.0, self.files.any()),
+            (CF_UNICODETEXT.0, self.text.is_some()),
+        ];
+        formats.iter().filter(|(_, any)| *any).map(|(f, _)| format(*f)).collect()
     }
 }
 
@@ -114,7 +153,7 @@ impl IDataObject_Impl for Data_Impl {
     fn QueryGetData(&self, format: *const FORMATETC) -> windows::core::HRESULT {
         // SAFETY: the system passes a valid format.
         let format = unsafe { &*format };
-        if self.bytes(format.cfFormat).is_none() || format.dwAspect != DVASPECT_CONTENT.0 {
+        if !self.carries(format.cfFormat) || format.dwAspect != DVASPECT_CONTENT.0 {
             DV_E_FORMATETC
         } else if format.tymed & TYMED_HGLOBAL.0 as u32 == 0 {
             DV_E_TYMED

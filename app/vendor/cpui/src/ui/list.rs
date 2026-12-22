@@ -13,6 +13,7 @@ use super::{Kind, Response, Ui};
 use crate::context::{ScrollState, across, scroll_px};
 use crate::element::Content;
 use crate::id::Id;
+use crate::motion::MotionEffect;
 use crate::style::{Align, Length, Sizing, Style};
 
 /// The least scroll from `offset` that shows a row `height` tall at `top`, or its top if it is
@@ -378,7 +379,7 @@ impl<'a> Ui<'a> {
         };
         let places = kept.as_ref().map_or(even, ListRows::places);
 
-        let smooth = setup.smooth && self.ctx.theme.motion > 0.0;
+        let smooth = setup.smooth && self.ctx.theme.motion_enabled(MotionEffect::Scroll);
         let resumed = self.resume_goal(id, smooth);
         let mut target = None;
         if let Some(at) = self.ctx.row_requests.iter().position(|r| r.list == id) {
