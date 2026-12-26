@@ -7,7 +7,7 @@
 <p align="center"><a href="#guide-1">功能特点</a> &nbsp; · &nbsp; <a href="#guide-2">文件名格式</a> &nbsp; · &nbsp; <a href="#guide-3">开发与运行</a></p>
 
 > VNDB 视觉小说文件名生成器 — 基于 [VNDB API v2 (kana)](https://api.vndb.org/kana) 的桌面工具，自动生成标准化的文件名。
-> 本仓库为原 [VNDB-GUI](https://github.com/100pangci/VNDB-GUI)（Python + customtkinter）的 **Rust + CPUI 0.4.0** 原生桌面重写版，功能完全复刻。
+> 本仓库为原 [VNDB-GUI](https://github.com/100pangci/VNDB-GUI)（Python + customtkinter）的 **Rust + CPUI 0.4.3** 原生桌面重写版，功能完全复刻。
 
 ![License](https://img.shields.io/badge/License-MPL--2.0-orange)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey)
@@ -142,7 +142,8 @@ VNDB-GUI-Rs/
 │   ├── icons/                  # 应用图标（Windows 资源 icon.ico、窗口图标 64x64.png）
 │   └── Cargo.toml
 ├── scripts/
-│   └── update_cpui.sh          # 检查/更新内置 CPUI 并重放补丁
+│   ├── update_cpui.sh          # 检查/更新内置 CPUI 并重放补丁
+│   └── test_update_cpui.sh     # 离线验证 CPUI 补丁重放与回滚
 ├── .github/workflows/
 │   ├── release.yml             # 推送 tag 时构建并发布
 │   └── update-cpui.yml         # 每日检查 CPUI 更新，自动提 PR
@@ -168,7 +169,7 @@ VNDB-GUI-Rs/
 
 | 层 | 技术 | 职责 |
 |----|------|------|
-| 桌面界面 | CPUI 0.4.0（原生窗口 + CPU 软件渲染） | 窗口、输入、控件渲染、主题、剪贴板等系统集成 |
+| 桌面界面 | CPUI 0.4.3（原生窗口 + CPU 软件渲染） | 窗口、输入、控件渲染、主题、剪贴板等系统集成 |
 | 业务层 | Rust | VNDB API 请求、搜索与排序、文件名生成、配置持久化、打开外链 |
 
 界面与业务逻辑全部编译进同一个原生可执行文件，不包含 WebView、浏览器运行时或 Node.js 依赖。
