@@ -1,16 +1,16 @@
 diff --git a/src/context.rs b/src/context.rs
-index 44d9628251736630fe59cc3f4c0aae86722ab6d2..39a9c8e545b1f289667a47bd000d3520f6529687 100644
+index 44d9628251736630fe59cc3f4c0aae86722ab6d2..d676cc7bae5661ea867c7c50cd6208eb62948d82 100644
 --- a/src/context.rs
 +++ b/src/context.rs
-@@ -11,7 +11,7 @@ mod snap;
- mod text;
+@@ -8,7 +8,7 @@ mod labels;
+ mod pointer;
+ mod settings;
+ mod snap;
+-mod text;
++pub(crate) mod text;
  pub(crate) mod touch;
  
--pub(crate) use text::EditCommand;
-+pub use text::EditCommand;
- 
- pub(crate) use settings::zoom_within;
- 
+ pub(crate) use text::EditCommand;
 diff --git a/src/context/text.rs b/src/context/text.rs
 index c2ed5fa0f7882cc07cf2eb46f44c2d993707f383..3b5b92dbd74e760ccb9b7837548d88530b2e8715 100644
 --- a/src/context/text.rs
@@ -41,14 +41,14 @@ index c2ed5fa0f7882cc07cf2eb46f44c2d993707f383..3b5b92dbd74e760ccb9b7837548d8853
              Content::Text { text, .. } | Content::Rich { text, .. } => {
                  &self.strings[text.start as usize..text.end as usize]
 diff --git a/src/lib.rs b/src/lib.rs
-index e462f0b8895edbf622ad8409917bf9e663cdba44..695ce85ccf7b3b69e56669cd0a2a73c42634feeb 100644
+index e462f0b8895edbf622ad8409917bf9e663cdba44..72093a27fc2849051d5ad6db256c1840427384a6 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -197,6 +197,7 @@ pub use offscreen::Offscreen;
  pub use style::{
      Align, BorderStyle, BoxShadow, Direction, Edges, Gradient, Inset, Length, Shadow, Sizing, Style,
  };
-+pub use context::EditCommand as TextEditCommand;
++pub use context::text::EditCommand as TextEditCommand;
  pub use theme::{BaseColor, Theme};
  pub use ui::ImageError;
  pub use ui::{

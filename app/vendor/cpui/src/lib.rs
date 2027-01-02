@@ -197,7 +197,7 @@ pub use offscreen::Offscreen;
 pub use style::{
     Align, BorderStyle, BoxShadow, Direction, Edges, Gradient, Inset, Length, Shadow, Sizing, Style,
 };
-pub use context::EditCommand as TextEditCommand;
+pub use context::text::EditCommand as TextEditCommand;
 pub use theme::{BaseColor, Theme};
 pub use ui::ImageError;
 pub use ui::{

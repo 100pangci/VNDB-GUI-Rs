@@ -8,10 +8,10 @@ mod labels;
 mod pointer;
 mod settings;
 mod snap;
-mod text;
+pub(crate) mod text;
 pub(crate) mod touch;
 
-pub use text::EditCommand;
+pub(crate) use text::EditCommand;
 
 pub(crate) use settings::zoom_within;
 
