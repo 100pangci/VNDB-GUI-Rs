@@ -4,7 +4,7 @@ use cpui_render::{Color, FontSet, Renderer, Snapshot};
 
 use crate::app::Error;
 
-/// An in-memory target of `width` × `height` logical pixels at `scale`.
+/// An in-memory target sized in logical or physical pixels at a display scale.
 ///
 /// Draw with [`Context::frame`](crate::Context::frame), read with [`Offscreen::snapshot`].
 ///
@@ -36,7 +36,7 @@ pub struct Offscreen {
 }
 
 impl Offscreen {
-    /// Creates a target using the platform's default fonts.
+    /// Creates a target in logical pixels using the platform's default fonts.
     ///
     /// # Errors
     ///
@@ -55,10 +55,35 @@ impl Offscreen {
     /// # }
     /// ```
     pub fn new(width: f32, height: f32, scale: f32) -> Result<Offscreen, Error> {
-        let renderer = Renderer::offscreen(width, height, scale, Color::hex(0xffffff));
-        renderer
-            .map(|renderer| Offscreen { renderer })
-            .map_err(|e| Error(e.to_string()))
+        Self::with_fonts(width, height, scale, &FontSet::default())
+    }
+
+    /// Creates a target with the host's physical pixel dimensions and the default fonts.
+    ///
+    /// Pass a window or texture size directly. The scale sets the logical viewport size.
+    /// A nonpositive or nonfinite scale uses 1. Sizes too large to represent give an empty image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no usable font can be found.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Offscreen;
+    ///
+    /// # fn main() -> Result<(), cpui::Error> {
+    /// let target = Offscreen::new_physical(901, 600, 1.75)?.transparent(true);
+    /// let image = target.snapshot();
+    /// assert_eq!((image.width, image.height), (901, 600));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn new_physical(width_px: u32, height_px: u32, scale: f32) -> Result<Offscreen, Error> {
+        let background = Color::hex(0xffffff);
+        Self::from_renderer(Renderer::offscreen_physical(
+            width_px, height_px, scale, background,
+        ))
     }
 
     /// Like [`Self::new`], drawing with `fonts`, as the app's own embedded with
@@ -90,10 +115,13 @@ impl Offscreen {
         fonts: &FontSet,
     ) -> Result<Offscreen, Error> {
         let background = Color::hex(0xffffff);
-        let renderer = Renderer::offscreen_with(width, height, scale, background, fonts);
-        renderer
-            .map(|renderer| Offscreen { renderer })
-            .map_err(|e| Error(e.to_string()))
+        Self::from_renderer(Renderer::offscreen_with(
+            width, height, scale, background, fonts,
+        ))
+    }
+
+    fn from_renderer(result: Result<Renderer, cpui_render::Error>) -> Result<Self, Error> {
+        result.map(|renderer| Offscreen { renderer }).map_err(|e| Error(e.to_string()))
     }
 
     /// Creates a target that keeps per-pixel alpha, for a host that composites the pixels itself,
@@ -141,8 +169,7 @@ impl Offscreen {
         Offscreen::new(width, height, scale).map(|target| target.transparent(true))
     }
 
-    /// Sets whether the target keeps per-pixel alpha, as one from [`Self::new_transparent`] does,
-    /// for one [with fonts of its own](Self::with_fonts).
+    /// Sets whether the target keeps per-pixel alpha, as one from [`Self::new_transparent`] does.
     ///
     /// # Examples
     ///
@@ -161,7 +188,52 @@ impl Offscreen {
         self
     }
 
-    /// Returns the most recently completed frame.
+    /// Resizes the target in logical pixels at the given display scale, keeping its fonts,
+    /// glyph cache and transparency.
+    ///
+    /// A change in physical size gives a blank snapshot. A change in size or scale redraws
+    /// the whole next frame. Nonpositive dimensions give an empty image. A nonpositive or
+    /// nonfinite scale uses 1.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Offscreen;
+    ///
+    /// # fn main() -> Result<(), cpui::Error> {
+    /// let mut target = Offscreen::new_transparent(200.0, 100.0, 1.0)?;
+    /// target.resize(320.0, 180.0, 1.5);
+    /// let image = target.snapshot();
+    /// assert_eq!((image.width, image.height), (480, 270));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn resize(&mut self, width: f32, height: f32, scale: f32) {
+        self.renderer.resize_offscreen(width, height, scale);
+    }
+
+    /// Resizes the target like [`Self::resize`], taking the width and height in physical pixels.
+    ///
+    /// As with [`Self::new_physical`], sizes too large to represent give an empty image.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::Offscreen;
+    ///
+    /// # fn main() -> Result<(), cpui::Error> {
+    /// let mut target = Offscreen::new_physical(901, 600, 1.75)?;
+    /// target.resize_physical(915, 908, 1.75);
+    /// let image = target.snapshot();
+    /// assert_eq!((image.width, image.height), (915, 908));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn resize_physical(&mut self, width_px: u32, height_px: u32, scale: f32) {
+        self.renderer.resize_offscreen_physical(width_px, height_px, scale);
+    }
+
+    /// Returns the most recently completed frame, or a blank image after a change in pixel size.
     ///
     /// # Examples
     ///
@@ -185,12 +257,10 @@ impl Offscreen {
     /// # }
     /// ```
     pub fn snapshot(&self) -> &Snapshot {
-        static EMPTY: Snapshot = Snapshot {
-            pixels: Vec::new(),
-            width: 0,
-            height: 0,
+        let Some(image) = self.renderer.snapshot() else {
+            unreachable!("an offscreen renderer always has an image");
         };
-        self.renderer.snapshot().unwrap_or(&EMPTY)
+        image
     }
 
     /// Redraws all of the next frame.
@@ -223,29 +293,27 @@ impl Offscreen {
     #[doc(hidden)]
     #[must_use]
     pub fn with_hinting(self, hinting: bool) -> Offscreen {
-        self.rebuilt(|renderer| renderer.with_hinting(hinting))
+        Self {
+            renderer: self.renderer.with_hinting(hinting),
+        }
     }
 
     /// Limits drawing threads: 1 disables parallel drawing, 0 (default) decides by redrawn area.
     #[doc(hidden)]
     #[must_use]
     pub fn with_threads(self, threads: usize) -> Offscreen {
-        self.rebuilt(|renderer| renderer.with_threads(threads))
+        Self {
+            renderer: self.renderer.with_threads(threads),
+        }
     }
 
     /// Cycles through `buffers` images, like a window's buffers, to test partial redraws.
     #[doc(hidden)]
     #[must_use]
     pub fn with_buffers(self, buffers: usize) -> Offscreen {
-        self.rebuilt(|renderer| renderer.with_buffers(buffers))
-    }
-
-    /// The same target drawn by `renderer`, which draws anew.
-    fn rebuilt(self, renderer: impl FnOnce(Renderer) -> Renderer) -> Offscreen {
-        let transparent = self.renderer.is_transparent();
-        let mut renderer = renderer(self.renderer);
-        renderer.set_transparent(transparent);
-        Offscreen { renderer }
+        Self {
+            renderer: self.renderer.with_buffers(buffers),
+        }
     }
 }
 
@@ -277,6 +345,35 @@ mod tests {
         };
         let first = draw();
         assert_eq!(draw(), first);
+    }
+
+    #[test]
+    fn resizing_an_overlay_redraws_exactly_the_new_texture_once() {
+        let mut target = Offscreen::new_physical(901, 160, 1.75).unwrap().transparent(true);
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut Card);
+        let original = target.snapshot().pixels.clone();
+
+        // 901 / 1.75 * 1.75 rounds down. A scale change alone needs a full upload.
+        target.resize_physical(901, 160, 1.25);
+        let output = ctx.frame(&mut target, &mut Card);
+        let [whole] = output.damaged_rects() else {
+            panic!("a resize needs one full upload");
+        };
+        assert_eq!(
+            (whole.x, whole.y, whole.width, whole.height),
+            (0, 0, 901, 160)
+        );
+        assert!(target.snapshot().pixels != original);
+        target.resize_physical(901, 160, 1.25);
+        assert!(ctx.frame(&mut target, &mut Card).damaged_rects().is_empty());
+
+        target.resize(0.0, -1.0, 1.0);
+        assert!(ctx.frame(&mut target, &mut Card).damaged_rects().is_empty());
+        target.resize_physical(901, 160, 1.75);
+        ctx.frame(&mut target, &mut Card);
+        assert_eq!(target.snapshot().width, 901);
+        assert!(target.snapshot().pixels == original);
     }
 
     #[test]

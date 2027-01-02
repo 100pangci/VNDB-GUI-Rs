@@ -139,7 +139,7 @@ fn speaks_for_children(role: Role) -> bool {
             | Role::MultilineTextInput
             | Role::PasswordInput
             | Role::SpinButton
-            // Badges, keys and toasts put their text in their value.
+            // Badges and keys put their text in their value.
             | Role::Label
             | Role::Alert
     )
@@ -158,6 +158,8 @@ impl Context {
             .iter()
             .find(|a| a.id == id && self.layers[a.node as usize] >= floor && !self.cut(a))
             .filter(|a| a.actions().any(|supported| supported == action))
+            // Focus goes only to what can hold it: the options of a list leave it to the whole.
+            .filter(|_| action != Action::Focus || self.focus_target(id).is_some())
     }
 
     /// Resolves assistive focus after the current layout has established availability and scope.
@@ -175,6 +177,8 @@ impl Context {
     }
 
     /// Returns this frame's accessibility tree as a full AccessKit tree update.
+    /// Bounds cover the visible part of each node. A scrolled-out widget keeps its actions
+    /// with empty bounds so assistive technology can focus it and bring it back into view.
     ///
     /// # Examples
     ///
@@ -247,12 +251,16 @@ impl Context {
                 {
                     return false;
                 }
-                // An alert or a badge speaks for its text, but its close button is listed.
+                // These widgets speak for their text, but their buttons remain actionable.
                 let button = self.access[i].role == Role::Button;
                 let mut ancestor = parents[i];
                 while let Some(p) = ancestor {
                     let role = self.access[p].role;
-                    let listed = button && matches!(role, Role::Alert | Role::Label);
+                    let listed = button
+                        && matches!(
+                            role,
+                            Role::Alert | Role::Status | Role::Label | Role::ComboBox
+                        );
                     if hidden[p] || (speaks_for_children(role) || self.access[p].speaks) && !listed
                     {
                         return false;
@@ -266,9 +274,23 @@ impl Context {
         let mut top = Vec::new();
         for i in (0..self.access.len()).filter(|&i| shown[i]) {
             let id = node_id(self.access[i].id);
-            match parents[i] {
+            // Under the nearest ancestor that is listed: an empty badge is not, its button is.
+            let mut parent = parents[i];
+            while let Some(p) = parent.filter(|&p| !shown[p]) {
+                parent = parents[p];
+            }
+            match parent {
                 Some(p) => children[p].push(id),
                 None => top.push(id),
+            }
+        }
+
+        // What takes focus, itself or in a part, as `focus_target` finds one by one.
+        let stops = self.focusables.iter().chain(&self.menu_items);
+        let mut focusable: IdSet<Id> = stops.map(|&(id, _)| id).collect();
+        for (whole, part) in &self.parts {
+            if focusable.contains(part) {
+                focusable.insert(*whole);
             }
         }
 
@@ -278,8 +300,14 @@ impl Context {
                 continue;
             }
             let mut node = Node::new(a.role);
-            let r = self.tree.window_rect(a.node as usize);
-            let r = (self.rects_of(a.id).map(|(_, full)| full)).filter(|_| a.own_rect).unwrap_or(r);
+            let at = a.node as usize;
+            let r = if a.own_rect
+                && let Some((visible, _)) = self.rects_of(a.id)
+            {
+                visible
+            } else {
+                self.clips[at].intersect(self.tree.window_rect(at))
+            };
             node.set_bounds(Rect {
                 x0: f64::from(r.x),
                 y0: f64::from(r.y),
@@ -362,7 +390,9 @@ impl Context {
                 node.set_disabled();
             }
             for action in a.actions() {
-                node.add_action(action);
+                if action != Action::Focus || focusable.contains(&a.id) {
+                    node.add_action(action);
+                }
             }
             node.set_children(std::mem::take(&mut children[i]));
             update.push((node_id(a.id), node));

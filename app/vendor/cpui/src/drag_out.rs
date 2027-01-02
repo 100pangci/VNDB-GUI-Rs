@@ -1,8 +1,10 @@
 //! Dragging text or files out of the window to another program.
 
+use std::cell::Cell;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 /// Files whose paths are made when a program takes them: not before.
 #[derive(Clone)]
@@ -17,7 +19,20 @@ pub(crate) struct Later {
 )]
 enum Prepared {
     Pending(Box<dyn FnOnce() -> Vec<PathBuf> + Send>),
+    Running(JoinHandle<Vec<PathBuf>>),
     Ready(Vec<PathBuf>),
+}
+
+thread_local! {
+    /// Whether this thread waits for the files of a drag.
+    static WAITING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread waits for the files of a drag, whose events it goes on handling: no other
+/// drag may start, as the items of that one still take their paths.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn preparing() -> bool {
+    WAITING.get()
 }
 
 #[cfg_attr(
@@ -30,20 +45,39 @@ impl Later {
         self.count
     }
 
-    /// The paths, made by the first call and kept for the ones after.
-    pub(crate) fn paths(&self) -> Vec<PathBuf> {
-        let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
-        if let Prepared::Ready(paths) = &*prepared {
-            return paths.clone();
-        }
-        let Prepared::Pending(make) =
-            std::mem::replace(&mut *prepared, Prepared::Ready(Vec::new()))
-        else {
-            return Vec::new();
+    /// The paths. The first call has `prepare` make them on a thread of its own, and until it
+    /// has, `wait` runs again and again: it lets the window handle its events for a moment, from
+    /// within which the paths may be asked for again.
+    pub(crate) fn paths(&self, mut wait: impl FnMut()) -> Vec<PathBuf> {
+        let outer = WAITING.replace(true);
+        let paths = loop {
+            if let Some(paths) = self.poll() {
+                break paths;
+            }
+            wait();
         };
-        let paths = make();
-        *prepared = Prepared::Ready(paths.clone());
+        WAITING.set(outer);
         paths
+    }
+
+    /// The paths once made, after starting to make them if nothing has.
+    fn poll(&self) -> Option<Vec<PathBuf>> {
+        let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        *prepared = match std::mem::replace(&mut *prepared, Prepared::Ready(Vec::new())) {
+            Prepared::Pending(make) => std::thread::Builder::new()
+                .name("cpui-drag-files".into())
+                .spawn(make)
+                .map_or_else(|_| Prepared::Ready(Vec::new()), Prepared::Running),
+            // A panic, which has been reported, leaves no files.
+            Prepared::Running(thread) if thread.is_finished() => {
+                Prepared::Ready(thread.join().unwrap_or_default())
+            }
+            other => other,
+        };
+        match &*prepared {
+            Prepared::Ready(paths) => Some(paths.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -103,17 +137,36 @@ impl DragOut {
     /// as files that first have to be extracted from an archive: the drag starts at once, and
     /// releasing the button early does not lose it.
     ///
-    /// `prepare` runs once, on the thread of the window, when the program the files are dropped
-    /// on asks for them, and the window waits for it, as it does for a program that is slow to
-    /// answer. It returns `count` paths; a drag of none does not start. If no program takes the
-    /// drag, `prepare` never runs.
+    /// `prepare` runs once, on a thread of its own, when the program the files are dropped on
+    /// asks for them. That program waits for it, as for one slow to answer, while the window goes
+    /// on painting and taking input, so the app can show how far it is and offer to cancel: wake
+    /// the window with a [`Waker`](crate::Waker) as it goes. It returns `count` paths, or none to
+    /// deliver no files, as when cancelled or failed. A drag of `count` 0 does not start, no
+    /// other starts while one is prepared, and if no program takes the drag, `prepare` never
+    /// runs.
     ///
     /// # Examples
     ///
     /// ```
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicBool, Ordering};
+    ///
     /// use cpui::DragOut;
     ///
-    /// let drag = DragOut::files_later(2, || vec!["/tmp/a.txt".into(), "/tmp/b.txt".into()]);
+    /// // A button in the window sets this.
+    /// let cancel = Arc::new(AtomicBool::new(false));
+    /// let cancelled = cancel.clone();
+    /// let drag = DragOut::files_later(2, move || {
+    ///     let mut paths = Vec::new();
+    ///     for name in ["a.txt", "b.txt"] {
+    ///         if cancelled.load(Ordering::Relaxed) {
+    ///             return Vec::new();
+    ///         }
+    ///         // Extract the file here.
+    ///         paths.push(std::env::temp_dir().join(name));
+    ///     }
+    ///     paths
+    /// });
     /// assert_eq!(drag.label(), "2 files");
     /// assert!(drag.as_files().is_empty(), "the paths are not made yet");
     /// ```
@@ -333,10 +386,28 @@ mod deferred {
         );
 
         let later = drag.clone().later.expect("deferred");
-        assert_eq!(later.paths(), later.paths());
+        let paths = || later.paths(std::thread::yield_now);
+        assert_eq!(paths(), paths());
         assert_eq!(made.load(Ordering::Relaxed), 1, "made once, and kept");
 
         assert_eq!(DragOut::files_later(1, Vec::new).label(), "1 file");
         assert!(DragOut::files_later(0, Vec::new).is_empty());
+    }
+
+    #[test]
+    fn files_are_made_on_another_thread_while_this_one_waits() {
+        let window = std::thread::current().id();
+        let drag = DragOut::files_later(1, move || {
+            let elsewhere = std::thread::current().id() != window;
+            elsewhere.then(|| "/tmp/a.txt".into()).into_iter().collect()
+        });
+        let later = drag.later.expect("deferred");
+        let paths = later.paths(|| {
+            assert!(preparing());
+            // Asked again from within the wait, as a program may.
+            assert_eq!(later.paths(std::thread::yield_now).len(), 1);
+        });
+        assert_eq!(paths, [PathBuf::from("/tmp/a.txt")]);
+        assert!(!preparing());
     }
 }

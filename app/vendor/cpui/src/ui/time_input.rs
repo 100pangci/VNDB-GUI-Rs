@@ -2,7 +2,6 @@
 
 use cpui_render::Rect;
 
-use super::number::stepper_steps;
 use super::{Element, IconName, Kind, Response, Size, Ui, Widget};
 use crate::context::ImeTarget;
 use crate::date::Time;
@@ -39,6 +38,17 @@ enum Segment {
     Period,
 }
 
+impl Segment {
+    fn bounds(self, twelve: bool) -> (u8, u8) {
+        match self {
+            Self::Hour if twelve => (1, 12),
+            Self::Hour => (0, 23),
+            Self::Minute => (0, 59),
+            Self::Period => (0, 0),
+        }
+    }
+}
+
 /// What the segments show, which may be part of a time: the app's exists only once both the hour
 /// and the minute do.
 #[derive(Debug, Clone, Copy)]
@@ -48,10 +58,11 @@ struct Entry {
     minute: Option<u8>,
     /// The half of the day, also before there is an hour.
     afternoon: bool,
-    /// A digit typed that a second may follow, and where.
-    first: Option<(Segment, u8)>,
-    /// The app's time as last seen, to take up one it sets.
-    seen: Option<Time>,
+    /// A digit that another can follow in the same segment.
+    first: Option<u8>,
+    /// The time before applying limits, while typing a number or advancing automatically
+    /// to the next segment. Typing 08 then 30 should give the same result as typing 0830.
+    draft: Option<Time>,
     /// The segment last focused, which the buttons step, and whether one of them has the
     /// keyboard now.
     current: Segment,
@@ -228,7 +239,7 @@ impl Entry {
             minute: time.map(Time::minute),
             afternoon: time.is_some_and(|t| t.hour() >= 12),
             first: None,
-            seen: time,
+            draft: None,
             current: Segment::Hour,
             stepping: false,
         }
@@ -237,6 +248,55 @@ impl Entry {
     /// The time, once both the hour and the minute are given.
     fn time(&self) -> Option<Time> {
         Time::new(self.hour?, self.minute?)
+    }
+
+    fn set_time(&mut self, time: Time) {
+        self.set_hour(time.hour());
+        self.minute = Some(time.minute());
+    }
+
+    fn end_typing(&mut self) {
+        self.first = None;
+        self.draft = None;
+    }
+
+    fn resume_typing(&mut self) {
+        if let Some(time) = self.draft.take() {
+            self.set_time(time);
+        }
+    }
+
+    /// Keyboard and accessibility input use the hour as displayed.
+    fn set_number(&mut self, segment: Segment, number: u8, twelve: bool) -> bool {
+        let (least, most) = segment.bounds(twelve);
+        if !(least..=most).contains(&number) {
+            return false;
+        }
+        match segment {
+            Segment::Hour if twelve => self.set_hour(number % 12 + 12 * u8::from(self.afternoon)),
+            Segment::Hour => self.set_hour(number),
+            Segment::Minute => self.minute = Some(number),
+            Segment::Period => return false,
+        }
+        true
+    }
+
+    fn set_value(&mut self, segment: Segment, value: &str, locale: &Locale) -> bool {
+        let value = value.trim();
+        if segment != Segment::Period {
+            return value
+                .parse()
+                .is_ok_and(|n| self.set_number(segment, n, locale.twelve_hour_clock));
+        }
+        let matches = |name: &str| name.chars().map(clock_char).eq(value.chars().map(clock_char));
+        if matches(locale.am) {
+            self.set_afternoon(false);
+        } else if matches(locale.pm) {
+            self.set_afternoon(true);
+        } else {
+            return false;
+        }
+        true
     }
 
     fn set_hour(&mut self, hour: u8) {
@@ -284,47 +344,32 @@ impl Entry {
 
     /// Takes a digit typed in `segment`, and returns whether no other can follow it.
     fn digit(&mut self, segment: Segment, digit: u8, twelve: bool) -> bool {
-        let most = match segment {
-            Segment::Hour if twelve => 12,
-            Segment::Hour => 23,
-            _ => 59,
-        };
+        let (_, most) = segment.bounds(twelve);
         let (number, full) = match self.first.take() {
-            Some((at, first)) if at == segment && first * 10 + digit <= most => {
-                (first * 10 + digit, true)
-            }
+            Some(first) if first * 10 + digit <= most => (first * 10 + digit, true),
             _ => (digit, digit * 10 > most),
         };
-        if !full {
-            self.first = Some((segment, digit));
-        }
-        match segment {
-            // There is no hour 0 on the 12-hour clock: it only leads to one.
-            Segment::Hour if twelve => {
-                if number > 0 {
-                    self.set_hour(number % 12 + 12 * u8::from(self.afternoon));
-                }
-            }
-            Segment::Hour => self.set_hour(number),
-            _ => self.minute = Some(number),
-        }
+        // On a 12-hour clock a leading zero waits for the second digit.
+        self.first = (!full).then_some(digit);
+        self.set_number(segment, number, twelve);
         full
     }
 }
 
-/// A digit, also in the full width an input method may type.
-fn digit_of(c: char) -> Option<u8> {
+/// Fold the full-width forms an input method may commit, including the colon and AM/PM.
+fn clock_char(c: char) -> char {
     match c {
-        '0'..='9' => Some(c as u8 - b'0'),
-        '０'..='９' => Some((u32::from(c) - u32::from('０')) as u8),
-        _ => None,
+        '！'..='～' => char::from(b'!' + (u32::from(c) - u32::from('！')) as u8),
+        '\u{3000}' => ' ',
+        _ => c,
     }
+    .to_ascii_uppercase()
 }
 
 /// Whether `c` means the afternoon or the morning: a character only one of their names has.
 fn afternoon_of(c: char, locale: &Locale) -> Option<bool> {
-    let c = c.to_ascii_uppercase();
-    match (locale.am.contains(c), locale.pm.contains(c)) {
+    let contains = |name: &str| name.chars().map(clock_char).any(|letter| letter == c);
+    match (contains(locale.am), contains(locale.pm)) {
         (true, false) => Some(false),
         (false, true) => Some(true),
         _ => None,
@@ -355,88 +400,97 @@ impl Widget for TimeInput<'_> {
         let part = |segment: Segment| id.with(segment as u8);
         // The hour stands for the widget, whichever segment comes first, and takes a press on the
         // field.
-        if !disabled {
+        let live = !disabled && !ui.inert;
+        if live {
             ui.ctx.parts.push((id, part(Segment::Hour)));
-        }
-        let pressed = ui.ctx.input.pressed && ui.ctx.hot == Some(id);
-        if !disabled && pressed {
-            ui.ctx.focus = Some(part(Segment::Hour));
-            ui.ctx.focus_claimed = true;
-            ui.ctx.focus_visible = false;
+            if ui.ctx.input.pressed && ui.ctx.hot == Some(id) {
+                ui.ctx.focus = Some(part(Segment::Hour));
+                ui.ctx.focus_claimed = true;
+                ui.ctx.focus_visible = false;
+            }
         }
         let before = *value;
-        let mut at =
-            (segments.iter().position(|&s| ui.ctx.focus == Some(part(s)))).filter(|_| !disabled);
+        let segment_of = |id| segments.iter().position(|&s| part(s) == id);
+        let mut at = ui.ctx.focus.filter(|_| live).and_then(segment_of);
         let mut entry = ui.local((id, "entry"), || Entry::of(before));
-        // A time the app set shows, as does the one kept within the limits once the field is
-        // left; part of a time stays.
-        if entry.seen != before || (at.is_none() && before.is_some()) {
+        if entry.time() != before {
             entry = Entry {
                 current: entry.current,
                 stepping: entry.stepping,
                 ..Entry::of(before)
             };
         }
-        let mut edited = false;
-        // Assistive technology may set a segment that has not the keyboard.
-        for &segment in segments {
-            let set = ui.ctx.access_value.take_if(|(to, _)| *to == part(segment));
-            if let Some(number) = set.and_then(|(_, text)| text.trim().parse::<u8>().ok()) {
-                match segment {
-                    // As the segment reads: on the 12-hour clock, of the morning or afternoon.
-                    Segment::Hour if twelve && (1..=12).contains(&number) => {
-                        entry.set_hour(number % 12 + 12 * u8::from(entry.afternoon));
-                    }
-                    Segment::Hour if !twelve && number < 24 => entry.set_hour(number),
-                    Segment::Minute if number < 60 => entry.minute = Some(number),
-                    _ => continue,
-                }
-                edited = true;
+        // An explicit selection ends typing even if it targets the segment we advanced to.
+        if at.map(|i| segments[i]) != Some(entry.current)
+            || ui.ctx.input.pressed
+            || ui.ctx.input.lost_window_focus
+            || !ui.window_focused()
+            || ui.ctx.assistive_focus == ui.ctx.focus
+        {
+            entry.end_typing();
+        }
+        // Apply limits per edit, regardless of how many keystrokes arrived together.
+        // An out-of-range value supplied by the app stays until the next edit.
+        let limit = |entry: &mut Entry, continuing: bool| {
+            let Some(raw) = entry.time() else { return };
+            let time = raw.max(min.unwrap_or(raw));
+            let time = time.min(max.unwrap_or(time));
+            if time != raw {
+                entry.draft = continuing.then_some(raw);
+                entry.set_time(time);
             }
+        };
+        let step_segment = |entry: &mut Entry, segment, up| {
+            entry.step(segment, up, step, twelve);
+            limit(entry, false);
+        };
+        // A queued request can arrive as the field is disabled or its panel closes.
+        if live
+            && let Some((target, value)) = &ui.ctx.access_value
+            && let Some(index) = segment_of(*target)
+            && entry.set_value(segments[index], value, &locale)
+        {
+            entry.end_typing();
+            limit(&mut entry, false);
+            ui.ctx.access_value = None;
         }
         if let Some(from) = at {
             let mut to = from;
-            if entry.first.is_some_and(|(s, _)| s != segments[to]) {
-                entry.first = None;
-            }
             let next = |to: usize| (to + 1).min(segments.len() - 1);
             for &key in ui.ctx.input.widget_keys() {
                 match key {
                     Key::Up | Key::Down => {
-                        entry.step(segments[to], key == Key::Up, step, twelve);
-                        edited = true;
+                        step_segment(&mut entry, segments[to], key == Key::Up);
                     }
                     Key::Left => to = to.saturating_sub(1),
                     Key::Right => to = next(to),
-                    Key::Backspace | Key::Delete => {
-                        match segments[to] {
-                            Segment::Hour => entry.hour = None,
-                            Segment::Minute => entry.minute = None,
-                            Segment::Period => continue,
-                        }
-                        edited = true;
-                    }
-                    Key::Enter => {
-                        response.submitted = true;
-                        continue;
-                    }
+                    Key::Backspace | Key::Delete => match segments[to] {
+                        Segment::Hour => entry.hour = None,
+                        Segment::Minute => entry.minute = None,
+                        Segment::Period => continue,
+                    },
+                    Key::Enter => response.submitted = true,
                     _ => continue,
                 }
-                entry.first = None;
+                entry.end_typing();
             }
-            for c in ui.ctx.input.widget_text().chars() {
+            for c in ui.ctx.input.widget_text().chars().map(clock_char) {
                 let segment = segments[to];
                 if segment == Segment::Period {
                     if let Some(afternoon) = afternoon_of(c, &locale) {
+                        entry.resume_typing();
                         entry.set_afternoon(afternoon);
-                        edited = true;
+                        limit(&mut entry, false);
                     }
-                } else if let Some(digit) = digit_of(c) {
-                    edited = true;
-                    if entry.digit(segment, digit, twelve) {
+                } else if c.is_ascii_digit() {
+                    entry.resume_typing();
+                    let full = entry.digit(segment, c as u8 - b'0', twelve);
+                    limit(&mut entry, !full || to + 1 < segments.len());
+                    if full {
                         to = next(to);
                     }
-                } else if matches!(c, ':' | '：' | ' ') {
+                } else if c == ' ' || (segment == Segment::Hour && c == ':') {
+                    // A colon after a complete hour must not skip the minute.
                     (to, entry.first) = (next(to), None);
                 }
             }
@@ -447,6 +501,9 @@ impl Widget for TimeInput<'_> {
         }
         if let Some(to) = at {
             entry.current = segments[to];
+        } else if !twelve && entry.current == Segment::Period {
+            // On switching to a 24-hour clock the buttons can no longer step the period.
+            entry.current = Segment::Hour;
         }
         // The segments lie over the field, which is hovered with them, as for its tooltip.
         let hot = ui.ctx.hovered();
@@ -469,7 +526,7 @@ impl Widget for TimeInput<'_> {
             .field_frame(&t, (hover, ring, ring), ui.invalid)
             .dimmed(&t, disabled);
         let node = ui.open(inner.map_or(style, |w| style.w(w)), Content::Box);
-        if !disabled {
+        if live {
             ui.ctx.widgets.push((id, node));
         }
         let digits = ui.push_text("00");
@@ -520,18 +577,17 @@ impl Widget for TimeInput<'_> {
                     let caret = Rect::new(0.0, 0.0, 1.0, font);
                     ui.ctx.ime = Some(ImeTarget {
                         id: sid,
+                        role: accesskit::Role::SpinButton,
                         node: cell,
                         caret,
                     });
                 }
-                let (name, least, most) = match segment {
-                    Segment::Hour if twelve => (locale.hour, 1, 12),
-                    Segment::Hour => (locale.hour, 0, 23),
-                    Segment::Minute => (locale.minute, 0, 59),
-                    Segment::Period => (locale.day_period, 0, 0),
+                let name = match segment {
+                    Segment::Hour => locale.hour,
+                    Segment::Minute => locale.minute,
+                    Segment::Period => locale.day_period,
                 };
                 let name = ui.push_text(name);
-                let disabled = ui.disabled;
                 let access = ui.describe(sid, cell, accesskit::Role::SpinButton);
                 (access.label, access.owner, access.disabled) = (name, Some(id), disabled);
                 // An empty segment has no value to read out.
@@ -539,6 +595,7 @@ impl Widget for TimeInput<'_> {
                     access.value = text;
                 }
                 if segment != Segment::Period {
+                    let (least, most) = segment.bounds(twelve);
                     let range = |n| (f64::from(n), f64::from(least), f64::from(most), None);
                     access.numeric = shown.map(range);
                 }
@@ -558,11 +615,13 @@ impl Widget for TimeInput<'_> {
                     let at_end = (shown.zip(limit))
                         .is_some_and(|(time, end)| if up { time >= end } else { time <= end });
                     let button = ui.button(label).icon(icon).icon_only().tooltip(label);
-                    let button = button.control_size(size).disabled(at_end).response();
+                    let button =
+                        button.control_size(size).disabled(at_end).repeat_on_hold().response();
                     stepping |= button.focused();
-                    if stepper_steps(ui, &button) {
-                        (entry.first, edited) = (None, true);
-                        entry.step(entry.current, up, step, twelve);
+                    if button.clicked {
+                        entry.end_typing();
+                        let segment = entry.current;
+                        step_segment(&mut entry, segment, up);
                         ui.ctx.relayout = true;
                     }
                 }
@@ -570,21 +629,12 @@ impl Widget for TimeInput<'_> {
         }
         ui.ctx.tree.close();
         // After its parts, so that what is said of the widget goes to the whole.
-        let disabled = ui.disabled;
         ui.describe(id, whole, accesskit::Role::Group).disabled = disabled;
-        // Written only as the user changes it, so a time outside the limits stays until then.
-        let time = match edited {
-            true => (entry.time())
-                .map(|time| time.max(min.unwrap_or(time)))
-                .map(|time| time.min(max.unwrap_or(time))),
-            false => before,
-        };
+        let time = entry.time();
         response.changed = time != before;
         if response.changed {
             *value = time;
         }
-        entry.seen = time;
-
         entry.stepping = stepping;
         ui.local_mut((id, "entry"), || entry, |kept| *kept = entry);
         response

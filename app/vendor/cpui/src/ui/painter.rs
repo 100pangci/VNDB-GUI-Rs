@@ -40,6 +40,7 @@ pub struct Painter<'p> {
     pub(super) theme: &'p Theme,
     pub(super) size: (f32, f32),
     pub(super) response: Response,
+    pub(super) contacts: crate::Contacts<'p>,
     pub(super) opaque: bool,
     /// The input, while the canvas takes text and has focus.
     pub(super) ime: Option<&'p Input>,
@@ -85,6 +86,23 @@ impl<'p> Painter<'p> {
     /// ```
     pub fn response(&self) -> Response {
         self.response
+    }
+
+    /// Returns the canvas's touch contacts, empty unless [`crate::Canvas::multi_touch`] is set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.canvas(240, 120).multi_touch().paint(|p| {
+    ///     for finger in p.contacts().active() {
+    ///         p.circle(finger.position, 8.0, 2.0, p.theme().accent);
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn contacts(&self) -> crate::Contacts<'p> {
+        self.contacts
     }
 
     /// Returns the current theme.

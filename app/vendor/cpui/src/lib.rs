@@ -146,15 +146,16 @@ pub use app::AndroidApp;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
 pub use app::run_in_background;
 pub use app::{App, AppControl, Appearance, Error, Options, TextScale, Waker, run};
-pub use clipboard::ClipboardImage;
+pub use clipboard::{ClipboardImage, CopyOutcome};
+pub use context::contacts::{Contact, ContactId, Contacts, TouchPhase};
 pub use context::{Context, FrameOutput};
 pub use cpui_render::{
     CellSpan, Color, ColorStop, Corners, Covered, Direction as TextDirection, FillRule, Font,
     FontError, FontFeature, FontFeatures, FontKind, FontSet, FontSpec, FontStack, FontSystem,
     FontWeight, FontWeights, Frame, GenericFamily, GradientShape, LineCap, LineJoin, Metrics, Path,
-    Rect, Snapshot, Stroke, StrokeStyle, SubpixelOrder, TextAntialias, TextCluster,
+    PixelRect, Rect, Snapshot, Stroke, StrokeStyle, SubpixelOrder, TextAntialias, TextCluster,
 };
-pub use date::{Date, Time};
+pub use date::{Date, ParseDateError, ParseTimeError, Time};
 pub use drag_out::{DragEnd, DragOut};
 pub use file_dialog::{FileDialog, FileDialogKind, FileDialogOutcome, FileFilter};
 pub use id::Id;
@@ -163,6 +164,9 @@ pub use inspect::{FocusChange, FocusVia, FrameTiming};
 pub use layout::{Place, Side};
 pub use locale::{Locale, preferred_languages};
 pub use motion::{Easing, Motion, MotionEffect, MotionEffects, Spring};
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub use platform::android::with_android_class;
 
 /// Looks up a message of the installed [translations](i18n::Translations) in the current
 /// language, with arguments as `name = value`. The result displays as the translated text, so
@@ -195,7 +199,8 @@ macro_rules! t {
 }
 pub use offscreen::Offscreen;
 pub use style::{
-    Align, BorderStyle, BoxShadow, Direction, Edges, Gradient, Inset, Length, Shadow, Sizing, Style,
+    Align, BorderSides, BorderStyle, BoxShadow, Direction, Edges, Gradient, Inset, Length, Shadow,
+    Sizing, Style,
 };
 pub use context::text::EditCommand as TextEditCommand;
 pub use theme::{BaseColor, Theme};
@@ -203,17 +208,18 @@ pub use ui::ImageError;
 pub use ui::{
     Accordion, AccordionItem, AccordionUi, Alert, AlertDialog, Avatar, AvatarGroup, Badge, Bitmap,
     Breadcrumb, BreadcrumbItem, BreadcrumbUi, Button, ButtonVariant, Calendar, CalendarRange,
-    Canvas, Checkbox, Collapsible, ColorPicker, Combobox, Container, ContextMenu, CustomArea,
-    DatePicker, DateRangePicker, DescriptionItem, DescriptionList, DescriptionListUi, Dialog,
-    Drawer, DropTarget, DropdownMenu, Element, Empty, Field, FloatingPanel, Form, HoverCard, Icon,
-    IconCategory, IconName, IconSource, Image, Ime, Kbd, KeyedList, List, Menu, MenuBar, MenuItem,
-    Num, NumberInput, Pagination, Painter, Popover, Progress, Radio, RadioGroup, RadioGroupUi,
-    RadioItem, RangeSlider, Reorderable, Resizable, ResizableSecond, Response, Reveal, RichText,
-    RichTextUi, ScrollMetrics, Scrollbar, Segmented, SegmentedItem, SegmentedUi, Select, Sheet,
-    SidebarItem, Slider, Sort, SortDirection, Spinner, StepItem, Steps, StepsUi, Submenu, Switch,
-    Table, TableColumn, TableResponse, TableRow, Tabs, Text, TextInput, TextRun, TextSelection,
-    TimeInput, Toast, ToastPosition, Toggle, ToggleGroup, ToggleGroupUi, ToggleItem, Tone, Tooltip,
-    Tree, TreeItem, TreeUi, Ui, Widget,
+    Canvas, Checkbox, Collapsible, ColorPicker, Combobox, Container, ContextMenu, CopyButton,
+    CustomArea, DatePicker, DateRangePicker, DescriptionItem, DescriptionList, DescriptionListUi,
+    Dialog, Drawer, DropTarget, DropdownMenu, Element, Empty, Field, FloatingPanel, Form,
+    HoverCard, Icon, IconCategory, IconName, IconSource, Image, Ime, Kbd, KeyedList, List, Menu,
+    MenuBar, MenuItem, Num, NumberInput, Pagination, Painter, Popconfirm, Popover, Progress,
+    ProgressRing, Radio, RadioGroup, RadioGroupUi, RadioItem, RangeSlider, Rating, Reorderable,
+    Resizable, ResizableSecond, Response, Reveal, RichText, RichTextUi, ScrollMetrics, Scrollbar,
+    Segmented, SegmentedItem, SegmentedUi, Select, Sheet, SidebarItem, Slider, Sort, SortDirection,
+    Spinner, Statistic, StepItem, Steps, StepsUi, Submenu, Switch, Table, TableColumn,
+    TableResponse, TableRow, Tabs, Text, TextInput, TextRun, TextSelection, TimeInput, Timeline,
+    TimelineItem, TimelineUi, Toast, ToastPosition, ToastStyle, Toggle, ToggleGroup, ToggleGroupUi,
+    ToggleItem, Tone, Tooltip, Tree, TreeItem, TreeUi, Ui, Widget,
 };
 pub use window::{Attention, Monitor, TitleBarInsets, Window};
 pub use winit::raw_window_handle;

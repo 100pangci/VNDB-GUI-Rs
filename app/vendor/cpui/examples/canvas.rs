@@ -1,35 +1,39 @@
 //! Records draw commands in `ui.canvas` and animates at the refresh rate.
 
-use std::time::Instant;
+use std::time::Duration;
 
 use cpui::{App, Color, Options, Rect, Sizing, Ui};
 
 const BARS: usize = 48;
 
 struct Waves {
-    start: Instant,
-    last: Instant,
-    fps: f32,
+    /// When the last frame was drawn, on the interface's clock.
+    last: Option<Duration>,
+    /// The average time between frames, in seconds.
+    frame: f32,
     paused: bool,
 }
 
 impl App for Waves {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32();
-        self.last = now;
-        if dt > 0.0 {
-            self.fps = self.fps * 0.9 + 0.1 / dt;
+        let now = ui.elapsed();
+        if let Some(last) = self.last.replace(now) {
+            let dt = (now - last).as_secs_f32();
+            // A second pass of one frame has its time, and a pause is not a slow frame.
+            if dt > 0.0 && dt < 0.25 {
+                self.frame = self.frame * 0.9 + dt * 0.1;
+            }
         }
         ui.row().w_fill().px(16).py(10).gap(12).children(|ui| {
             if ui.button(if self.paused { "Resume" } else { "Pause" }).clicked() {
                 self.paused = !self.paused;
             }
-            let fps = if self.paused { 0.0 } else { self.fps };
+            // The rate of the average time: averaging rates would overstate uneven frames.
+            let fps = if self.paused { 0.0 } else { 1.0 / self.frame };
             ui.text(format_args!("{fps:.0} fps")).muted();
         });
 
-        let t = self.start.elapsed().as_secs_f32();
+        let t = now.as_secs_f32();
         ui.canvas(Sizing::FILL, Sizing::FILL).paint(|p| {
             let (w, h) = p.size();
             p.rect(Rect::new(0.0, 0.0, w, h), Color::hex(0x101418));
@@ -58,13 +62,11 @@ impl App for Waves {
 
 fn main() -> Result<(), cpui::Error> {
     let options = Options::new("CPUI Canvas");
-    let now = Instant::now();
     cpui::run(
         options,
         Waves {
-            start: now,
-            last: now,
-            fps: 60.0,
+            last: None,
+            frame: 1.0 / 60.0,
             paused: false,
         },
     )

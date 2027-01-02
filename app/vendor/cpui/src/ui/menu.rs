@@ -12,7 +12,7 @@ use crate::element::Content;
 use crate::id::Id;
 use crate::input::{Key, KeySet, Shortcut};
 use crate::layout::{FLOAT_GAP, Place, Side};
-use crate::style::{Align, Style};
+use crate::style::{Align, Length, Style};
 use cpui_render::Rect;
 
 /// A menu item, declared with [`Ui::menu_item`] and set up through [`Element`].
@@ -48,6 +48,8 @@ struct MenuState {
     anchor: Option<(f32, f32)>,
     /// The row the moving highlight is on.
     active: Option<Id>,
+    /// Widest leading icon and largest gap, shared by all rows on the next pass.
+    icons: (f32, f32),
     /// The pointer position last pass, to tell its movement from keyboard focus.
     pointer: Option<(f32, f32)>,
 }
@@ -56,6 +58,8 @@ struct MenuState {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MenuScope {
     state: MenuState,
+    /// The widest icon and largest gap seen so far.
+    icons: (f32, f32),
     /// The row under the pointer this pass.
     hovered: Option<Id>,
     /// The row with keyboard focus this pass.
@@ -105,11 +109,15 @@ pub(super) struct MenuRow {
     /// A second, quieter line under the text.
     pub(super) description: Option<Range<u32>>,
     pub(super) icon: Option<IconSource>,
+    pub(super) icon_size: Option<f32>,
+    pub(super) icon_gap: Option<f32>,
     pub(super) shortcut: Option<Shortcut>,
     pub(super) danger: bool,
     pub(super) action: Option<ActionKey>,
     /// Whether this row opens a submenu, and whether it is currently open.
     pub(super) submenu: Option<bool>,
+    /// `None` keeps the menu open for what toggles or opens a submenu.
+    pub(super) keep_open: Option<bool>,
 }
 
 /// The least width of a menu, in logical pixels.
@@ -302,18 +310,8 @@ impl<'a> Ui<'a> {
     ) -> MenuOutcome {
         let outer = std::mem::take(&mut self.chosen);
         let panel_id = self.peek_id(Kind::Overlay);
-        // Whether an item has an icon is known once the items are declared: the others then keep
-        // room for one, so that every text starts at the same place.
-        let key = (panel_id, "icons");
-        let reserve = self.local(key, || false);
-        let icons = std::mem::replace(&mut self.menu_icons, (reserve, false));
         let (((), id, node), scope) =
             self.menu_scope(panel_id, |ui| ui.menu_body(panel_id, place, style, f));
-        let (_, seen) = std::mem::replace(&mut self.menu_icons, icons);
-        if seen != reserve {
-            self.local_mut(key, || false, |kept| *kept = seen);
-            self.ctx.relayout = true;
-        }
         self.describe(id, node, role);
         MenuOutcome {
             chosen: std::mem::replace(&mut self.chosen, outer),
@@ -355,6 +353,7 @@ impl<'a> Ui<'a> {
         let before = self.local(key, MenuState::default);
         let scope = MenuScope {
             state: before,
+            icons: (0.0, 0.0),
             hovered: None,
             focused: None,
             left_consumed: false,
@@ -385,6 +384,10 @@ impl<'a> Ui<'a> {
         scope.state.pointer = pointer;
         if scope.state.open != before.open || scope.state.active != before.active {
             self.ctx.settle = true;
+        }
+        if scope.icons != before.icons {
+            scope.state.icons = scope.icons;
+            self.ctx.relayout = true;
         }
         if scope.state != before {
             self.local_mut(key, MenuState::default, |kept| *kept = scope.state);
@@ -502,16 +505,32 @@ impl<'a> Ui<'a> {
         let node = ui.open(style, Content::Box);
         if !disabled {
             ui.ctx.widgets.push((id, node));
-            ui.ctx.menu_items.push((id, node));
+            // A fading menu still has bounds but must not take the arrow keys.
+            if !ui.inert {
+                ui.ctx.menu_items.push((id, node));
+            }
         }
         ui.nested(id, |ui| {
-            let icon_size = t.font_size + 2.0;
+            let (column, spacing) = ui.menu.as_ref().map_or((0.0, 0.0), |menu| menu.state.icons);
             if let Some(icon) = row.icon {
-                ui.menu_icons.1 = true;
-                ui.icon_slot(&icon, icon_size, color);
-            } else if ui.menu_icons.0 {
+                let size = row.icon_size.unwrap_or_else(|| super::icon::default_size(t.font_size));
+                let gap = row.icon_gap.unwrap_or(style.gap);
+                if let Some(menu) = &mut ui.menu {
+                    menu.icons.0 = menu.icons.0.max(size);
+                    menu.icons.1 = menu.icons.1.max(gap);
+                }
+                let node = ui.icon_slot(&icon, size, color);
+                // Center smaller icons and replace only this gap, keeping bitmap insets.
+                let pad = (column - size).max(0.0) / 2.0;
+                let margin = &mut ui.ctx.tree.nodes[node as usize].style.margin;
+                margin.left += pad;
+                margin.right += pad + spacing.max(gap) - style.gap;
+            } else if column + spacing > 0.0 {
                 ui.leaf(
-                    Style::default().w(icon_size).h(icon_size),
+                    Style::default()
+                        .w(column)
+                        .mr(spacing - style.gap)
+                        .h(super::icon::default_size(t.font_size)),
                     (0.0, 0.0),
                     Content::Box,
                 );
@@ -565,8 +584,9 @@ impl<'a> Ui<'a> {
         access.disabled = disabled;
         access.shortcut = row.shortcut;
         if response.clicked {
-            // Toggled items and submenu triggers leave the menu open.
-            ui.chosen |= row.toggled.is_none() && row.submenu.is_none();
+            // Toggled items and submenu triggers leave the menu open unless set otherwise.
+            let stays = row.toggled.is_some() || row.submenu.is_some();
+            ui.chosen |= !row.keep_open.unwrap_or(stays);
             if let Some(action) = row.action {
                 ui.ctx.trigger(action);
             }
@@ -691,8 +711,8 @@ impl<'a> Submenu<'_, 'a> {
                 ui.ctx.input.widget_keys().contains(&Key::Left) && ui.ctx.is_top_closer(panel);
             let escape = ui.ctx.escape_closes(panel);
             // The widget pressed decides, not the row's rect, which may be covered.
-            let outside =
-                ui.ctx.input.pressed && !ui.ctx.pointer_inside(panel) && ui.ctx.hot != Some(id);
+            let pressed = ui.ctx.input.pressed || ui.ctx.input.secondary;
+            let outside = pressed && !ui.ctx.pointer_inside(panel) && ui.ctx.hot != Some(id);
             if left || escape || outside {
                 open = false;
                 if left || escape {
@@ -797,6 +817,42 @@ impl Element<'_, '_, MenuItem> {
         self.with(|m| m.row.icon = Some(icon.into()))
     }
 
+    /// Sets the icon size in logical pixels. The widest icon sets the column width.
+    /// Smaller icons are centered in the same column.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::IconName;
+    /// # cpui::doctest::show(move |ui| {
+    /// let more = ui.button("More").response();
+    /// ui.dropdown_menu(&more).children(|ui| {
+    ///     ui.menu_item("Copy").icon(IconName::Copy).icon_size(14);
+    /// });
+    /// # });
+    /// ```
+    pub fn icon_size(self, size: impl Length) -> Self {
+        self.with(|m| m.row.icon_size = super::icon::length(size))
+    }
+
+    /// Sets the gap in logical pixels after the icon column. Rows with icons share the
+    /// largest gap in the menu, including defaults, so all labels stay aligned.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::IconName;
+    /// # cpui::doctest::show(move |ui| {
+    /// let more = ui.button("More").response();
+    /// ui.dropdown_menu(&more).children(|ui| {
+    ///     ui.menu_item("Copy").icon(IconName::Copy).icon_gap(4);
+    /// });
+    /// # });
+    /// ```
+    pub fn icon_gap(self, gap: impl Length) -> Self {
+        self.with(|m| m.row.icon_gap = super::icon::length(gap))
+    }
+
     /// Shows the keyboard shortcut of the same command at the end of the item. It does not
     /// handle the key; [`action`](Self::action) shows the bound key and handles it as well.
     ///
@@ -885,6 +941,29 @@ impl Element<'_, '_, MenuItem> {
     /// ```
     pub fn checked(self, checked: bool) -> Self {
         self.with(|m| m.row.toggled = Some(checked))
+    }
+
+    /// Sets whether choosing the item leaves the menu open. By default a checked item does, as
+    /// a switch, and any other closes it.
+    ///
+    /// Pass `false` for a checked item that is one choice among several, such as the current
+    /// theme.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut dark = false;
+    /// # cpui::doctest::show(move |ui| {
+    /// let theme = ui.button("Theme").response();
+    /// ui.dropdown_menu(&theme).children(|ui| {
+    ///     if ui.menu_item("Dark").checked(dark).keep_open(false).clicked() {
+    ///         dark = true;
+    ///     }
+    /// });
+    /// # });
+    /// ```
+    pub fn keep_open(self, keep_open: bool) -> Self {
+        self.with(|m| m.row.keep_open = Some(keep_open))
     }
 
     /// A destructive command: the text and icon take the danger color.

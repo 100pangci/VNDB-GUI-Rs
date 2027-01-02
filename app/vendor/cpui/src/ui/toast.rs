@@ -8,11 +8,12 @@ use std::time::Duration;
 use super::collapsible::REVEAL;
 use super::{IconName, IconSource, Tone, Ui};
 use crate::action::{Action, ActionKey};
+use crate::context::Context;
 use crate::id::Id;
 use crate::input::{Key, KeySet};
 use crate::motion::MotionEffect;
 use crate::platform::Instant;
-use crate::style::{Edges, Style};
+use crate::style::{Direction, Edges, Length, Look, Style};
 use cpui_render::Rect;
 
 const DURATION: Duration = Duration::from_secs(4);
@@ -23,7 +24,6 @@ const VISIBLE: usize = 3;
 const WIDTH: f32 = 360.0;
 /// Below this window width (logical pixels), toasts fill it.
 const NARROW: f32 = 480.0;
-const MARGIN: f32 = 16.0;
 /// How far each older toast shows behind the one in front of it while the stack is closed.
 const PEEK: f32 = 10.0;
 /// How much narrower each older toast is on each side while the stack is closed.
@@ -68,6 +68,34 @@ impl ToastPosition {
     }
 }
 
+/// How a [toast](Ui::toast) shows its tone.
+///
+/// # Examples
+///
+/// ```
+/// # use cpui::ToastStyle;
+/// # cpui::doctest::show(move |ui| {
+/// ui.set_toast_style(ToastStyle::Alert);
+/// ui.toast("Saved").success();
+/// # });
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastStyle {
+    /// A surface with a colored icon for non-neutral tones.
+    #[default]
+    Default,
+    /// An opaque tint, text and icon in the colors of an [alert](Ui::alert).
+    Alert,
+}
+
+/// Keep only the overrides so a toast can follow theme changes while it is showing.
+#[derive(Debug, Clone, Copy)]
+struct Panel {
+    look: Option<Look>,
+    padding: Edges,
+    gap: f32,
+}
+
 #[derive(Debug)]
 pub(crate) struct Entry {
     id: Id,
@@ -75,6 +103,9 @@ pub(crate) struct Entry {
     description: String,
     tone: Tone,
     icon: Option<IconSource>,
+    icon_size: Option<f32>,
+    style: Option<ToastStyle>,
+    panel: Option<Box<Panel>>,
     action: Option<(String, ActionKey)>,
     /// `None` stays until closed.
     duration: Option<Duration>,
@@ -87,7 +118,8 @@ pub(crate) struct Entry {
     opacity: f32,
     /// The action and close buttons, used to tell whether focus is in the toast.
     buttons: [Option<Id>; 2],
-    /// Height of the content, once laid out.
+    /// The content node to measure this pass and its last laid-out height.
+    content: Option<u32>,
     natural: f32,
     /// Where it was last asked to be: distance from the edge, height and inset on each side. A
     /// closing toast fades there.
@@ -96,6 +128,26 @@ pub(crate) struct Entry {
     shows: bool,
     /// Its content shows: it is the newest, or the stack is open.
     leads: bool,
+}
+
+impl Entry {
+    /// A card leaving the stack fades out without taking input or announcing its actions.
+    fn visible(&self) -> bool {
+        self.shows && !self.closing
+    }
+}
+
+impl Context {
+    /// A toast without motion or a timer needs its measured height in the same frame.
+    pub(crate) fn measure_toasts(&mut self) {
+        for toast in &mut self.toasts {
+            if let Some(node) = toast.content.take() {
+                let height = self.tree.nodes[node as usize].rect.h;
+                self.relayout |= toast.natural != height;
+                toast.natural = height;
+            }
+        }
+    }
 }
 
 /// How one toast is drawn this frame.
@@ -128,6 +180,9 @@ pub struct Toast<'u, 'a> {
     description: Option<Range<u32>>,
     tone: Tone,
     icon: Option<IconSource>,
+    icon_size: Option<f32>,
+    style: Option<ToastStyle>,
+    panel: Option<Style>,
     action: Option<(Range<u32>, ActionKey)>,
     key: Option<Id>,
     duration: Option<Option<Duration>>,
@@ -148,7 +203,9 @@ impl<'a> Ui<'a> {
     /// ```
     /// # cpui::doctest::show(move |ui| {
     /// if ui.button("Copy link").clicked() {
-    ///     ui.copy_text("https://example.com");
+    ///     ui.copy_text_with_id("link", "https://example.com");
+    /// }
+    /// if ui.take_copy_result("link") == Some(cpui::CopyOutcome::Copied) {
     ///     ui.toast("Link copied");
     /// }
     /// # });
@@ -161,6 +218,9 @@ impl<'a> Ui<'a> {
             description: None,
             tone: Tone::Neutral,
             icon: None,
+            icon_size: None,
+            style: None,
+            panel: None,
             action: None,
             key: None,
             duration: None,
@@ -181,6 +241,61 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn set_toast_position(&mut self, position: ToastPosition) {
         self.ctx.toast_position = position;
+    }
+
+    /// Sets the default [style](ToastStyle) for current and future toasts in this window.
+    /// A toast's own [style](Toast::style) takes precedence.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::ToastStyle;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.set_toast_style(ToastStyle::Alert);
+    /// ui.toast("Disk almost full").warning();
+    /// # });
+    /// ```
+    pub fn set_toast_style(&mut self, style: ToastStyle) {
+        self.ctx.toast_style = style;
+    }
+
+    /// Sets the space between the toast stack and each edge after the safe area, title bar
+    /// and [app insets](Ui::set_toast_insets). Defaults to 16 logical pixels per side.
+    /// Negative margins count as zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{Edges, ToastPosition};
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.set_toast_position(ToastPosition::TopCenter);
+    /// ui.set_toast_margin(Edges { top: 0.0, ..Edges::all(16) });
+    /// # });
+    /// ```
+    pub fn set_toast_margin(&mut self, margin: Edges) {
+        self.ctx.toast_margin = Edges {
+            top: margin.top.max(0.0),
+            bottom: margin.bottom.max(0.0),
+            left: margin.left.max(0.0),
+            right: margin.right.max(0.0),
+        };
+    }
+
+    /// Sets the width of toasts in logical pixels.
+    ///
+    /// By default 360, more with larger text, or the window's width when it is narrow. A set
+    /// width also applies to narrow windows. Toasts stay inside the window either way.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.set_toast_width(240);
+    /// ui.toast("Saved");
+    /// # });
+    /// ```
+    pub fn set_toast_width(&mut self, width: impl Length) {
+        self.ctx.toast_width = Some(width.px().max(0.0));
     }
 
     /// Keeps toasts clear of bars the app draws along the edges of the window: each of `insets`
@@ -226,7 +341,7 @@ impl<'a> Ui<'a> {
 }
 
 impl Toast<'_, '_> {
-    /// A second line in smaller muted text.
+    /// Smaller text below the title, muted by default.
     ///
     /// # Examples
     ///
@@ -240,7 +355,8 @@ impl Toast<'_, '_> {
         self
     }
 
-    /// Sets the tone: the icon's color, and the icon itself unless one is set.
+    /// Sets the icon and its color, and the panel and text colors with [`ToastStyle::Alert`].
+    /// An explicit [icon](Self::icon) takes precedence.
     ///
     /// # Examples
     ///
@@ -322,6 +438,50 @@ impl Toast<'_, '_> {
         self
     }
 
+    /// Sets the icon's side length in logical pixels.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.toast("Saved").success().icon_size(16);
+    /// # });
+    /// ```
+    pub fn icon_size(mut self, size: impl Length) -> Self {
+        self.icon_size = super::icon::length(size);
+        self
+    }
+
+    /// Overrides the [window style](Ui::set_toast_style) for this toast.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::ToastStyle;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.toast("Could not save").danger().style(ToastStyle::Alert);
+    /// # });
+    /// ```
+    pub fn style(mut self, style: ToastStyle) -> Self {
+        self.style = Some(style);
+        self
+    }
+
+    /// Changes the panel's appearance, padding and gap. The stack controls its size and position.
+    /// The content leaves room for the close button in the top right corner.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.toast("Saved").success().panel(|s| s.px(12).py(10).gap(10).rounded(6));
+    /// # });
+    /// ```
+    pub fn panel(mut self, f: impl FnOnce(Style) -> Style) -> Self {
+        self.panel = Some(f(self.panel.unwrap_or_else(|| self.ui.toast_panel())));
+        self
+    }
+
     /// Adds a button, such as Undo, that triggers `action` and closes the toast.
     ///
     /// The default duration becomes 8 seconds. A disabled action disables the button.
@@ -397,15 +557,23 @@ impl Toast<'_, '_> {
 
 impl Drop for Toast<'_, '_> {
     fn drop(&mut self) {
+        let panel = self.panel.map(|s| Panel {
+            look: Look::diff(&self.ui.toast_panel(), &s),
+            padding: s.padding,
+            gap: s.gaps().0,
+        });
         let ctx = &mut *self.ui.ctx;
         let now = ctx.now();
-        let text = |range: &Range<u32>| &ctx.strings[range.start as usize..range.end as usize];
-        let id = self.key.unwrap_or_else(|| toast_id(text(&self.title)));
+        let id = self.key.unwrap_or_else(|| {
+            toast_id(&ctx.strings[self.title.start as usize..self.title.end as usize])
+        });
         let duration = self.duration.unwrap_or(Some(if self.action.is_some() {
             DURATION_WITH_ACTION
         } else {
             DURATION
         }));
+        // One too long for the clock never ends.
+        let duration = duration.filter(|&d| now.checked_add(d).is_some());
         let index = match ctx.toasts.iter().position(|t| t.id == id) {
             Some(i) => i,
             None => {
@@ -415,6 +583,9 @@ impl Drop for Toast<'_, '_> {
                     description: String::new(),
                     tone: Tone::Neutral,
                     icon: None,
+                    icon_size: None,
+                    style: None,
+                    panel: None,
                     action: None,
                     duration: None,
                     deadline: None,
@@ -422,6 +593,7 @@ impl Drop for Toast<'_, '_> {
                     closing: false,
                     opacity: 0.0,
                     buttons: [None; 2],
+                    content: None,
                     natural: 0.0,
                     place: (0.0, 0.0, 0.0),
                     shows: true,
@@ -431,24 +603,21 @@ impl Drop for Toast<'_, '_> {
                 ctx.toasts.len() - 1
             }
         };
-        let (title, description) = (self.title.clone(), self.description.clone());
-        let action = self.action.as_ref().map(|(label, key)| (label.clone(), *key));
-        let strings = std::mem::take(&mut ctx.strings);
+        let text = |range: &Range<u32>| &ctx.strings[range.start as usize..range.end as usize];
         let t = &mut ctx.toasts[index];
-        t.title.clear();
-        t.title.push_str(&strings[title.start as usize..title.end as usize]);
-        t.description.clear();
-        if let Some(d) = description {
-            t.description.push_str(&strings[d.start as usize..d.end as usize]);
-        }
-        t.action = action.map(|(label, key)| {
-            let mut text = t.action.take().map(|(s, _)| s).unwrap_or_default();
-            text.clear();
-            text.push_str(&strings[label.start as usize..label.end as usize]);
-            (text, key)
+        text(&self.title).clone_into(&mut t.title);
+        self.description.as_ref().map_or("", text).clone_into(&mut t.description);
+        t.action = self.action.as_ref().map(|(label, key)| {
+            let mut value = t.action.take().map(|(s, _)| s).unwrap_or_default();
+            text(label).clone_into(&mut value);
+            (value, *key)
         });
-        ctx.strings = strings;
         (t.tone, t.icon, t.duration, t.closing) = (self.tone, self.icon.take(), duration, false);
+        (t.style, t.icon_size) = (self.style, self.icon_size);
+        match (&mut t.panel, panel) {
+            (Some(kept), Some(panel)) => **kept = panel,
+            (slot, panel) => *slot = panel.map(Box::new),
+        }
         t.left = duration.unwrap_or_default();
         t.deadline = duration.map(|d| now + d);
     }
@@ -534,21 +703,31 @@ impl Ui<'_> {
         let narrow = window < NARROW;
         let position = self.ctx.toast_position;
         // The safe area, a title bar and the app's own bars overlap at an edge: the deepest counts.
+        let margin = self.ctx.toast_margin;
         let padding = Edges {
-            left: safe.left.max(own.left) + MARGIN,
-            top: safe.top.max(bar).max(own.top) + MARGIN,
-            right: safe.right.max(own.right) + MARGIN,
-            bottom: safe.bottom.max(own.bottom) + MARGIN,
+            left: safe.left.max(own.left) + margin.left,
+            top: safe.top.max(bar).max(own.top) + margin.top,
+            right: safe.right.max(own.right) + margin.right,
+            bottom: safe.bottom.max(own.bottom) + margin.bottom,
+        };
+        // Enter through the margin without sliding across a title bar or safe area.
+        let enter = if position.top() && padding.top > margin.top {
+            ENTER.min((margin.top - CLOSE_OUT).max(0.0))
+        } else if !position.top() && padding.bottom > margin.bottom {
+            ENTER.min(margin.bottom)
+        } else {
+            ENTER
         };
         let inner = (
             (window - padding.left - padding.right).max(0.0),
             (height - padding.top - padding.bottom).max(0.0),
         );
-        let width = if narrow {
-            inner.0
-        } else {
-            t.wider(WIDTH).min(inner.0)
-        };
+        let width = match self.ctx.toast_width {
+            Some(width) => width,
+            None if narrow => inner.0,
+            None => t.wider(WIDTH),
+        }
+        .min(inner.0);
         use ToastPosition::*;
         let left = match position {
             TopLeft | BottomLeft => 0.0,
@@ -580,7 +759,7 @@ impl Ui<'_> {
         self.float_layer(place, viewport, false, |ui| {
             // Oldest first, so that newer ones lie over them.
             for entry in &mut entries {
-                let show = !entry.closing && entry.shows;
+                let show = entry.visible();
                 let target = if show { 1.0 } else { 0.0 };
                 let shown =
                     ui.ctx.animate_slower_effect(entry.id, 0, target, REVEAL, MotionEffect::Popup);
@@ -592,7 +771,7 @@ impl Ui<'_> {
                 // Before it is measured it is not seen, and waits outside the edge to come in.
                 let (offset, height, inset) = match measured {
                     true => entry.place,
-                    false => (-ENTER, 0.0, entry.place.2),
+                    false => (-enter, 0.0, entry.place.2),
                 };
                 let offset =
                     ui.ctx.animate_length_effect(entry.id, 1, offset, REVEAL, MotionEffect::Popup);
@@ -631,81 +810,140 @@ impl Ui<'_> {
         self.ctx.toasts = entries;
     }
 
+    fn toast_panel(&self) -> Style {
+        let space = self.ctx.theme.spacing * 1.5;
+        Style {
+            direction: Direction::Stack,
+            // The tone supplies the background unless the app sets one.
+            background: None,
+            ..self.panel_style(space).gap(space)
+        }
+    }
+
     fn toast_card(&mut self, entry: &mut Entry, card: Card) {
         let t = self.ctx.theme;
         let Rect { x, y, w, h } = card.rect;
         // A box of the height the stack gives it; the content keeps its own, and shows only
         // while the toast leads or the stack is open.
-        let style = Style::stack()
-            .w(w)
-            .h(h)
-            .offset(x, y)
-            .bg(t.surface)
-            .border(1, t.border)
-            .rounded(t.radius_lg)
-            .shadow(16, 4, t.shadow)
-            .opacity(card.opacity);
+        let alert = entry.style.unwrap_or(self.ctx.toast_style) == ToastStyle::Alert;
+        let (tint, fg) = entry.tone.colors(&t);
+        let bg = if alert {
+            t.background.mix(tint, tint.a).alpha(1.0)
+        } else {
+            t.surface
+        };
+        let mut style = self.toast_panel().bg(bg);
+        if let Some(panel) = &entry.panel {
+            if let Some(look) = &panel.look {
+                look.blend(&mut style, 1.0);
+            }
+            style.padding = panel.padding;
+            style.gap = panel.gap;
+        }
+        // Keep the corner clear before hover too, so revealing Close never moves the action.
+        let margin = self.ctx.toast_margin;
+        let right = CLOSE - CLOSE_OUT.min(margin.right);
+        let top = CLOSE_OUT.min(margin.top);
+        let mut padding = std::mem::take(&mut style.padding);
+        if padding.top < CLOSE - top {
+            padding.right = padding.right.max(right);
+        }
+        let gap = std::mem::take(&mut style.gap);
+        let style = style.w(w).h(h).offset(x, y).opacity(card.opacity * style.opacity);
         let node = self.open(style, crate::element::Content::Box);
-        self.ctx.widgets.push((entry.id, node));
-        let inside = entry.id.with("content");
-        if let Some(rect) = self.ctx.full_rect_of(inside) {
-            entry.natural = rect.h;
+        if entry.visible() {
+            self.ctx.widgets.push((entry.id, node));
         }
         let pointer = self.ctx.input.pointer;
         let over = self.ctx.full_rect_of(entry.id).zip(pointer);
         let over = over.is_some_and(|(r, (x, y))| r.contains(x, y));
         let focus = self.ctx.focus;
         let focused = focus.is_some() && entry.buttons.contains(&focus);
-        let style = Style::row()
-            .w(w)
-            .items_center()
-            .p(t.spacing * 1.5)
-            .gap(t.spacing * 1.5)
-            .opacity(card.content);
-        let content = self.open(style, crate::element::Content::Box);
-        self.ctx.widgets.push((inside, content));
-        let within = (self.ctx.widgets.len(), self.ctx.focusables.len());
+        let style = Style::row().w(w).padding(padding).gap(gap).opacity(card.content);
+        entry.content = Some(self.open(style, crate::element::Content::Box));
+        // Keep measuring the stack, but a covered or departing card must not take input.
+        let interactive = entry.visible() && entry.leads && card.content >= 0.5;
         let icon = entry.icon.clone().or(match entry.tone {
-            Tone::Neutral => None,
+            Tone::Neutral if !alert => None,
             tone => Some(tone.icon().into()),
         });
         let title = self.push_text(&entry.title);
         let description =
             (!entry.description.is_empty()).then(|| self.push_text(&entry.description));
-        let action = entry.action.as_ref().map(|(label, key)| (self.push_text(label), *key));
-        let fg = entry.tone.colors(&t).1;
+        let reveal = self.ctx.animate(entry.id, 5, f32::from(interactive && (over || focused)));
         entry.buttons = [None; 2];
-        self.nested(entry.id, |ui| {
-            if let Some(icon) = icon {
-                ui.icon_slot(&icon, t.font_size + 2.0, fg);
-            }
-            ui.column().w_fill().gap(2).children(|ui| {
-                ui.text_from(title.clone());
-                if let Some(d) = description.clone() {
-                    ui.text_from(d).text_sm().muted();
+        self.inert_unless(interactive, |ui| {
+            ui.nested(entry.id, |ui| {
+                // Center the message as a whole beside the action. Inside the message
+                // the icon follows the first line, even when the title wraps.
+                if entry.action.is_some() {
+                    ui.open(Style::row().w_fill().gap(gap), crate::element::Content::Box);
+                }
+                let mut column = Style::column();
+                if let Some(icon) = icon {
+                    let size =
+                        entry.icon_size.unwrap_or_else(|| super::icon::default_size(t.font_size));
+                    if alert || entry.icon_size.is_some() || entry.panel.is_some() {
+                        let line = ui.message_icon(&icon, size, fg);
+                        column = column.self_start().mt((size - line).max(0.0) / 2.0);
+                    } else {
+                        ui.icon_slot(&icon, size, fg);
+                    }
+                }
+                ui.message_column(column, |ui| {
+                    ui.text_from(title.clone()).w_fill().text_color(if alert {
+                        fg
+                    } else {
+                        t.foreground
+                    });
+                    if let Some(d) = description.clone() {
+                        let color = if alert { fg } else { t.muted_foreground };
+                        ui.text_from(d).w_fill().text_sm().text_color(color);
+                    }
+                });
+                if let Some((label, key)) = &entry.action {
+                    ui.ctx.tree.close();
+                    // Updating a keyed toast must not redirect a pending click to a new action.
+                    let enabled = ui.ctx.action_enabled(*key);
+                    let response = ui.key(key, |ui| {
+                        ui.button(label).small().disabled(!enabled).response()
+                    });
+                    entry.buttons[0] = Some(response.id());
+                    if response.clicked() {
+                        ui.ctx.trigger(*key);
+                        entry.closing = true;
+                    }
                 }
             });
-            if let Some((label, key)) = action {
-                let enabled = ui.ctx.action_enabled(key);
-                let button = ui.button_from(label).small().disabled(!enabled);
-                let response = button.response();
-                entry.buttons[0] = Some(response.id());
-                if response.clicked() {
-                    ui.ctx.trigger(key);
-                    entry.closing = true;
-                }
+            ui.ctx.tree.close();
+            let id = entry.id.with("close");
+            if interactive && !entry.closing {
+                ui.ctx.reveal_on_focus.push((id, node));
             }
+            entry.buttons[1] = Some(id);
+            let corner = Style::default().offset(w - right, -top).opacity(reveal);
+            entry.closing |= ui.toast_close(id, corner);
         });
         self.ctx.tree.close();
-        // The close button sits on the corner, and shows while the pointer or focus is on the
-        // toast.
-        let leads = card.content >= 0.5;
-        let reveal = self.ctx.animate(entry.id, 5, f32::from(leads && (over || focused)));
-        let corner = Style::default().offset(w - CLOSE + CLOSE_OUT, -CLOSE_OUT).opacity(reveal);
+        if !entry.visible() {
+            return;
+        }
+        let access = self.describe(entry.id, node, accesskit::Role::Status);
+        access.speaks = true;
+        access.label = title;
+        if let Some(d) = description {
+            access.description = d;
+        }
+        access.live = Some(if entry.tone == Tone::Danger {
+            accesskit::Live::Assertive
+        } else {
+            accesskit::Live::Polite
+        });
+    }
+
+    fn toast_close(&mut self, id: Id, corner: Style) -> bool {
+        let t = self.ctx.theme;
         self.open(corner, crate::element::Content::Box);
-        // A small round button of its own: a regular one would be too heavy on a corner. An id of
-        // its own keeps it apart from the action button, with or without an action.
-        let id = entry.id.with("close");
         let response = self.respond(id);
         let (focused, ring) = self.take_focus(id, KeySet::ACTIVATE);
         let hover = self.ctx.animate(id, 0, f32::from(response.hovered));
@@ -718,36 +956,13 @@ impl Ui<'_> {
             .focus_ring(&t, ring);
         let button = self.open(style, crate::element::Content::Box);
         self.interactive(id, button);
-        if leads && !entry.closing {
-            self.ctx.reveal_on_focus.push((id, node));
-        }
         let color = t.muted_foreground.mix(t.foreground, hover);
         self.icon_leaf(IconName::Close, 10.0, color);
         self.ctx.tree.close();
+        self.ctx.tree.close();
         let label = self.push_text(self.ctx.locale.close);
         self.describe(id, button, accesskit::Role::Button).label = label;
-        entry.buttons[1] = Some(id);
-        if response.clicked || self.activated(focused) {
-            entry.closing = true;
-        }
-        self.ctx.tree.close();
-        self.ctx.tree.close();
-        if !leads {
-            // Behind another toast: nothing in it can be pointed at or focused.
-            self.ctx.widgets.truncate(within.0);
-            self.ctx.focusables.truncate(within.1);
-        }
-        let role = accesskit::Role::Status;
-        let access = self.describe(entry.id, node, role);
-        access.label = title;
-        if let Some(d) = description {
-            access.description = d;
-        }
-        access.live = Some(if entry.tone == Tone::Danger {
-            accesskit::Live::Assertive
-        } else {
-            accesskit::Live::Polite
-        });
+        response.clicked || self.activated(focused)
     }
 }
 

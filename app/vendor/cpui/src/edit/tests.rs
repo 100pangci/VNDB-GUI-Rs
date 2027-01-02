@@ -1,18 +1,5 @@
 use super::*;
 
-#[test]
-fn backspace_and_delete_take_whole_graphemes_or_the_selection() {
-    let text = "a👍🏽b";
-    let emoji = 1..text.len() - 1;
-    assert_eq!(backward(text, Cursor::at(emoji.end)), emoji);
-    assert_eq!(forward(text, Cursor::at(emoji.start)), emoji);
-    assert_eq!(
-        forward(text, Cursor::at(text.len())),
-        text.len()..text.len()
-    );
-    assert_eq!(backward(text, Cursor::span(5, 1)), 1..5);
-}
-
 /// Typing and deleting join one step while the caret stays where the last edit left it and
 /// within a second; a step of its own never joins, and an edit after undo drops the redo.
 #[test]
@@ -75,8 +62,8 @@ fn words_skip_spaces_and_punctuation() {
     assert_eq!(next_word(text, 5), 10);
     assert_eq!(prev_word(text, text.len()), 11);
     assert_eq!(prev_word(text, 11), 7);
-    assert_eq!(word_at(text, 8), 7..10);
-    assert_eq!(word_at(text, text.len()), 11..16);
+    assert_eq!(Cursor::word(text, 8).selection(), 7..10);
+    assert_eq!(Cursor::word(text, text.len()).selection(), 11..16);
 }
 
 #[test]

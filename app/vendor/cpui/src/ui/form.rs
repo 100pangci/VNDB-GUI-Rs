@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use cpui_render::{Color, Font, FontWeight};
 
-use super::{Kind, TextSpec, Ui};
+use super::{Fit, Kind, TextSpec, Ui};
 use crate::access::Access;
 use crate::element::Content;
 use crate::id::Id;
@@ -363,8 +363,7 @@ impl Ui<'_> {
             text,
             font: label_font(size),
             color,
-            wrap,
-            line_clamp: None,
+            fit: if wrap { Fit::Wrap(None) } else { Fit::Cut },
             shrink: false,
             line_height: None,
             align: Align::Start,

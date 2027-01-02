@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "cpui"
-version = "0.4.3"
+version = "0.5.0"
 authors = [
     "Chenyme",
     "DEEIX AI",
@@ -56,6 +56,7 @@ i18n = [
 ]
 jpeg = ["dep:zune-jpeg"]
 png = []
+serde = ["dep:serde"]
 webp = ["dep:image-webp"]
 word-break = []
 
@@ -119,11 +120,11 @@ version = "0.25"
 version = "0.34"
 
 [dependencies.cpui-icons]
-version = "0.4.3"
+version = "0.5.0"
 default-features = false
 
 [dependencies.cpui-render]
-version = "0.4.3"
+version = "0.5.0"
 
 [dependencies.fluent-bundle]
 version = "0.16"
@@ -145,6 +146,11 @@ default-features = false
 [dependencies.image-webp]
 version = "0.2"
 optional = true
+
+[dependencies.serde]
+version = "1"
+optional = true
+default-features = false
 
 [dependencies.sys-locale]
 version = "0.3"
@@ -275,6 +281,7 @@ features = [
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
+    "Win32_UI_Input_Touch",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",

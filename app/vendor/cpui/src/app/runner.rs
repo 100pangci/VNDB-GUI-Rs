@@ -54,6 +54,9 @@ pub(super) struct Runner<A: App> {
     /// A reused snapshot: building a frame can open or close windows.
     #[cfg(windows)]
     app_frames: Vec<WindowId>,
+    /// On X11 winit precedes a touch with an otherwise indistinguishable mouse move.
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    x11_cursor: Option<(WindowId, WindowEvent)>,
     /// The keys of `views`, for `App::update`.
     windows: Vec<Window>,
     /// The keys of the hidden ones.
@@ -122,7 +125,7 @@ impl<A: App> Runner<A> {
         let keymap = Arc::new(std::mem::take(&mut options.keymap));
         let mut views = Vec::new();
         if main {
-            let mut main = View::new(Window::MAIN, options, style, &shared);
+            let mut main = View::new(Window::MAIN, options, style, waker.clone());
             main.ctx.share_keymap(Arc::clone(&keymap));
             views.push(main);
         }
@@ -134,6 +137,8 @@ impl<A: App> Runner<A> {
             views,
             #[cfg(windows)]
             app_frames: Vec::new(),
+            #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+            x11_cursor: None,
             waker,
             started: false,
             shared,
@@ -234,13 +239,12 @@ impl<A: App> Runner<A> {
         let mut closed = false;
         for window in requests.close {
             if let Some(index) = self.index(window) {
-                self.remove(index);
-                closed = true;
+                closed |= self.close(index, false);
             }
         }
         for window in requests.request_close {
             if let Some(index) = self.index(window) {
-                closed |= self.close_if_agreed(index);
+                closed |= self.close(index, true);
             }
         }
         if !requests.show.is_empty() {
@@ -356,6 +360,9 @@ impl<A: App> Runner<A> {
         if let Some((_, parent)) = &parent {
             platform::set_parent(&window, parent);
         }
+        if transparent {
+            platform::cover_window(&window);
+        }
         // A window opened over a hidden one shows with it.
         let parent_visible = parent
             .as_ref()
@@ -379,7 +386,7 @@ impl<A: App> Runner<A> {
             None => Renderer::new(Arc::clone(&window), background, &self.fonts),
         };
         let mut renderer = renderer.map_err(|e| Error(e.to_string()))?;
-        renderer.set_transparent(transparent);
+        self.views[index].configure_renderer(&mut renderer, transparent);
         if main {
             self.shared.mark("renderer created");
         }
@@ -464,8 +471,7 @@ impl<A: App> Runner<A> {
     /// Reads native input that arrived between frames, for either redraw source.
     fn redraw_frame(&mut self, event_loop: &ActiveEventLoop, index: usize, app_frame: bool) {
         let view = &mut self.views[index];
-        let window = view.window().cloned();
-        platform::take_text(window.as_deref(), &mut view.ctx.input, self.shared.trace);
+        view.read_text(self.shared.trace);
         view.read_touchpad();
         #[cfg(any(windows, target_os = "macos"))]
         view.read_drops();
@@ -484,6 +490,7 @@ impl<A: App> Runner<A> {
             return;
         };
         let shown = !was_shown && view.shown;
+        view.draw_popups(event_loop, &mut self.app);
         // The screens are watched once the app reads them.
         if !self.screens_watched && view.ctx.monitors.get().is_some() {
             self.screens_watched = true;
@@ -590,7 +597,7 @@ impl<A: App> Runner<A> {
         if self.shared.trace {
             eprintln!("cpui: window opened, {} open", self.views.len() + 1);
         }
-        let mut view = View::new(key, options, self.style, &self.shared);
+        let mut view = View::new(key, options, self.style, self.waker.clone());
         view.ctx.share_keymap(Arc::clone(&self.keymap));
         self.views.push(view);
         self.sync_windows();
@@ -615,30 +622,24 @@ impl<A: App> Runner<A> {
         event_loop.exit();
     }
 
-    /// Closes a window, and the windows over it, if `App::close_requested` agrees for each, those
-    /// asked first; returns whether they closed.
-    fn close_if_agreed(&mut self, index: usize) -> bool {
-        let closing = closing(&self.parents(), self.views[index].key);
-        if closing.into_iter().all(|window| self.app.close_requested(window)) {
-            self.remove(index);
-            return true;
-        }
-        self.views[index].redraw();
-        false
-    }
-
     /// Each window and the window it is over.
     fn parents(&self) -> Vec<(Window, Option<Window>)> {
         let parent = |view: &View| view.parent.as_ref().map(|(parent, _)| *parent);
         self.views.iter().map(|view| (view.key, parent(view))).collect()
     }
 
-    /// Closes a window and the windows over it, those first, freeing their windows and renderers.
-    fn remove(&mut self, index: usize) {
-        for window in closing(&self.parents(), self.views[index].key) {
-            if let Some(index) = self.views.iter().position(|v| v.key == window) {
-                if let Some(window) = self.views[index].window().cloned() {
-                    platform::ime_close(&window);
+    /// Close child windows first. A close request must be accepted by all of them
+    /// before any window is removed.
+    fn close(&mut self, index: usize, ask: bool) -> bool {
+        let closing = closing(&self.parents(), self.views[index].key);
+        if ask && !closing.iter().all(|&window| self.app.close_requested(window)) {
+            self.views[index].redraw();
+            return false;
+        }
+        for key in closing {
+            if let Some(index) = self.index(key) {
+                if let Some(window) = self.views[index].window() {
+                    platform::ime_close(window);
                 }
                 self.views.remove(index);
             }
@@ -648,6 +649,7 @@ impl<A: App> Runner<A> {
         }
         self.sync_windows();
         self.redraw_all();
+        true
     }
 }
 
@@ -688,6 +690,8 @@ pub(super) fn closing(windows: &[(Window, Option<Window>)], window: Window) -> V
 impl<A: App> ApplicationHandler<Event> for Runner<A> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         let trace = self.shared.trace;
+        // Whatever it is, what `ui` shows may depend on it.
+        self.views.iter().for_each(|view| view.changed.set(true));
         match event {
             Event::Wake => {
                 self.update(event_loop, false);
@@ -702,6 +706,7 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
             }
             Event::Screens => {
                 for view in &mut self.views {
+                    view.popups.forget_screen();
                     if view.ctx.monitors.take().is_some() {
                         view.redraw();
                     }
@@ -727,12 +732,15 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
     }
 
     fn suspended(&mut self, _: &ActiveEventLoop) {
-        if !platform::SURFACE_LOST_ON_SUSPEND {
-            return;
-        }
-        // The surface is going away: drop windows and renderers, keep interface state.
+        // iOS and the browser can suspend without sending a focus change or a touch cancel.
         for view in &mut self.views {
+            view.pause_frames();
+            if !platform::SURFACE_LOST_ON_SUSPEND {
+                continue;
+            }
+            // Android takes the surface away. Keep the interface for its replacement.
             view.surface = None;
+            view.ctx.input.clear_preedit();
             (view.shown, view.ime, view.ime_area, view.ime_target) = (false, None, None, None);
             view.cursor = CursorIcon::Default;
         }
@@ -756,6 +764,7 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
         );
         for index in 0..self.views.len() {
             if self.views[index].surface.is_some() {
+                self.views[index].redraw();
                 continue;
             }
             if let Err(error) = self.create(event_loop, index) {
@@ -774,13 +783,91 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+        {
+            use winit::platform::x11::ActiveEventLoopExtX11;
+            // winit emits the pair back-to-back at identical physical coordinates. Dropping
+            // just the paired move keeps a captured finger from dragging the shared pointer.
+            if let Some((window, cursor)) = self.x11_cursor.take() {
+                let paired = matches!((&cursor, &event),
+                    (WindowEvent::CursorMoved { position, .. }, WindowEvent::Touch(t))
+                        if window == id && *position == t.location);
+                if !paired {
+                    self.dispatch_window_event(event_loop, window, cursor);
+                }
+            }
+            if matches!(event, WindowEvent::CursorMoved { .. })
+                && event_loop.is_x11()
+                && self.views.iter().any(|v| v.ctx.contacts.enabled())
+            {
+                self.x11_cursor = Some((id, event));
+                return;
+            }
+        }
+        self.dispatch_window_event(event_loop, id, event);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if self.views.iter().all(|view| view.surface.is_none()) && platform::android::destroyed() {
+            event_loop.exit();
+            return;
+        }
+        #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+        if let Some((window, cursor)) = self.x11_cursor.take() {
+            self.dispatch_window_event(event_loop, window, cursor);
+        }
+        #[cfg(windows)]
+        self.draw_app_frames(event_loop);
+        if platform::ime_poll() {
+            self.redraw_all();
+        }
+        let now = Instant::now();
+        let mut wake = self.views.iter_mut().filter_map(|view| view.poll(now)).min();
+        if let Some(every) = platform::ime_polling() {
+            let next = now + Duration::from_secs_f64(every.as_secs_f64());
+            wake = Some(wake.map_or(next, |wake: Instant| wake.min(next)));
+        }
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+impl<A: App> Runner<A> {
+    fn dispatch_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: WindowEvent,
+    ) {
+        let trace = self.shared.trace;
         let Some(index) = self.find(id) else {
+            let popup = self.views.iter_mut().find_map(|view| {
+                let index = view.popups.index_of(id)?;
+                Some((view, index))
+            });
+            if let Some((view, popup)) = popup {
+                view.popup_event(popup, event, trace);
+            }
             return;
         };
-        let trace = self.shared.trace;
         let view = &mut self.views[index];
+        // winit 0.30 on macOS may send `Focused(true)` before the queued creation-time
+        // `Focused(false)` and no `true` after it: ask the window instead.
+        #[cfg(target_os = "macos")]
+        let event = match (event, view.window()) {
+            (WindowEvent::Focused(_), Some(window)) => WindowEvent::Focused(window.has_focus()),
+            (event, _) => event,
+        };
         if let Some(surface) = &mut view.surface {
             surface.access.process_event(&surface.window, &event);
+        }
+        // A move within the same widget can leave an animation-only frame alone.
+        // The view marks moves that need UI after hit testing, including in popup windows.
+        if !matches!(
+            event,
+            WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }
+        ) {
+            view.changed.set(true);
         }
         if trace && !matches!(event, WindowEvent::RedrawRequested) {
             match &event {
@@ -799,9 +886,23 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
             }
         }
         match event {
+            WindowEvent::Destroyed => {
+                // The host has already closed this window. There is nothing left to veto.
+                self.close(index, false);
+                if event_loop.exiting() {
+                    return;
+                }
+                // Apple also sends Destroyed during system termination, before winit marks
+                // the loop as exiting. Only run app code if the loop continues.
+                if cfg!(target_vendor = "apple") {
+                    self.waker.wake();
+                } else {
+                    self.update(event_loop, false);
+                }
+            }
             WindowEvent::CloseRequested => {
                 // Then `App::update`, which by default exits if no window is left.
-                if self.close_if_agreed(index) {
+                if self.close(index, true) {
                     self.update(event_loop, false);
                 }
             }
@@ -814,20 +915,5 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
                 }
             }
         }
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(windows)]
-        self.draw_app_frames(event_loop);
-        if platform::ime_poll() {
-            self.redraw_all();
-        }
-        let now = Instant::now();
-        let mut wake = self.views.iter_mut().filter_map(|view| view.poll(now)).min();
-        if let Some(every) = platform::ime_polling() {
-            let next = now + Duration::from_secs_f64(every.as_secs_f64());
-            wake = Some(wake.map_or(next, |wake: Instant| wake.min(next)));
-        }
-        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

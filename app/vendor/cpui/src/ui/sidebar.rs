@@ -159,7 +159,7 @@ impl<V: PartialEq> Widget for SidebarItem<'_, V> {
         ui.nested(id, |ui| {
             if let Some(icon) = icon {
                 let color = t.muted_foreground.mix(t.foreground, on);
-                ui.icon_slot(&icon, t.font_size + 2.0, color);
+                ui.icon_slot(&icon, super::icon::default_size(t.font_size), color);
             }
             let label = ui.text_from(text.clone()).text_color(t.foreground);
             label.truncate();

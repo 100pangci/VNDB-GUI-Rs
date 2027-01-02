@@ -54,24 +54,21 @@ pub(crate) fn clipboard_text() -> Option<String> {
 }
 
 /// Also writes the system clipboard, which the browser may refuse.
-pub(crate) fn set_clipboard_text(text: &str) {
+pub(crate) fn set_clipboard_text(text: &str) -> bool {
     COPIED.set(Some(text.to_owned()));
-    write_system_clipboard(text);
-}
-
-/// `navigator.clipboard.writeText(text)`. A page outside a secure context has no clipboard.
-fn write_system_clipboard(text: &str) {
     thread_local! {
         /// A refused write must not show up as an unhandled rejection.
         static IGNORE: Closure<dyn FnMut(JsValue)> = Closure::new(|_| {});
     }
     let Some(window) = web_sys::window() else {
-        return;
+        return false;
     };
     let clipboard = window.navigator().clipboard();
-    if !clipboard.is_undefined() {
-        IGNORE.with(|ignore| drop(clipboard.write_text(text).catch(ignore)));
+    if clipboard.is_undefined() {
+        return false;
     }
+    IGNORE.with(|ignore| drop(clipboard.write_text(text).catch(ignore)));
+    true
 }
 
 /// Local (year, month, day).

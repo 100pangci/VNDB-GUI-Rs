@@ -57,7 +57,8 @@ impl Context {
             if let Some(state) = self.scroll.get_mut(&id) {
                 state.settled_at = Some(now);
             }
-            if (delta * self.scale).abs() < 0.5 {
+            let scale = self.scale * self.tree.transform_of(node as usize).scale;
+            if (delta * scale).abs() < 0.5 {
                 continue;
             }
             if self.theme.motion_enabled(MotionEffect::Scroll) {
@@ -108,10 +109,11 @@ impl Context {
         } else {
             let n = &self.tree.nodes[node as usize];
             let p = n.style.padding;
+            let scale = self.scale * self.tree.transform_of(node as usize).scale;
             // Children are laid out where the area's drawn offset puts them.
             let (start, laid) = match horizontal {
-                true => (n.rect.x + p.left, n.scroll.0 as f32 / self.scale),
-                false => (n.rect.y + p.top, n.scroll.1 as f32 / self.scale),
+                true => (n.rect.x + p.left, n.scroll.0 as f32 / scale),
+                false => (n.rect.y + p.top, n.scroll.1 as f32 / scale),
             };
             let point = |(at, len): (f32, f32)| laid + at - start + part * (len - view);
             let points = self.tree.in_flow(node).map(|c| match horizontal {

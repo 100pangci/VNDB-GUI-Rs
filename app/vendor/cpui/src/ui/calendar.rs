@@ -4,7 +4,7 @@ use std::fmt::{self, Display};
 use std::ops::Range;
 use std::time::Duration;
 
-use super::{Element, IconName, Kind, Response, Ui, Widget};
+use super::{Element, IconName, Kind, Pattern, Response, Ui, Widget};
 use crate::date::Date;
 use crate::element::Content;
 use crate::input::{Key, KeySet};
@@ -15,6 +15,8 @@ use crate::style::{Sizing, Style};
 
 /// Side of a day cell, in logical pixels, for text at a text scale of 1.
 const CELL: f32 = 32.0;
+/// Width of the column of week numbers, as a share of a day's.
+const NUMBER: f32 = 0.75;
 /// Height of the weekday row, in logical pixels.
 const WEEKDAYS: f32 = 24.0;
 /// Space above and below the band that joins the ends of a range, in logical pixels.
@@ -55,7 +57,7 @@ const KEYS: KeySet = KeySet::of(&[
 #[derive(Debug)]
 pub struct Calendar<'v> {
     value: &'v mut Option<Date>,
-    limits: Limits,
+    setup: Setup,
 }
 
 /// A date picker made by [`Ui::date_picker`], set up through [`Element`].
@@ -71,7 +73,7 @@ pub struct Calendar<'v> {
 #[derive(Debug)]
 pub struct DatePicker<'v> {
     value: &'v mut Option<Date>,
-    limits: Limits,
+    setup: Setup,
     placeholder: Range<u32>,
     width: Option<Sizing>,
 }
@@ -90,7 +92,7 @@ pub struct DatePicker<'v> {
 #[derive(Debug)]
 pub struct CalendarRange<'v> {
     value: &'v mut Option<(Date, Date)>,
-    limits: Limits,
+    setup: Setup,
 }
 
 /// A picker of a range of days made by [`Ui::date_range_picker`], set up through [`Element`].
@@ -106,7 +108,7 @@ pub struct CalendarRange<'v> {
 #[derive(Debug)]
 pub struct DateRangePicker<'v> {
     value: &'v mut Option<(Date, Date)>,
-    limits: Limits,
+    setup: Setup,
     placeholder: Range<u32>,
     width: Option<Sizing>,
 }
@@ -152,16 +154,19 @@ fn mask(weekdays: &[u8]) -> u8 {
 
 /// Selectable dates, both ends included.
 #[derive(Debug, Clone, Copy, Default)]
-struct Limits {
+struct Setup {
     min: Option<Date>,
     max: Option<Date>,
     /// Disabled dates, as a range of the frame's list.
     days: (u32, u32),
     /// Disabled weekdays, a bit for each, Monday's lowest.
     weekdays: u8,
+    /// What is shown besides the days, set on each calendar as the limits are.
+    week_numbers: bool,
+    today_button: bool,
 }
 
-impl Limits {
+impl Setup {
     /// Whether `date` can be chosen; `off` is the frame's list of disabled dates.
     fn allows(self, date: Date, off: &[Date]) -> bool {
         self.min.is_none_or(|min| date >= min)
@@ -262,7 +267,7 @@ impl<'a> Ui<'a> {
     ) -> Element<'u, 'a, Calendar<'u>> {
         let calendar = Calendar {
             value,
-            limits: Limits::default(),
+            setup: Setup::default(),
         };
         Element::new(self, calendar)
     }
@@ -289,7 +294,7 @@ impl<'a> Ui<'a> {
     ) -> Element<'u, 'a, DatePicker<'u>> {
         let picker = DatePicker {
             value,
-            limits: Limits::default(),
+            setup: Setup::default(),
             placeholder: 0..0,
             width: None,
         };
@@ -326,7 +331,7 @@ impl<'a> Ui<'a> {
     ) -> Element<'u, 'a, CalendarRange<'u>> {
         let calendar = CalendarRange {
             value,
-            limits: Limits::default(),
+            setup: Setup::default(),
         };
         Element::new(self, calendar)
     }
@@ -353,7 +358,7 @@ impl<'a> Ui<'a> {
     ) -> Element<'u, 'a, DateRangePicker<'u>> {
         let picker = DateRangePicker {
             value,
-            limits: Limits::default(),
+            setup: Setup::default(),
             placeholder: 0..0,
             width: None,
         };
@@ -362,6 +367,20 @@ impl<'a> Ui<'a> {
 }
 
 impl Element<'_, '_, CalendarRange<'_>> {
+    /// Shows before each week its number by ISO 8601, as [`Date::iso_week`] gives it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # let mut days = None;
+    /// ui.calendar_range(&mut days).week_numbers();
+    /// # });
+    /// ```
+    pub fn week_numbers(self) -> Self {
+        self.with(|c| c.setup.week_numbers = true)
+    }
+
     /// Disables these dates: they are dimmed and cannot be chosen. Neither end of a range can be one, though a range may reach
     /// across it.
     ///
@@ -378,7 +397,7 @@ impl Element<'_, '_, CalendarRange<'_>> {
     /// ```
     pub fn disabled_dates(self, dates: &[Date]) -> Self {
         let days = note_dates(self.ui, dates);
-        self.with(|c| c.limits.days = days)
+        self.with(|c| c.setup.days = days)
     }
 
     /// Disables these days of every week, numbered as [`Date::weekday`] does: Monday is 0.
@@ -393,7 +412,7 @@ impl Element<'_, '_, CalendarRange<'_>> {
     /// ```
     pub fn disabled_weekdays(self, weekdays: &[u8]) -> Self {
         let off = mask(weekdays);
-        self.with(|c| c.limits.weekdays = off)
+        self.with(|c| c.setup.weekdays = off)
     }
 
     /// The earliest choosable day. Earlier days are dimmed.
@@ -408,7 +427,7 @@ impl Element<'_, '_, CalendarRange<'_>> {
     /// # });
     /// ```
     pub fn min(self, date: Date) -> Self {
-        self.with(|c| c.limits.min = Some(date))
+        self.with(|c| c.setup.min = Some(date))
     }
 
     /// The latest choosable day. Later days are dimmed.
@@ -423,11 +442,25 @@ impl Element<'_, '_, CalendarRange<'_>> {
     /// # });
     /// ```
     pub fn max(self, date: Date) -> Self {
-        self.with(|c| c.limits.max = Some(date))
+        self.with(|c| c.setup.max = Some(date))
     }
 }
 
 impl Element<'_, '_, DateRangePicker<'_>> {
+    /// Shows before each week its number by ISO 8601, as [`Date::iso_week`] gives it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # let mut days = None;
+    /// ui.date_range_picker(&mut days).week_numbers();
+    /// # });
+    /// ```
+    pub fn week_numbers(self) -> Self {
+        self.with(|p| p.setup.week_numbers = true)
+    }
+
     /// Disables these dates: they are dimmed and cannot be chosen. Neither end of a range can be one, though a range may reach
     /// across it.
     ///
@@ -444,7 +477,7 @@ impl Element<'_, '_, DateRangePicker<'_>> {
     /// ```
     pub fn disabled_dates(self, dates: &[Date]) -> Self {
         let days = note_dates(self.ui, dates);
-        self.with(|p| p.limits.days = days)
+        self.with(|p| p.setup.days = days)
     }
 
     /// Disables these days of every week, numbered as [`Date::weekday`] does: Monday is 0.
@@ -459,7 +492,7 @@ impl Element<'_, '_, DateRangePicker<'_>> {
     /// ```
     pub fn disabled_weekdays(self, weekdays: &[u8]) -> Self {
         let off = mask(weekdays);
-        self.with(|p| p.limits.weekdays = off)
+        self.with(|p| p.setup.weekdays = off)
     }
 
     /// The text shown without a range, by default the [`Locale`](crate::Locale)'s "Pick a date
@@ -491,7 +524,7 @@ impl Element<'_, '_, DateRangePicker<'_>> {
     /// # });
     /// ```
     pub fn min(self, date: Date) -> Self {
-        self.with(|p| p.limits.min = Some(date))
+        self.with(|p| p.setup.min = Some(date))
     }
 
     /// The latest choosable day. Later days are dimmed.
@@ -506,7 +539,7 @@ impl Element<'_, '_, DateRangePicker<'_>> {
     /// # });
     /// ```
     pub fn max(self, date: Date) -> Self {
-        self.with(|p| p.limits.max = Some(date))
+        self.with(|p| p.setup.max = Some(date))
     }
 
     /// The width; a plain length is a fixed width. By default it fits a range and the
@@ -543,6 +576,35 @@ impl Element<'_, '_, DateRangePicker<'_>> {
 }
 
 impl Element<'_, '_, Calendar<'_>> {
+    /// Adds a button under the days that chooses today. It is disabled when today cannot be
+    /// chosen.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # let mut day = None;
+    /// ui.calendar(&mut day).today_button();
+    /// # });
+    /// ```
+    pub fn today_button(self) -> Self {
+        self.with(|c| c.setup.today_button = true)
+    }
+
+    /// Shows before each week its number by ISO 8601, as [`Date::iso_week`] gives it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # let mut day = None;
+    /// ui.calendar(&mut day).week_numbers();
+    /// # });
+    /// ```
+    pub fn week_numbers(self) -> Self {
+        self.with(|c| c.setup.week_numbers = true)
+    }
+
     /// Disables these dates: they are dimmed and cannot be chosen.
     ///
     /// # Examples
@@ -558,7 +620,7 @@ impl Element<'_, '_, Calendar<'_>> {
     /// ```
     pub fn disabled_dates(self, dates: &[Date]) -> Self {
         let days = note_dates(self.ui, dates);
-        self.with(|c| c.limits.days = days)
+        self.with(|c| c.setup.days = days)
     }
 
     /// Disables these days of every week, numbered as [`Date::weekday`] does: Monday is 0.
@@ -573,7 +635,7 @@ impl Element<'_, '_, Calendar<'_>> {
     /// ```
     pub fn disabled_weekdays(self, weekdays: &[u8]) -> Self {
         let off = mask(weekdays);
-        self.with(|c| c.limits.weekdays = off)
+        self.with(|c| c.setup.weekdays = off)
     }
 
     /// The earliest choosable day. Earlier days are dimmed.
@@ -588,7 +650,7 @@ impl Element<'_, '_, Calendar<'_>> {
     /// # });
     /// ```
     pub fn min(self, date: Date) -> Self {
-        self.with(|c| c.limits.min = Some(date))
+        self.with(|c| c.setup.min = Some(date))
     }
 
     /// The latest choosable day. Later days are dimmed.
@@ -603,11 +665,40 @@ impl Element<'_, '_, Calendar<'_>> {
     /// # });
     /// ```
     pub fn max(self, date: Date) -> Self {
-        self.with(|c| c.limits.max = Some(date))
+        self.with(|c| c.setup.max = Some(date))
     }
 }
 
 impl Element<'_, '_, DatePicker<'_>> {
+    /// Adds a button under the days that chooses today. It is disabled when today cannot be
+    /// chosen.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # let mut day = None;
+    /// ui.date_picker(&mut day).today_button();
+    /// # });
+    /// ```
+    pub fn today_button(self) -> Self {
+        self.with(|p| p.setup.today_button = true)
+    }
+
+    /// Shows before each week its number by ISO 8601, as [`Date::iso_week`] gives it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # let mut day = None;
+    /// ui.date_picker(&mut day).week_numbers();
+    /// # });
+    /// ```
+    pub fn week_numbers(self) -> Self {
+        self.with(|p| p.setup.week_numbers = true)
+    }
+
     /// Disables these dates: they are dimmed and cannot be chosen.
     ///
     /// # Examples
@@ -623,7 +714,7 @@ impl Element<'_, '_, DatePicker<'_>> {
     /// ```
     pub fn disabled_dates(self, dates: &[Date]) -> Self {
         let days = note_dates(self.ui, dates);
-        self.with(|p| p.limits.days = days)
+        self.with(|p| p.setup.days = days)
     }
 
     /// Disables these days of every week, numbered as [`Date::weekday`] does: Monday is 0.
@@ -638,7 +729,7 @@ impl Element<'_, '_, DatePicker<'_>> {
     /// ```
     pub fn disabled_weekdays(self, weekdays: &[u8]) -> Self {
         let off = mask(weekdays);
-        self.with(|p| p.limits.weekdays = off)
+        self.with(|p| p.setup.weekdays = off)
     }
 
     /// The text shown without a date, by default the [`Locale`](crate::Locale)'s "Pick a date".
@@ -669,7 +760,7 @@ impl Element<'_, '_, DatePicker<'_>> {
     /// # });
     /// ```
     pub fn min(self, date: Date) -> Self {
-        self.with(|p| p.limits.min = Some(date))
+        self.with(|p| p.setup.min = Some(date))
     }
 
     /// The latest choosable day. Later days are dimmed.
@@ -684,7 +775,7 @@ impl Element<'_, '_, DatePicker<'_>> {
     /// # });
     /// ```
     pub fn max(self, date: Date) -> Self {
-        self.with(|p| p.limits.max = Some(date))
+        self.with(|p| p.setup.max = Some(date))
     }
 
     /// The width; a plain length is a fixed width. By default it fits a date and the placeholder.
@@ -722,14 +813,14 @@ impl Element<'_, '_, DatePicker<'_>> {
 impl Widget for Calendar<'_> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         ui.ctx.composite = true;
-        month(ui, Pick::Day(self.value), self.limits, false).0
+        month(ui, Pick::Day(self.value), self.setup, false).0
     }
 }
 
 impl Widget for CalendarRange<'_> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         ui.ctx.composite = true;
-        month(ui, Pick::Range(self.value), self.limits, false).0
+        month(ui, Pick::Range(self.value), self.setup, false).0
     }
 }
 
@@ -743,7 +834,7 @@ fn grid_day(days: i64) -> Option<Date> {
 /// `autofocus` takes focus on first appearance. Returns the response (`changed` when the
 /// value changed) and whether the choice was made this frame: a day clicked, or a range
 /// completed.
-fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, limits: Limits, autofocus: bool) -> (Response, bool) {
+fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, setup: Setup, autofocus: bool) -> (Response, bool) {
     let id = ui.next_id(Kind::Container);
     let disabled = ui.disabled;
     let mut response = ui.respond(id);
@@ -804,8 +895,8 @@ fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, limits: Limits, autofocus: bool) -
                 Key::PageDown => (from.add_months(1), 1),
                 // Not the press that opened the calendar.
                 Key::Space | Key::Enter if ranged && !appears => {
-                    at = Some(limits.clamp(from));
-                    picked = at.filter(|&date| limits.allows(date, &ui.ctx.disabled_days));
+                    at = Some(setup.clamp(from));
+                    picked = at.filter(|&date| setup.allows(date, &ui.ctx.disabled_days));
                     continue;
                 }
                 Key::Escape if ranged => {
@@ -816,10 +907,10 @@ fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, limits: Limits, autofocus: bool) -
             };
             // The arrows choose a single day, so they pass over disabled ones; the cursor of a
             // range goes anywhere, to reach across them.
-            let to = limits.clamp(to);
+            let to = setup.clamp(to);
             at = match ranged {
                 true => Some(to),
-                false => limits.seek(to, onward, &ui.ctx.disabled_days).or(at),
+                false => setup.seek(to, onward, &ui.ctx.disabled_days).or(at),
             };
         }
         if at != before {
@@ -841,7 +932,7 @@ fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, limits: Limits, autofocus: bool) -
     let hovered = (0..WEEKS * 7)
         .filter_map(|i| grid_day(start + i))
         .find(|date| ui.ctx.hot == Some(id.with(date.to_days())))
-        .filter(|date| !disabled && limits.allows(*date, &ui.ctx.disabled_days));
+        .filter(|date| !disabled && setup.allows(*date, &ui.ctx.disabled_days));
     if hovered.is_some() && hovered != view.hovered {
         view.reach = hovered;
     }
@@ -873,6 +964,7 @@ fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, limits: Limits, autofocus: bool) -
     };
     let heading = ui.push_text(heading);
     let (side, weekdays) = (t.taller(CELL), t.taller(WEEKDAYS));
+    let number = side * NUMBER;
     let mut turned = 0;
     ui.nested(id, |ui| {
         ui.open(Style::row().w_fill().items_center(), Content::Box);
@@ -892,6 +984,13 @@ fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, limits: Limits, autofocus: bool) -
         ui.ctx.tree.close();
 
         ui.open(Style::row(), Content::Box);
+        if setup.week_numbers {
+            ui.leaf(
+                Style::default().w(number).h(weekdays),
+                (0.0, 0.0),
+                Content::Box,
+            );
+        }
         for day in 0..7 {
             let name = locale.weekdays[usize::from((first_weekday + day) % 7)];
             ui.open(Style::row().w(side).h(weekdays).center(), Content::Box);
@@ -907,13 +1006,31 @@ fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, limits: Limits, autofocus: bool) -
     let mut clicked = false;
     for week in 0..WEEKS {
         ui.open(Style::row(), Content::Box);
+        if setup.week_numbers {
+            ui.open(Style::row().w(number).h(side).center(), Content::Box);
+            // Numbered by its days from Monday on, which is the second day of a Sunday's row.
+            let monday = start + week * 7 + i64::from(locale.week_starts_on_sunday);
+            if let Some(monday) = grid_day(monday) {
+                let (_, week) = monday.iso_week();
+                let node = ui.text_leaf(week, t.font_size_sm, t.muted_foreground, false);
+                // A bare number among the dates would say nothing.
+                let name = ui.push_text(Pattern {
+                    pattern: locale.week,
+                    hole: "{week}",
+                    value: week,
+                });
+                let row = id.with(("week", week));
+                ui.describe(row, node, accesskit::Role::Label).value = name;
+            }
+            ui.ctx.tree.close();
+        }
         for day in 0..7 {
             let Some(date) = grid_day(start + week * 7 + day) else {
                 ui.leaf(Style::default().w(side).h(side), (0.0, 0.0), Content::Box);
                 continue;
             };
             let cell = id.with(date.to_days());
-            let enabled = !disabled && limits.allows(date, &ui.ctx.disabled_days);
+            let enabled = !disabled && setup.allows(date, &ui.ctx.disabled_days);
             let pointer = ui.respond(cell);
             if enabled && ui.ctx.input.pressed && ui.ctx.hot == Some(cell) {
                 let ctx = &mut *ui.ctx;
@@ -1019,12 +1136,23 @@ fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, limits: Limits, autofocus: bool) -
         }
         ui.ctx.tree.close();
     }
+    if setup.today_button {
+        let off = disabled || !setup.allows(today, &ui.ctx.disabled_days);
+        // Apart from the month buttons, which count from the calendar's id too.
+        ui.nested(id.with("today"), |ui| {
+            ui.open(Style::row().w_fill().center(), Content::Box);
+            let button = ui.button(locale.today).ghost().small().disabled(off);
+            if button.clicked() {
+                (picked, clicked) = (Some(today), true);
+            }
+            ui.ctx.tree.close();
+        });
+    }
     ui.ctx.tree.close();
     ui.describe(id, node, accesskit::Role::Group).label = heading;
 
     let mut done = false;
     if let Some(date) = picked {
-        view.month = date.first_of_month();
         match &mut pick {
             Pick::Day(day) => {
                 response.changed |= **day != Some(date);
@@ -1048,6 +1176,14 @@ fn month(ui: &mut Ui<'_>, mut pick: Pick<'_>, limits: Limits, autofocus: bool) -
             }
         }
     }
+    // The month of a range's first day waits for the button to go up: another month under the
+    // pointer would make the release a drop on another day.
+    let begun = view.anchor.filter(|_| view.dragging);
+    if let Some(date) = picked.or(begun)
+        && !(view.dragging && ui.ctx.input.down)
+    {
+        view.month = date.first_of_month();
+    }
     if turned != 0 {
         view.month = view.month.add_months(turned);
     }
@@ -1063,7 +1199,7 @@ impl Widget for DatePicker<'_> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         ui.ctx.composite = true;
         let pick = Pick::Day(self.value);
-        picker(ui, pick, self.limits, self.placeholder, self.width)
+        picker(ui, pick, self.setup, self.placeholder, self.width)
     }
 }
 
@@ -1071,7 +1207,7 @@ impl Widget for DateRangePicker<'_> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         ui.ctx.composite = true;
         let pick = Pick::Range(self.value);
-        picker(ui, pick, self.limits, self.placeholder, self.width)
+        picker(ui, pick, self.setup, self.placeholder, self.width)
     }
 }
 
@@ -1079,7 +1215,7 @@ impl Widget for DateRangePicker<'_> {
 fn picker(
     ui: &mut Ui<'_>,
     pick: Pick<'_>,
-    limits: Limits,
+    setup: Setup,
     placeholder: Range<u32>,
     width: Option<Sizing>,
 ) -> Response {
@@ -1094,7 +1230,12 @@ fn picker(
     } else {
         ui.push_text(ui.ctx.locale.pick_date)
     };
-    let (px, gap, font, icon) = (t.spacing * 1.5, 8.0, t.font_size, t.font_size + 2.0);
+    let (px, gap, font, icon) = (
+        t.spacing * 1.5,
+        8.0,
+        t.font_size,
+        super::icon::default_size(t.font_size),
+    );
     let width = width.unwrap_or_else(|| {
         let longest = match ranged {
             true => "0000-00-00 – 0000-00-00",
@@ -1130,7 +1271,7 @@ fn picker(
         let style = ui.panel_style(t.spacing * 1.5).opacity(fade);
         ui.inert_unless(open, |ui| {
             let place = Place::Below(anchor).following(button.response.id);
-            ui.float_layer(place, style, true, |ui| month(ui, pick, limits, true))
+            ui.float_layer(place, style, true, |ui| month(ui, pick, setup, true))
         })
     });
     if let Some(((grid, done), overlay, panel)) = calendar.filter(|_| open) {
@@ -1192,15 +1333,15 @@ mod tests {
     #[test]
     fn limits_clamp_to_the_nearest_allowed_day() {
         let day = |d| Date::new(2026, 3, d).unwrap();
-        let limits = Limits {
+        let setup = Setup {
             min: Some(day(5)),
             max: Some(day(20)),
-            ..Limits::default()
+            ..Setup::default()
         };
-        assert!(limits.allows(day(5), &[]) && limits.allows(day(20), &[]));
-        assert!(!limits.allows(day(4), &[]) && !limits.allows(day(21), &[]));
-        assert_eq!(limits.clamp(day(1)), day(5));
-        assert_eq!(limits.clamp(day(31)), day(20));
-        assert_eq!(Limits::default().clamp(day(31)), day(31));
+        assert!(setup.allows(day(5), &[]) && setup.allows(day(20), &[]));
+        assert!(!setup.allows(day(4), &[]) && !setup.allows(day(21), &[]));
+        assert_eq!(setup.clamp(day(1)), day(5));
+        assert_eq!(setup.clamp(day(31)), day(20));
+        assert_eq!(Setup::default().clamp(day(31)), day(31));
     }
 }

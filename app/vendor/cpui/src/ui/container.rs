@@ -7,7 +7,6 @@ use super::text::InheritedFont;
 use super::{Kind, OverlayPlace, Response, Ui};
 use crate::element::Content;
 use crate::layout::{MAX_SCALE, MIN_SCALE, Place, Transform, sanitize_scale, sanitize_translate};
-use crate::motion::MotionEffect;
 use crate::style::{Align, BoxShadow, Edges, Gradient, Length, Look, Sizing, Style};
 use crate::theme::Theme;
 
@@ -44,9 +43,9 @@ pub struct Container<'u, 'a> {
     tabular_nums: Option<bool>,
     font: InheritedFont,
     /// Looks for hover, press and focus within.
-    hover: Look,
-    active: Look,
-    focus: Look,
+    hover: Option<Look>,
+    active: Option<Look>,
+    focus: Option<Look>,
     /// A scroll area keeps to its end while there.
     stick_to_end: bool,
     both_axes: bool,
@@ -112,9 +111,9 @@ impl<'u, 'a> Container<'u, 'a> {
             line_height: None,
             tabular_nums: None,
             font: InheritedFont::default(),
-            hover: Look::default(),
-            active: Look::default(),
-            focus: Look::default(),
+            hover: None,
+            active: None,
+            focus: None,
             stick_to_end: false,
             both_axes: false,
             setup: ScrollSetup::default(),
@@ -203,6 +202,10 @@ impl<'u, 'a> Container<'u, 'a> {
         rounded_br(radius: impl Length) => ".rounded(6).rounded_br(0)";
         rounded_bl(radius: impl Length) => ".rounded(6).rounded_bl(0)";
         border(width: impl Length, color: Color) => ".border(1, cpui::Color::hex(0xe4e4e7))";
+        border_t(width: impl Length, color: Color) => ".border_t(1, cpui::Color::hex(0xe4e4e7))";
+        border_r(width: impl Length, color: Color) => ".border_r(1, cpui::Color::hex(0xe4e4e7))";
+        border_b(width: impl Length, color: Color) => ".border_b(1, cpui::Color::hex(0xe4e4e7))";
+        border_l(width: impl Length, color: Color) => ".border_l(1, cpui::Color::hex(0xe4e4e7))";
         border_dashed() => ".border(1, cpui::Color::hex(0xa1a1aa)).border_dashed()";
         border_dotted() => ".border(2, cpui::Color::hex(0xa1a1aa)).border_dotted()";
         border_solid() => ".border(1, cpui::Color::hex(0xe4e4e7)).border_dashed().border_solid()";
@@ -1273,7 +1276,7 @@ impl<'u, 'a> Container<'u, 'a> {
         ui.text_size = self.text_size.or(ui.text_size);
         ui.line_height = self.line_height.or(ui.line_height);
         ui.font = self.font.over(ui.font);
-        let states = !(self.hover.is_empty() && self.active.is_empty() && self.focus.is_empty());
+        let states = self.hover.is_some() || self.active.is_some() || self.focus.is_some();
         let (result, response) = match self.mode {
             Mode::Plain => {
                 let id = ui.next_id(Kind::Container);
@@ -1299,6 +1302,9 @@ impl<'u, 'a> Container<'u, 'a> {
                 let interactive = respond || states || self.drag_window;
                 if interactive && !disabled {
                     ui.ctx.widgets.push((id, node));
+                } else if respond {
+                    // A disabled group can still anchor a popup without taking its children's hits.
+                    ui.ctx.passive_anchors.push((id, node, false));
                 }
                 let result = ui.nested(id, f);
                 ui.subtree_scale = outer_scale;
@@ -1320,6 +1326,8 @@ impl<'u, 'a> Container<'u, 'a> {
                     response.hovered = live && ui.within(id, widgets, ui.ctx.hovered());
                     let pressed = ui.ctx.active.or(ui.ctx.touched);
                     response.pressed = live && ui.within(id, widgets, pressed);
+                    response.secondary_clicked =
+                        live && ui.clicked_within(id, widgets, ui.ctx.secondary);
                 }
                 if states {
                     let ctx = &mut *ui.ctx;
@@ -1330,10 +1338,16 @@ impl<'u, 'a> Container<'u, 'a> {
                     let hover = ctx.animate(id, 0, on(response.hovered));
                     let active = ctx.animate(id, 1, on(response.pressed));
                     let focus = ctx.animate(id, 2, on(focused));
-                    let style = self.hover.blend(self.style, hover);
-                    let style = self.active.blend(style, active);
-                    let style = self.focus.blend(style, focus);
-                    ctx.tree.nodes[node as usize].style = style;
+                    let style = &mut ctx.tree.nodes[node as usize].style;
+                    for (look, strength) in [
+                        (&self.hover, hover),
+                        (&self.active, active),
+                        (&self.focus, focus),
+                    ] {
+                        if let Some(look) = look {
+                            look.blend(style, strength);
+                        }
+                    }
                 }
                 (result, response)
             }
@@ -1570,8 +1584,8 @@ impl<'a> Ui<'a> {
     pub fn skeleton(&mut self) -> Container<'_, 'a> {
         let t = self.ctx.theme;
         // Between full and half strength and back, every two seconds.
-        let strength = if t.motion_enabled(MotionEffect::Feedback) {
-            let elapsed = self.elapsed().as_secs_f32();
+        let strength = if self.loading_motion() && t.motion_effects.feedback {
+            let elapsed = (self.elapsed().as_secs_f64() % 2.0) as f32;
             self.ctx.repaint = true;
             0.75 + 0.25 * (elapsed * std::f32::consts::PI).cos()
         } else {

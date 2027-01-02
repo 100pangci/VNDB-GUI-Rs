@@ -46,6 +46,7 @@ pub struct Response {
     pub(crate) changed: bool,
     pub(crate) submitted: bool,
     pub(crate) pasted: bool,
+    pub(crate) paste_rejected: bool,
     /// The close button of an alert or a badge was pressed.
     pub(crate) closed: bool,
 }
@@ -322,8 +323,8 @@ impl Response {
         self.submitted
     }
 
-    /// The user pasted into the text input this frame, with the keyboard or the touch menu,
-    /// whether or not the clipboard held text. Read an image it held with
+    /// The user tried to paste into the text input with the keyboard or the edit menu,
+    /// even if the paste was rejected or held no text. Read an image it held with
     /// [`Ui::clipboard_image`](crate::Ui::clipboard_image).
     ///
     /// # Examples
@@ -342,6 +343,12 @@ impl Response {
     /// ```
     pub fn pasted(&self) -> bool {
         self.pasted
+    }
+
+    /// A paste was refused by [`reject_multiline_paste`](Element::reject_multiline_paste).
+    /// See that method for an example.
+    pub fn paste_rejected(&self) -> bool {
+        self.paste_rejected
     }
 
     /// Whether the [close button](Element::closable) of an alert or a badge was pressed, which is
@@ -1206,7 +1213,9 @@ impl<'u, 'a, W: Widget> Element<'u, 'a, W> {
         // What only shows something, as plain text does, is not under the pointer by itself. It
         // goes under its own parts, as the links of a paragraph.
         let hit = |&(id, _): &(Id, u32)| id == response.id;
-        if self.tooltip.is_some() && !self.ui.ctx.widgets[parts..].iter().any(hit) {
+        // A widget that declared no node, as a hidden segment, has no place for it.
+        let placed = first < self.ui.ctx.tree.nodes.len();
+        if self.tooltip.is_some() && placed && !self.ui.ctx.widgets[parts..].iter().any(hit) {
             let ctx = &mut *self.ui.ctx;
             ctx.widgets.insert(parts, (response.id, first as u32));
             ctx.decorations.push((response.id, first as u32));

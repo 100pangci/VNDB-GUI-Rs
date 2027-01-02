@@ -13,9 +13,11 @@ import android.view.inputmethod.InputMethodManager;
  */
 final class CpuiInputView extends View {
     final InputMethodManager imm;
-    /** A CPUI text input has focus. */
-    boolean active;
-    private CpuiInputConnection connection;
+    /** The current editor session, or zero while no input has focus. */
+    int editor;
+    private boolean password;
+    private boolean multiline;
+    CpuiInputConnection connection;
 
     CpuiInputView(Context context) {
         super(context);
@@ -26,54 +28,48 @@ final class CpuiInputView extends View {
 
     @Override
     public boolean onCheckIsTextEditor() {
-        return active;
+        return editor != 0;
     }
 
     @Override
     public InputConnection onCreateInputConnection(EditorInfo info) {
-        if (!active) {
+        if (editor == 0) {
             return null;
         }
         info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
-        info.imeOptions = EditorInfo.IME_ACTION_DONE
-                | EditorInfo.IME_FLAG_NO_FULLSCREEN
-                | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+        if (password) {
+            info.inputType |= InputType.TYPE_TEXT_VARIATION_PASSWORD;
+        }
+        info.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+        if (multiline) {
+            info.inputType |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            info.imeOptions |= EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_ENTER_ACTION;
+        } else {
+            info.imeOptions |= EditorInfo.IME_ACTION_DONE;
+        }
         info.initialSelStart = 0;
         info.initialSelEnd = 0;
         connection = new CpuiInputConnection(this);
         return connection;
     }
 
-    /**
-     * Another text input took focus while typing: clears the buffer so that the input method
-     * starts over.
-     */
-    void restart() {
-        if (!active) {
+    /** Called when the focused editor or its type changes. */
+    void setEditor(int editor, boolean password, boolean multiline) {
+        if (this.editor == editor) {
             return;
         }
-        if (connection != null) {
-            connection.reset();
+        connection = null;
+        this.editor = editor;
+        this.password = password;
+        this.multiline = multiline;
+        if (editor != 0) {
+            requestFocus();
+        } else {
+            imm.hideSoftInputFromWindow(getWindowToken(), 0);
         }
         imm.restartInput(this);
-    }
-
-    /** Starts text input and shows the keyboard, or ends it and hides the keyboard. */
-    void setActive(boolean on) {
-        if (on) {
-            if (!active) {
-                active = true;
-                requestFocus();
-                imm.restartInput(this);
-            }
+        if (editor != 0) {
             imm.showSoftInput(this, 0);
-        } else if (active) {
-            active = false;
-            if (connection != null) {
-                connection.reset();
-            }
-            imm.hideSoftInputFromWindow(getWindowToken(), 0);
-            imm.restartInput(this);
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use cpui_render::{Color, ColorStop, Corners, GradientShape, Rect};
 
+use crate::layout::Side;
 use crate::theme::Theme;
 
 /// A length in logical pixels.
@@ -577,6 +578,65 @@ pub enum BorderStyle {
     Dotted,
 }
 
+/// The borders set on individual sides of a [`Style`], with colors at 8 bits per channel.
+///
+/// # Examples
+///
+/// ```
+/// use cpui::{Color, Side, Style};
+///
+/// let ink = Color::hex(0x334455);
+/// let style = Style::row().border_b(1, ink);
+/// assert_eq!(style.border_sides.get(Side::Bottom), Some((1.0, ink)));
+/// ```
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct BorderSides {
+    // A set width of zero turns off that edge of a uniform border.
+    mask: u8,
+    // Test this once on a write, instead of reading all four widths during layout and paint.
+    has_width: bool,
+    widths: [f32; 4],
+    colors: [u32; 4],
+}
+
+impl BorderSides {
+    fn set(&mut self, side: Side, width: f32, color: Color) {
+        let i = side as usize;
+        self.mask |= 1 << i;
+        self.widths[i] = width.max(0.0);
+        // A removed edge has no color, including when comparing two interaction states.
+        self.colors[i] = if width > 0.0 { pack(color) } else { 0 };
+        self.has_width = self.widths != [0.0; 4];
+    }
+
+    pub(crate) fn hash_into(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.mask.hash(h);
+        self.widths.map(f32::to_bits).hash(h);
+        self.colors.hash(h);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.mask == 0
+    }
+
+    /// Returns the override on `side`, or `None` where the uniform border applies.
+    /// A removed edge has zero width and a transparent color.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Color, Side, Style};
+    ///
+    /// let style = Style::row().border_l(2, Color::hex(0x2563eb));
+    /// assert_eq!(style.border_sides.get(Side::Right), None);
+    /// ```
+    pub fn get(&self, side: Side) -> Option<(f32, Color)> {
+        let i = side as usize;
+        (self.mask & (1 << i) != 0).then(|| (self.widths[i], unpack(self.colors[i])))
+    }
+}
+
 /// A node style, reusable with [`Ui::container`](crate::Ui::container).
 ///
 /// [`Ui::row`](crate::Ui::row) and other containers take the same methods. New versions may add
@@ -637,6 +697,8 @@ pub struct Style {
     pub radius: Corners,
     /// Border width and color.
     pub border: Option<(f32, Color)>,
+    /// Overrides of the uniform border on individual sides.
+    pub border_sides: BorderSides,
     /// Whether the border is solid, dashed or dotted.
     pub border_style: BorderStyle,
     /// Whether children are clipped to the node.
@@ -706,6 +768,7 @@ impl Default for Style {
             radius: Corners::all(0.0),
             border_style: BorderStyle::Solid,
             border: None,
+            border_sides: BorderSides::default(),
             clip: false,
             shadow: None,
             shadow_offset_x: 0.0,
@@ -1935,7 +1998,7 @@ impl Style {
         self
     }
 
-    /// Sets a border drawn inside the edges.
+    /// Sets a border inside all four edges, replacing any individual side settings.
     ///
     /// It is drawn whole physical pixels wide, the same on every side: at least one, and else
     /// the width at the display scale rounded down, so a 1 px border is one pixel below 200%.
@@ -1952,7 +2015,82 @@ impl Style {
     /// ```
     pub fn border(mut self, width: impl Length, color: Color) -> Style {
         self.border = Some((width.px(), color));
+        self.border_sides = BorderSides::default();
         self
+    }
+
+    /// Sets the top edge inside the box, over its contents. A zero width removes this edge.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Color, Style};
+    ///
+    /// let style = Style::row().border_t(1, Color::hex(0xe4e4e7));
+    /// ```
+    pub fn border_t(mut self, width: impl Length, color: Color) -> Style {
+        self.border_sides.set(Side::Top, width.px(), color);
+        self
+    }
+
+    /// Sets the right edge inside the box, over its contents. A zero width removes this edge.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Color, Style};
+    ///
+    /// let style = Style::row().border_r(1, Color::hex(0xe4e4e7));
+    /// ```
+    pub fn border_r(mut self, width: impl Length, color: Color) -> Style {
+        self.border_sides.set(Side::Right, width.px(), color);
+        self
+    }
+
+    /// Sets the bottom edge inside the box, over its contents. A zero width removes this edge.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Color, Style};
+    ///
+    /// let style = Style::row().border_b(1, Color::hex(0xe4e4e7));
+    /// ```
+    pub fn border_b(mut self, width: impl Length, color: Color) -> Style {
+        self.border_sides.set(Side::Bottom, width.px(), color);
+        self
+    }
+
+    /// Sets the left edge inside the box, over its contents. A zero width removes this edge.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{Color, Style};
+    ///
+    /// let style = Style::row().border_l(1, Color::hex(0xe4e4e7));
+    /// ```
+    pub fn border_l(mut self, width: impl Length, color: Color) -> Style {
+        self.border_sides.set(Side::Left, width.px(), color);
+        self
+    }
+
+    /// A zero override can cancel an earlier interaction state. On its own it must
+    /// not snap the box or put a border over the children.
+    pub(crate) fn has_side_borders(&self) -> bool {
+        !self.border_sides.is_empty() && self.has_border()
+    }
+
+    pub(crate) fn has_border(&self) -> bool {
+        self.border_sides.has_width || (self.border.is_some() && self.border_sides.mask != 0b1111)
+    }
+
+    pub(crate) fn uniform_border(&self) -> Option<(f32, Color)> {
+        self.border.filter(|_| self.border_sides.is_empty())
+    }
+
+    pub(crate) fn edge(&self, side: Side) -> Option<(f32, Color)> {
+        self.border_sides.get(side).or(self.border).filter(|&(w, _)| w > 0.0)
     }
 
     /// Draws the border in dashes, spaced evenly around the edges.
@@ -2149,12 +2287,72 @@ impl Style {
     }
 }
 
+/// Only the sides a state changes should override another state, such as hover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BorderChange {
+    Uniform(Option<(f32, Color)>),
+    Sides(BorderSides),
+}
+
+impl BorderChange {
+    fn diff(base: &Style, changed: &Style) -> Option<Self> {
+        if changed.border_sides.is_empty() {
+            return (changed.border != base.border || !base.border_sides.is_empty())
+                .then_some(Self::Uniform(changed.border));
+        }
+        let mut sides = BorderSides::default();
+        for side in Side::ALL {
+            // Compare the overrides themselves so that an explicit zero can hide
+            // a hover edge even when the base has no border on that side.
+            if changed.border != base.border
+                || changed.border_sides.get(side) != base.border_sides.get(side)
+            {
+                let (width, color) = changed.edge(side).unwrap_or((0.0, Color::hex(0)));
+                sides.set(side, width, color);
+            }
+        }
+        (!sides.is_empty()).then_some(Self::Sides(sides))
+    }
+
+    fn blend(self, style: &mut Style, t: f32) {
+        if let Self::Uniform(to) = self {
+            if style.border_sides.is_empty() {
+                style.border = blend_line(style.border, to, t);
+                return;
+            }
+            if t >= 1.0 {
+                style.border_sides = BorderSides::default();
+                style.border = to;
+                return;
+            }
+        }
+        for side in Side::ALL {
+            let to = match self {
+                Self::Uniform(to) => to,
+                Self::Sides(sides) => {
+                    let Some(line) = sides.get(side) else {
+                        continue;
+                    };
+                    (line.0 > 0.0).then_some(line)
+                }
+            };
+            let line = if t >= 1.0 {
+                to
+            } else {
+                blend_line(style.edge(side), to, t)
+            };
+            let (width, color) = line.unwrap_or((0.0, Color::hex(0)));
+            style.border_sides.set(side, width, color);
+        }
+    }
+}
+
 /// Appearance fields an interaction state changes from the base style.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Look {
     background: Option<Option<Color>>,
     gradient: Option<Option<Gradient>>,
-    border: Option<Option<(f32, Color)>>,
+    border: Option<BorderChange>,
     border_style: Option<BorderStyle>,
     radius: Option<Corners>,
     shadow: Option<Option<BoxShadow>>,
@@ -2163,62 +2361,57 @@ pub(crate) struct Look {
 }
 
 impl Look {
-    pub(crate) fn diff(base: &Style, changed: &Style) -> Look {
+    pub(crate) fn diff(base: &Style, changed: &Style) -> Option<Look> {
         let shadow = changed.outer_shadow();
-        Look {
+        let look = Look {
             background: (changed.background != base.background).then_some(changed.background),
             gradient: (changed.gradient != base.gradient).then_some(changed.gradient),
-            border: (changed.border != base.border).then_some(changed.border),
+            border: BorderChange::diff(base, changed),
             border_style: (changed.border_style != base.border_style)
                 .then_some(changed.border_style),
             radius: (changed.radius != base.radius).then_some(changed.radius),
             shadow: (shadow != base.outer_shadow()).then_some(shadow),
             ring: (changed.ring != base.ring).then_some(changed.ring),
             opacity: (changed.opacity != base.opacity).then_some(changed.opacity),
-        }
+        };
+        (look != Self::default()).then_some(look)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        *self == Look::default()
-    }
-
-    /// Blends from `base` to this look at `t` (0–1).
-    pub(crate) fn blend(&self, base: Style, t: f32) -> Style {
+    /// Applies this look to the current style at `t` (0–1).
+    pub(crate) fn blend(&self, style: &mut Style, t: f32) {
         if t <= 0.0 {
-            return base;
+            return;
         }
-        let mut style = base;
         if let Some(to) = self.background {
-            style.background = blend_color(base.background, to, t);
+            style.background = blend_color(style.background, to, t);
         }
         if let Some(to) = self.gradient {
-            style.gradient = blend_gradient(base.gradient, to, t);
+            style.gradient = blend_gradient(style.gradient, to, t);
         }
         if let Some(to) = self.border {
-            style.border = blend_line(base.border, to, t);
+            to.blend(style, t);
         }
         if let Some(to) = self.border_style.filter(|_| t >= 0.5) {
             style.border_style = to;
         }
         if let Some(to) = self.radius {
-            let from = base.radius.to_array();
+            let from = style.radius.to_array();
             let to = to.to_array();
             style.radius = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t).into();
         }
         if let Some(to) = self.shadow {
-            if let Some(shadow) = blend_shadow(base.outer_shadow(), to, t) {
-                style = style.box_shadow(shadow);
+            if let Some(shadow) = blend_shadow(style.outer_shadow(), to, t) {
+                *style = style.box_shadow(shadow);
             } else {
                 style.shadow = None;
             }
         }
         if let Some(to) = self.ring {
-            style.ring = blend_line(base.ring, to, t);
+            style.ring = blend_line(style.ring, to, t);
         }
         if let Some(to) = self.opacity {
-            style.opacity = base.opacity + (to - base.opacity) * t;
+            style.opacity = style.opacity + (to - style.opacity) * t;
         }
-        style
     }
 }
 

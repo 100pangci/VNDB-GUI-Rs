@@ -6,7 +6,7 @@ use super::{Context, FocusRequest, ScrollState, scroll_px};
 use crate::id::Id;
 use crate::input::{Key, KeySet, Shortcut};
 use crate::inspect::FocusVia;
-use crate::layout::NONE;
+use crate::layout::{NONE, float_bounds};
 
 impl Context {
     /// Claims `keys`, so [`Ui::key_pressed`](crate::Ui::key_pressed) no longer reports them.
@@ -294,6 +294,7 @@ impl Context {
     ) -> Option<bool> {
         let nodes = &self.tree.nodes;
         let mut vertical = false;
+        let mut title = self.titled.iter().find(|&&(row, _)| row == node);
         loop {
             let child = &nodes[node as usize];
             // Outer areas only need to reveal the portion that survives the inner clips.
@@ -302,14 +303,18 @@ impl Context {
                 return None;
             }
             let parent = child.parent;
-            if parent == NONE || child.float.is_some() {
-                let visible = rect.intersect(nodes[0].rect);
+            if parent == NONE || child.floating() {
+                let window = nodes[0].rect;
+                let shown = self.tree.place_of(child).map_or(window, |place| {
+                    float_bounds(place, child.at_pointer, window, self.tree.screen)
+                });
+                let visible = rect.intersect(shown);
                 return (visible.w > 0.0 && visible.h > 0.0).then_some(vertical);
             }
             node = parent;
             rect = self.tree.child_to_parent(parent as usize, rect);
             // A pinned child stays put when its parent scrolls.
-            if child.pin.is_some() {
+            if child.pinned() {
                 continue;
             }
             let area = &nodes[parent as usize];
@@ -330,6 +335,12 @@ impl Context {
                 let drawn = if state.horizontal {
                     area.scroll.0
                 } else {
+                    // Bring the group title along only if the option still fits below it.
+                    if let Some(&(_, height)) = title.take()
+                        && rect.h + height <= state.viewport
+                    {
+                        (rect.y, rect.h) = (rect.y - height, rect.h + height);
+                    }
                     area.scroll.1
                 };
                 let offset =
@@ -352,33 +363,40 @@ impl Context {
         }
     }
 
-    /// Up and Down: cycles through the topmost menu, starting at an end if focus is outside.
+    /// Up and Down cycle through the topmost menu, entering a select at its current option.
     pub(super) fn move_in_menu(&mut self) {
         let step = (self.input.widget_keys().iter()).fold(0i32, |step, key| match key {
             Key::Down => step + 1,
             Key::Up => step - 1,
             _ => step,
         });
+        if step == 0 {
+            return;
+        }
         let layer_of = |&(_, node): &(Id, u32)| self.layers[node as usize];
         let floor = self.modal_floor();
-        let Some(top) = self
-            .menu_items
-            .iter()
-            .map(layer_of)
-            .max()
-            .filter(|&layer| step != 0 && layer >= floor)
-        else {
+        let layers = self.menu_items.iter().map(layer_of);
+        let Some(top) = layers.max().filter(|&layer| layer >= floor) else {
             return;
         };
         let items = || self.menu_items.iter().filter(|item| layer_of(item) == top);
-        let count = items().count() as i32;
         let current = items().position(|&(id, _)| Some(id) == self.focus);
-        let next = match current {
-            Some(i) => (i as i32 + step).rem_euclid(count),
-            None if step > 0 => 0,
-            None => count - 1,
+        let next = if let Some(i) = current {
+            let count = items().count() as i32;
+            items().nth((i as i32 + step).rem_euclid(count) as usize)
+        } else {
+            // Nodes are in tree order. For a disabled option take the next enabled one in
+            // the direction of the arrow, wrapping at either end.
+            let entry = self.menu_entry.filter(|&node| self.layers[node as usize] == top);
+            if step > 0 {
+                let next = items().find(|&&(_, node)| entry.is_none_or(|at| node >= at));
+                next.or_else(|| items().next())
+            } else {
+                let prev = items().rfind(|&&(_, node)| entry.is_none_or(|at| node <= at));
+                prev.or_else(|| items().next_back())
+            }
         };
-        self.focus = items().nth(next as usize).map(|&(id, _)| id);
+        self.focus = next.map(|&(id, _)| id);
         self.focus_visible = true;
         // Scroll the item into view in a tall menu.
         self.reveal_focus = true;
@@ -405,7 +423,10 @@ impl Context {
     /// pass; laid out next pass.
     pub(super) fn reveal_widget(&mut self, id: Id) {
         let mut candidates = self.widgets.iter().chain(&self.focusables);
-        if let Some(&(_, node)) = candidates.find(|&&(widget, _)| widget == id) {
+        let found = candidates.find(|&&(widget, _)| widget == id).map(|&(_, node)| node);
+        // Disabled widgets take no input but still have an accessibility node.
+        let described = || self.access.iter().find(|a| a.id == id).map(|a| a.node);
+        if let Some(node) = found.or_else(described) {
             let full =
                 self.focus_rects(id, node).map_or(self.tree.nodes[node as usize].rect, |r| r.1);
             self.reveal_rect(node, full, false);
@@ -448,15 +469,17 @@ impl Context {
 impl ScrollState {
     fn offset_to_reveal(&self, view: Rect, rect: Rect, drawn: i32, scale: f32) -> f32 {
         const MARGIN: f32 = 8.0;
-        let (start, at, length) = if self.horizontal {
-            (view.x, rect.x, rect.w)
+        let (start, at, length, margin) = if self.horizontal {
+            (view.x, rect.x, rect.w, MARGIN)
         } else {
-            (view.y, rect.y, rect.h)
+            // A short viewport must not lose part of a row to the margin.
+            let margin = ((self.viewport - rect.h) / 2.0).clamp(0.0, MARGIN);
+            (view.y, rect.y, rect.h, margin)
         };
         // An app request may have updated the offset after this rectangle was laid out.
         let at = at - (scroll_px(self.offset, scale) - drawn) as f32 / scale;
-        let before = at - (start + MARGIN);
-        let after = at + length - (start + self.viewport - MARGIN);
+        let before = at - (start + margin);
+        let after = at + length - (start + self.viewport - margin);
         // Scroll minimally; align the start of a target too large for the view.
         let delta = if before < 0.0 {
             before

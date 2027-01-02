@@ -1002,8 +1002,8 @@ impl<'a> KeyedList<'_, 'a> {
         let mut response = ui.respond(id);
         response.hovered = live && ui.within(id, widgets, ui.ctx.hovered());
         response.pressed = live && ui.within(id, widgets, ui.ctx.active.or(ui.ctx.touched));
-        response.secondary_clicked = live && ui.within(id, widgets, ui.ctx.secondary);
-        response.middle_clicked = live && ui.within(id, widgets, ui.ctx.middle_clicked);
+        response.secondary_clicked = live && ui.clicked_within(id, widgets, ui.ctx.secondary);
+        response.middle_clicked = live && ui.clicked_within(id, widgets, ui.ctx.middle_clicked);
         response
     }
 }

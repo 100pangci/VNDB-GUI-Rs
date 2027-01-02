@@ -252,7 +252,7 @@ impl Ui<'_> {
     fn icon_and_text(&mut self, icon: Option<&IconSource>, text: Range<u32>, color: Color) {
         let size = self.ctx.theme.font_size_sm;
         if let Some(icon) = icon {
-            self.icon_slot(icon, size + 2.0, color);
+            self.icon_slot(icon, super::icon::default_size(size), color);
         }
         self.text_leaf_range(text, size, color, false);
     }

@@ -17,11 +17,13 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use super::portal::Answer;
+use crate::ui::window_buttons::Controls;
 
 /// Longest [`fonts`] waits for the first read, before the first frame.
 const FIRST_READ: Duration = Duration::from_millis(100);
 
 static FONTS: Answer<DesktopTextSettings> = Answer::new();
+static BUTTONS: Answer<Controls> = Answer::new();
 
 /// Follows the settings in the background, calling `changed`. Starts once.
 pub(crate) fn watch(changed: impl Fn() + Send + 'static) {
@@ -29,9 +31,11 @@ pub(crate) fn watch(changed: impl Fn() + Send + 'static) {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("cpui-xsettings".into()).spawn(move || {
             let _ = follow(&changed);
+            BUTTONS.publish(None, false);
             FONTS.publish(None, false);
         });
         if spawned.is_err() {
+            BUTTONS.publish(None, false);
             FONTS.publish(None, false);
         }
     });
@@ -40,6 +44,11 @@ pub(crate) fn watch(changed: impl Fn() + Send + 'static) {
 /// `None` if unavailable; waits up to [`FIRST_READ`] at first.
 pub(crate) fn fonts() -> Option<DesktopTextSettings> {
     FONTS.read(FIRST_READ)
+}
+
+/// Where the settings daemon has the window's buttons, if it says.
+pub(crate) fn buttons() -> Option<Controls> {
+    BUTTONS.read(FIRST_READ)
 }
 
 struct Atoms {
@@ -73,7 +82,8 @@ fn follow(changed: &dyn Fn()) -> Option<()> {
             // itself.
             conn.change_window_attributes(owner, &watching).ok()?;
         }
-        if FONTS.publish(Some(read(&conn, root, owner, &atoms)), true) {
+        let (fonts, buttons) = read(&conn, root, owner, &atoms);
+        if BUTTONS.publish(buttons, true) | FONTS.publish(Some(fonts), true) {
             changed();
         }
         loop {
@@ -98,23 +108,29 @@ fn follow(changed: &dyn Fn()) -> Option<()> {
 }
 
 /// The settings of the `owner` of XSETTINGS (or [`NONE`]), each falling back to the X resources.
-fn read(conn: &RustConnection, root: Window, owner: Window, atoms: &Atoms) -> DesktopTextSettings {
+fn read(
+    conn: &RustConnection,
+    root: Window,
+    owner: Window,
+    atoms: &Atoms,
+) -> (DesktopTextSettings, Option<Controls>) {
     let property = |window: Window, name: Atom| {
         let cookie = conn.get_property(false, window, name, AtomEnum::ANY, 0, u32::MAX / 4);
         Some(cookie.ok()?.reply().ok()?.value)
     };
     let daemon = (owner != NONE).then(|| property(owner, atoms.settings)).flatten();
     let resources = property(root, AtomEnum::RESOURCE_MANAGER.into());
-    settings_of(daemon.as_deref(), resources.as_deref())
+    let xft = xft_of(daemon.as_deref(), resources.as_deref());
+    (xft.settings(), xft.buttons)
 }
 
 /// The settings in an `_XSETTINGS_SETTINGS` property, each falling back to the X resources.
-fn settings_of(xsettings: Option<&[u8]>, resources: Option<&[u8]>) -> DesktopTextSettings {
+fn xft_of(xsettings: Option<&[u8]>, resources: Option<&[u8]>) -> Xft {
     let daemon = xsettings.map_or_else(Xft::default, Xft::from_xsettings);
     let resources = resources.map_or_else(Xft::default, |bytes| {
         Xft::from_resources(&String::from_utf8_lossy(bytes))
     });
-    daemon.or(resources).settings()
+    daemon.or(resources)
 }
 
 /// Xft's settings, each `None` when unset.
@@ -124,6 +140,8 @@ struct Xft {
     hinting: Option<bool>,
     hint_style: Option<String>,
     rgba: Option<String>,
+    /// `Gtk/DecorationLayout`, which only the daemon gives.
+    buttons: Option<Controls>,
 }
 
 impl Xft {
@@ -180,6 +198,9 @@ impl Xft {
                     match name {
                         b"Xft/HintStyle" => self.hint_style = Some(value),
                         b"Xft/RGBA" => self.rgba = Some(value),
+                        b"Gtk/DecorationLayout" => {
+                            self.buttons = Some(Controls::from_layout(&value));
+                        }
                         _ => {}
                     }
                 }
@@ -222,6 +243,7 @@ impl Xft {
             hinting: self.hinting.or(other.hinting),
             hint_style: self.hint_style.or(other.hint_style),
             rgba: self.rgba.or(other.rgba),
+            buttons: self.buttons.or(other.buttons),
         }
     }
 

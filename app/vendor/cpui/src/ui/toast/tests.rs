@@ -12,6 +12,7 @@ use crate::ui::Ui;
 
 crate::actions! {
     enum Command {
+        Cancel = "cancel",
         Undo = "undo",
     }
 }
@@ -83,10 +84,14 @@ impl Driver {
         self.toasts().iter().map(|t| t.title.as_str()).collect()
     }
 
-    fn click(&mut self, at: (f32, f32)) {
+    fn press(&mut self, at: (f32, f32)) {
         self.ctx.input.pointer = Some(at);
         (self.ctx.input.pressed, self.ctx.input.down) = (true, true);
         self.frame();
+    }
+
+    fn click(&mut self, at: (f32, f32)) {
+        self.press(at);
         (self.ctx.input.released, self.ctx.input.down) = (true, false);
         self.frame();
     }
@@ -149,14 +154,34 @@ fn time_stops_while_the_pointer_rests_on_a_toast() {
 }
 
 #[test]
-fn the_action_button_triggers_the_action_and_closes_the_toast() {
+fn replacing_a_toast_action_does_not_redirect_a_pending_click() {
     let mut d = Driver::new();
-    d.run(|ui| {
-        ui.toast("Note deleted").action("Undo", Command::Undo);
+    let start = d.time;
+    let wake = d.run(|ui| {
+        ui.set_toast_style(super::ToastStyle::Alert);
+        ui.set_toast_margin(crate::style::Edges::default());
+        ui.toast("Deleting note").key("note").action("Cancel", Command::Cancel);
     });
+    assert_eq!(wake, Some(start + Duration::from_secs(8)));
     d.after(0.0);
-    let button = d.toasts()[0].buttons[0].expect("has an action button");
-    d.click(center(&d, button));
+    let corner = |d: &Driver| {
+        let button = d.ctx.full_rect_of(d.toasts()[0].buttons[0].unwrap()).unwrap();
+        (button.right() - 4.0, button.y + 4.0)
+    };
+    d.press(corner(&d));
+    // Deletion completes between pressing Cancel and releasing the pointer.
+    (d.ctx.input.released, d.ctx.input.down) = (true, false);
+    d.run(|ui| {
+        ui.toast("Note deleted")
+            .key("note")
+            .warning()
+            .icon_size(16)
+            .panel(|s| s.p(8).gap(6))
+            .action("Undo", Command::Undo);
+    });
+    assert_eq!(d.app.undone, 0);
+    // Even with no outer margin, Close must not capture the corner of Undo.
+    d.click(corner(&d));
     assert_eq!(d.app.undone, 1);
     d.after(0.0);
     assert_eq!(d.titles(), ["Restored"]);
@@ -184,16 +209,6 @@ fn the_close_button_closes_the_toast_without_its_action() {
     d.after(0.0);
     assert_eq!(d.app.undone, 0);
     assert!(d.titles().is_empty());
-}
-
-#[test]
-fn a_toast_with_an_action_shows_for_eight_seconds() {
-    let mut d = Driver::new();
-    let start = d.time;
-    let wake = d.run(|ui| {
-        ui.toast("Note deleted").action("Undo", Command::Undo);
-    });
-    assert_eq!(wake, Some(start + Duration::from_secs(8)));
 }
 
 #[test]
@@ -264,39 +279,58 @@ fn top_toasts_keep_below_the_title_bar_and_the_apps_own_bars() {
     use super::ToastPosition;
     use crate::style::Edges;
     use crate::window::TitleBarInsets;
-    let top = |bar: f32, own: f32| {
+    let top = |bar: f32, own: f32, flush: bool| {
         let mut d = Driver::new();
+        d.ctx.set_theme(Theme {
+            motion: 0.0,
+            ..Theme::light()
+        });
         d.ctx.set_title_bar_insets(TitleBarInsets::new(78.0, 0.0, bar));
         d.run(move |ui| {
             ui.set_toast_position(ToastPosition::TopCenter);
+            if flush {
+                ui.set_toast_margin(Edges {
+                    top: 0.0,
+                    ..Edges::all(16)
+                });
+            }
             ui.set_toast_insets(Edges {
                 top: own,
                 ..Edges::default()
             });
             ui.toast("Saved").persistent();
         });
-        d.after(0.0);
-        d.ctx.full_rect_of(d.toasts()[0].id).expect("is shown").y
+        let rect = d.ctx.full_rect_of(d.toasts()[0].id).expect("is shown");
+        assert!(rect.h > 0.0, "visible on the first frame without motion");
+        rect.y
     };
-    let plain = top(0.0, 0.0);
     assert_eq!(
-        top(28.0, 0.0) - plain,
-        28.0,
-        "below an integrated title bar"
+        top(28.0, 0.0, false),
+        44.0,
+        "default margin after the title bar"
     );
-    assert_eq!(top(28.0, 40.0) - plain, 40.0, "below the deeper of the two");
+    assert_eq!(top(28.0, 40.0, false), 56.0, "below the deeper of the two");
+    assert_eq!(
+        top(40.0, 0.0, true),
+        40.0,
+        "zero margin still clears the title bar"
+    );
 }
 
 #[test]
 fn the_pointer_on_the_stack_opens_it() {
     let mut d = Driver::new();
     d.run(|ui| {
-        ui.toast("old").persistent();
+        ui.toast("old").persistent().action("Undo", Command::Undo);
         ui.toast("new").persistent();
     });
     d.after(0.0);
     let rect = |d: &Driver, i: usize| d.ctx.full_rect_of(d.toasts()[i].id).expect("is shown");
     let (old, new) = (rect(&d, 0), rect(&d, 1));
+    let undo = |d: &Driver| {
+        d.ctx.accessibility().nodes.iter().any(|(_, node)| node.label() == Some("Undo"))
+    };
+    assert!(!undo(&d), "a covered action must be inaccessible");
     assert!(
         old.bottom() > new.y,
         "closed, the older one is behind the newer"
@@ -304,6 +338,7 @@ fn the_pointer_on_the_stack_opens_it() {
     d.ctx.input.pointer = Some((new.x + 20.0, new.y + 10.0));
     d.after(0.0);
     let (old, new) = (rect(&d, 0), rect(&d, 1));
+    assert!(undo(&d));
     assert!(
         old.bottom() < new.y && old.w == new.w,
         "open, each shows in full"
@@ -312,9 +347,15 @@ fn the_pointer_on_the_stack_opens_it() {
     d.ctx.input.pointer = Some((new.x + 20.0, (old.bottom() + new.y) / 2.0));
     d.after(0.0);
     assert!(rect(&d, 0).bottom() < rect(&d, 1).y);
+    // A fourth toast displaces the old one. Its action must be gone before the fade ends.
+    d.run(|ui| {
+        ui.toast("third").persistent();
+        ui.toast("fourth").persistent();
+    });
+    assert!(!undo(&d));
     d.ctx.input.pointer = Some((10.0, 10.0));
     d.after(0.0);
-    assert!(rect(&d, 0).bottom() > rect(&d, 1).y);
+    assert!(rect(&d, 2).bottom() > rect(&d, 3).y);
 }
 
 #[test]

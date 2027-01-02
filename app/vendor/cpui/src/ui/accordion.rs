@@ -371,7 +371,7 @@ impl<'a> AccordionItem<'_, 'a> {
         ui.ctx.tree.close();
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::Button);
-        (access.label, access.expanded) = (self.title, Some(open));
+        (access.label, access.expanded, access.disabled) = (self.title, Some(open), disabled);
         let body = Style::column().w_fill().gap(theme.spacing).padding(Edges {
             // In line with the title.
             left: ITEM_PADDING,

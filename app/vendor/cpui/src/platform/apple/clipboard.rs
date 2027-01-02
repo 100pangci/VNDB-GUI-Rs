@@ -6,9 +6,7 @@ use objc2::rc::{Allocated, Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 
-use super::rust_string;
-
-const UTF8: usize = 4;
+use super::{UTF8, try_rust_string};
 
 #[cfg(target_os = "macos")]
 #[link(name = "AppKit", kind = "framework")]
@@ -54,7 +52,7 @@ pub(crate) fn text() -> Option<String> {
             let board: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
             msg_send![board, string]
         };
-        (!string.is_null()).then(|| rust_string(string))
+        try_rust_string(string)
     }
 }
 
@@ -115,9 +113,9 @@ pub(crate) fn image() -> Option<Vec<u8>> {
     })
 }
 
-pub(crate) fn set_text(text: &str) {
+pub(crate) fn set_text(text: &str) -> bool {
     let Some(string) = ns_string(text) else {
-        return;
+        return false;
     };
     // SAFETY: public pasteboard methods on the main thread; `string` is a valid NSString.
     unsafe {
@@ -125,12 +123,15 @@ pub(crate) fn set_text(text: &str) {
         {
             let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
             let _: isize = msg_send![board, clearContents];
-            let _: Bool = msg_send![board, setString: &*string, forType: NSPasteboardTypeString];
+            let written: Bool =
+                msg_send![board, setString: &*string, forType: NSPasteboardTypeString];
+            written.as_bool()
         }
         #[cfg(target_os = "ios")]
         {
             let board: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
             let _: () = msg_send![board, setString: &*string];
+            true
         }
     }
 }

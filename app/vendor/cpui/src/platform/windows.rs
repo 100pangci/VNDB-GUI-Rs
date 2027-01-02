@@ -7,6 +7,7 @@
 // Scope: this module and its children. Every `unsafe` block has a `// SAFETY:` comment.
 #![allow(unsafe_code)] // Win32 clipboard, dialog, registry, taskbar and DWM APIs
 
+mod alpha;
 pub(crate) mod appearance;
 pub(crate) mod badge;
 mod caption;
@@ -20,20 +21,23 @@ mod rescale;
 mod screens;
 mod touchpad;
 
+pub(crate) use alpha::cover_window;
 pub(crate) use caption::set_maximize_button;
 pub(crate) use drag::drag_out;
 pub(crate) use drop::DropTarget;
 pub(crate) use file_dialog::{raise as raise_file_dialog, show as show_file_dialog};
 pub(crate) use frame::{keep_sizing_frame, request_inner_size, set_sizing_frame};
 pub(crate) use frame_clock::FrameClock;
-pub(crate) use ime::place_composition;
+pub(crate) use ime::{cancel_composition, place_composition};
 pub(crate) use rescale::follow as follow_suggested_place;
 pub(crate) use screens::{watch as watch_screens, work_area};
 pub(crate) use touchpad::Touchpad;
 #[cfg(test)]
 pub(crate) use touchpad::Tracker;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+use windows::Win32::Foundation::HGLOBAL;
+use windows::core::Owned;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
@@ -41,11 +45,15 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows_sys::Win32::UI::Input::Touch::IsTouchWindow;
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    LWA_ALPHA, MSG, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES,
-    SYSTEM_PARAMETERS_INFO_ACTION, SetLayeredWindowAttributes, SystemParametersInfoW,
-    WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    GetMessageExtraInfo, LWA_ALPHA, MA_NOACTIVATE, MSG, SPI_GETWHEELSCROLLCHARS,
+    SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_ACTION, SetLayeredWindowAttributes,
+    SystemParametersInfoW, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -73,14 +81,25 @@ thread_local! {
     static WHEEL_CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Notes whether each wheel message says Control is held, before it is handled: a precision
-/// touchpad pinches as Control with the wheel, which the key state may not report. Lets every
-/// message through.
-pub(crate) fn watch_wheel(msg: *const std::ffi::c_void) -> bool {
+/// Filters compatibility mouse messages only where winit receives the original touches.
+pub(crate) fn filter_input(msg: *const std::ffi::c_void) -> bool {
     // SAFETY: winit passes the message it is about to handle, valid during the call.
     let msg = unsafe { &*msg.cast::<MSG>() };
-    if matches!(msg.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-        WHEEL_CONTROL.set(msg.wParam & MK_CONTROL != 0);
+    match msg.message {
+        // A precision touchpad pinches as Control with the wheel, even without a Control key.
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => WHEEL_CONTROL.set(msg.wParam & MK_CONTROL != 0),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN
+        | WM_RBUTTONUP | WM_RBUTTONDBLCLK => {
+            // Windows tags promoted mouse messages with MI_WP_SIGNATURE. Bit 7 distinguishes
+            // touch from pen and the low seven bits identify the cursor.
+            // SAFETY: this thread just removed the message from its queue. IsTouchWindow
+            // accepts the message window and an optional flags output, unused here.
+            return unsafe {
+                GetMessageExtraInfo() as u32 & 0xFFFF_FF80 == 0xFF51_5780
+                    && IsTouchWindow(msg.hwnd, std::ptr::null_mut()) != 0
+            };
+        }
+        _ => {}
     }
     false
 }
@@ -99,6 +118,31 @@ pub(crate) fn show_layered(window: &winit::window::Window) {
     };
     // SAFETY: the handle is the live window's; full opacity for the whole window has no key.
     unsafe { SetLayeredWindowAttributes(handle.hwnd.get() as _, 0, 255, LWA_ALPHA) };
+}
+
+/// Keeps a press on `window` from activating it, so that the window it is a popup of keeps the
+/// keyboard.
+pub(crate) fn never_activate(window: &winit::window::Window) {
+    const SUBCLASS: usize = 0x6370_7569_706f_7075;
+    unsafe extern "system" fn subclass(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        if message == WM_MOUSEACTIVATE {
+            return MA_NOACTIVATE as LRESULT;
+        }
+        // SAFETY: passes the message on as it came.
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+    if let Some(hwnd) = hwnd(window) {
+        // SAFETY: a live window of this thread; the procedure holds no data, and the window's
+        // destruction removes it with the window.
+        unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, 0) };
+    }
 }
 
 /// Makes `parent` the owner of a window about to be created: the window stays above it, hides
@@ -126,11 +170,11 @@ const OPEN_ATTEMPTS: u32 = 5;
 const OPEN_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Runs `f` with the clipboard open; `None` if it stays busy.
-fn with_clipboard<R>(f: impl FnOnce() -> Option<R>) -> Option<R> {
+fn with_clipboard<R>(owner: HWND, f: impl FnOnce() -> Option<R>) -> Option<R> {
     for attempt in 0..OPEN_ATTEMPTS {
-        // SAFETY: opened without an owner window and, once open, closed whatever `f` returns.
+        // SAFETY: owner is null for reads or a live window for writes. Close after any result.
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
+            if OpenClipboard(owner) != 0 {
                 let result = f();
                 CloseClipboard();
                 return result;
@@ -144,7 +188,7 @@ fn with_clipboard<R>(f: impl FnOnce() -> Option<R>) -> Option<R> {
 }
 
 pub(crate) fn text() -> Option<String> {
-    with_clipboard(|| {
+    with_clipboard(std::ptr::null_mut(), || {
         // SAFETY: the clipboard is open; the valid handle is locked, read as UTF-16 up to a NUL
         // within `GlobalSize` (other programs may omit the NUL), then unlocked.
         unsafe {
@@ -166,58 +210,82 @@ pub(crate) fn text() -> Option<String> {
     })
 }
 
-pub(crate) fn set_text(text: &str) {
-    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let bytes: Vec<u8> = wide.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
-    with_clipboard(|| {
-        // SAFETY: the clipboard is open.
-        unsafe { EmptyClipboard() };
-        put(CF_UNICODETEXT, &bytes);
-        Some(())
+/// Both OLE and the clipboard take ownership of movable global memory.
+fn global_bytes(bytes: &[u8]) -> Option<Owned<HGLOBAL>> {
+    // SAFETY: the allocation belongs to the guard until ownership transfers. It is locked for
+    // the copy, within its size, and freed on any failure, including a failed lock.
+    unsafe {
+        let memory = Owned::new(HGLOBAL(GlobalAlloc(GMEM_MOVEABLE, bytes.len())));
+        if memory.is_invalid() {
+            return None;
+        }
+        let data = GlobalLock(memory.0).cast::<u8>();
+        if data.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+        GlobalUnlock(memory.0);
+        Some(memory)
+    }
+}
+
+/// Prepare all representations before opening the clipboard. A failed allocation must not
+/// erase the previous contents. Emptying the clipboard makes `owner` its owner.
+fn replace_clipboard<const N: usize>(owner: HWND, formats: [(u32, &[u8]); N]) -> bool {
+    let prepared = formats.map(|(format, bytes)| {
+        if format == 0 || bytes.is_empty() {
+            return None;
+        }
+        Some((format, global_bytes(bytes)?))
     });
+    if prepared.iter().all(Option::is_none) {
+        return false;
+    }
+    with_clipboard(owner, || {
+        // SAFETY: the clipboard is open for this window.
+        if unsafe { EmptyClipboard() } == 0 {
+            return None;
+        }
+        let mut written = false;
+        for (format, memory) in prepared.into_iter().flatten() {
+            // SAFETY: the unlocked block belongs to us until the system accepts it.
+            if !unsafe { SetClipboardData(format, memory.0) }.is_null() {
+                std::mem::forget(memory);
+                written = true;
+            }
+        }
+        Some(written)
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn set_text(window: &winit::window::Window, text: &str) -> bool {
+    let Some(owner) = hwnd(window) else {
+        return false;
+    };
+    let Some(bytes) = super::windows_text(text) else {
+        return false;
+    };
+    replace_clipboard(owner, [(CF_UNICODETEXT, &bytes)])
 }
 
 /// Copies an image: as the PNG that browsers and other programs read first, and as a bitmap with
 /// alpha, which the system turns into the other bitmap forms for programs that read only those.
-pub(crate) fn set_image(image: &ClipboardImage) {
+pub(crate) fn set_image(window: &winit::window::Window, image: &ClipboardImage) {
+    let Some(owner) = hwnd(window) else {
+        return;
+    };
     let name: Vec<u16> = "PNG".encode_utf16().chain([0]).collect();
     // SAFETY: a NUL-terminated name, copied by the call; registering a known name returns its id.
     let png = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
     let dib = crate::ui::png_rgba(image.png()).ok().map(|(w, h, rgba)| rgba_dib(w, h, &rgba));
-    with_clipboard(|| {
-        // SAFETY: the clipboard is open.
-        unsafe { EmptyClipboard() };
-        if png != 0 {
-            put(png, image.png());
-        }
-        if let Some(dib) = &dib {
-            put(CF_DIBV5, dib);
-        }
-        Some(())
-    });
-}
-
-/// Puts `bytes` on the open clipboard in `format`, in movable global memory, which the system
-/// owns once it takes it.
-fn put(format: u32, bytes: &[u8]) {
-    // SAFETY: the clipboard is open; the memory is written within its size, and freed here if the
-    // system does not take it.
-    unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-        if memory.is_null() {
-            return;
-        }
-        let data = GlobalLock(memory).cast::<u8>();
-        if data.is_null() {
-            GlobalFree(memory);
-            return;
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
-        GlobalUnlock(memory);
-        if SetClipboardData(format, memory).is_null() {
-            GlobalFree(memory);
-        }
-    }
+    replace_clipboard(
+        owner,
+        [
+            (png, image.png()),
+            (CF_DIBV5, dib.as_deref().unwrap_or_default()),
+        ],
+    );
 }
 
 /// The clipboard's image: the PNG that browsers and other programs add, else the bitmap the
@@ -230,7 +298,7 @@ pub(crate) fn image() -> Option<ClipboardImage> {
         Png(ClipboardImage),
         Pixels(u32, u32, Vec<u8>),
     }
-    let read = with_clipboard(|| {
+    let read = with_clipboard(std::ptr::null_mut(), || {
         let file = (png != 0).then(|| data(png)).flatten();
         if let Some(image) = file.and_then(ClipboardImage::from_png) {
             return Some(Read::Png(image));

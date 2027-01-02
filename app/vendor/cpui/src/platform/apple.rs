@@ -1,4 +1,4 @@
-//! Apple features winit lacks: frame pacing, clipboard, text inserted by the IME on key press, file
+//! Apple features winit lacks: frame pacing, clipboard, text the IME inserts uncomposed, file
 //! dialogs, asking before quitting and the Dock (macOS), and system text field input (iOS).
 
 // Scope: this module and its children. Every `unsafe` block has a `// SAFETY:` comment.
@@ -37,20 +37,31 @@ pub(crate) use drop::DropTarget;
 #[cfg(target_os = "macos")]
 pub(crate) use file_dialog::show as show_file_dialog;
 #[cfg(target_os = "macos")]
-pub(crate) use inserted::{capture_inserted_text, with_inserted_text};
+pub(crate) use inserted::{capture_inserted_text, discard_composition, with_inserted_text};
 #[cfg(target_os = "ios")]
 pub(crate) use text_field::{focus as focus_text_field, take_events as take_text_events};
 #[cfg(target_os = "macos")]
 pub(crate) use title_bar::{
     DoubleClick, double_click as title_bar_double_click, is_fullscreen, is_zoomed,
-    keep_window_drags, title_bar_insets,
+    keep_window_drags, schedule_zoom, title_bar_insets,
 };
 
-use std::ffi::{CStr, c_char};
+#[cfg(target_os = "macos")]
+use std::ffi::CStr;
+use std::ffi::c_char;
+#[cfg(target_os = "macos")]
+use std::sync::Once;
 
 use objc2::encode::{Encode, Encoding};
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
+#[cfg(target_os = "macos")]
+use objc2::{
+    class,
+    rc::{Allocated, Retained},
+    runtime::{AnyClass, Bool, Imp, Sel},
+    sel,
+};
 #[cfg(target_os = "macos")]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(target_os = "macos")]
@@ -223,6 +234,81 @@ pub(crate) fn add_child(parent: &Window, child: &Window) {
     }
 }
 
+/// What marks a window as a popup, which never becomes the key window.
+#[cfg(target_os = "macos")]
+const POPUP: &CStr = c"cpui.popup";
+
+/// Makes `window` a popup: it never becomes the key window, follows the pointer while another
+/// window is key, and casts no shadow of its own.
+#[cfg(target_os = "macos")]
+pub(crate) fn make_popup(window: &Window) {
+    static REPLACED: Once = Once::new();
+    /// `NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect`.
+    const MOVED_ALWAYS: usize = 0x02 | 0x80 | 0x200;
+    REPLACED.call_once(refuse_key_for_popups);
+    let Some(view) = ns_view(window) else {
+        return;
+    };
+    // SAFETY: public AppKit methods on a live view and its window, on the main thread; the window
+    // is null-checked before it is messaged. The view retains the tracking area, whose owner it is.
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        let Some(ns_window) = ns_window.as_ref() else {
+            return;
+        };
+        let mark: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: POPUP.as_ptr()];
+        let _: () = msg_send![ns_window, setIdentifier: mark];
+        let _: () = msg_send![ns_window, setHasShadow: false];
+        let rect = CGRect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        };
+        let area: Allocated<AnyObject> = msg_send![class!(NSTrackingArea), alloc];
+        let area: Retained<AnyObject> = msg_send![
+            area,
+            initWithRect: rect,
+            options: MOVED_ALWAYS,
+            owner: view,
+            userInfo: std::ptr::null::<AnyObject>()
+        ];
+        let _: () = msg_send![view, addTrackingArea: &*area];
+    }
+}
+
+/// Replaces the answer of winit's window class to whether a window can become the key window:
+/// all can but popups.
+#[cfg(target_os = "macos")]
+fn refuse_key_for_popups() {
+    extern "C-unwind" fn can_become_key(window: &AnyObject, _: Sel) -> Bool {
+        // SAFETY: public methods of a window and of strings; the identifier is null-checked.
+        let popup = unsafe {
+            let identifier: *mut AnyObject = msg_send![window, identifier];
+            rust_string(identifier).as_bytes() == POPUP.to_bytes()
+        };
+        Bool::new(!popup)
+    }
+    let Some(class) = AnyClass::get(c"WinitWindow") else {
+        return;
+    };
+    let replacement: extern "C-unwind" fn(&AnyObject, Sel) -> Bool = can_become_key;
+    for selector in [sel!(canBecomeKeyWindow), sel!(canBecomeMainWindow)] {
+        let Some(method) = class.instance_method(selector) else {
+            continue;
+        };
+        // SAFETY: the replacement has the signature of the method it replaces, `BOOL (id, SEL)`,
+        // and answers as it did for every window that is not a popup.
+        unsafe {
+            method.set_implementation(std::mem::transmute::<
+                extern "C-unwind" fn(&AnyObject, Sel) -> Bool,
+                Imp,
+            >(replacement));
+        }
+    }
+}
+
 /// Takes `window` out of its parent window, if it is a child window, so that it stays hidden when
 /// the parent is ordered in.
 #[cfg(target_os = "macos")]
@@ -244,24 +330,34 @@ pub(crate) fn remove_from_parent(window: &Window) {
     }
 }
 
+/// `NSUTF8StringEncoding`.
+const UTF8: usize = 4;
+
 /// Copies an `NSString`; null is empty.
 ///
 /// # Safety
 ///
 /// `string` is null or points to a valid `NSString`.
 pub(crate) unsafe fn rust_string(string: *mut AnyObject) -> String {
-    // SAFETY: guaranteed by the caller; `UTF8String` lives until the string is freed and is copied
-    // at once after the null check.
+    // SAFETY: same requirements as this function.
+    unsafe { try_rust_string(string) }.unwrap_or_default()
+}
+
+/// # Safety
+///
+/// `string` is null or points to a valid `NSString`.
+unsafe fn try_rust_string(string: *mut AnyObject) -> Option<String> {
+    // SAFETY: the caller supplies an NSString. Copy its UTF-8 bytes within the same
+    // autorelease pool, using their exact length so an embedded NUL keeps its suffix.
     unsafe {
-        let Some(string) = string.as_ref() else {
-            return String::new();
-        };
+        let string = string.as_ref()?;
+        let len: usize = msg_send![string, lengthOfBytesUsingEncoding: UTF8];
         let utf8: *const c_char = msg_send![string, UTF8String];
         if utf8.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(utf8).to_string_lossy().into_owned()
+            return None;
         }
+        let bytes = std::slice::from_raw_parts(utf8.cast::<u8>(), len);
+        Some(String::from_utf8_lossy(bytes).into_owned())
     }
 }
 

@@ -215,6 +215,45 @@ fn the_text_input_menu_selects_all_and_cuts() {
 }
 
 #[test]
+fn a_refused_cut_keeps_the_selection_for_a_retry() {
+    for menu in [false, true] {
+        let mut d = Driver::new();
+        let input = d.app.input;
+        d.long_press((input.x + 14.0, input.y + input.h / 2.0));
+        d.lift(true);
+        let focus = d.ctx.focus.unwrap();
+        let selected = |d: &Driver| d.ctx.carets[&focus].cursor.selection();
+        assert_eq!(selected(&d), 0..5);
+        d.ctx.write_cut = Some(|text| {
+            assert_eq!(text, "hello");
+            false
+        });
+        if menu {
+            d.tap(d.menu_button("Cut"));
+        } else {
+            d.ctx.input.keys.push(Key::Cut);
+            d.frames();
+        }
+        assert_eq!(d.app.value, TEXT);
+        assert_eq!(d.ctx.focus, Some(focus));
+        assert_eq!(selected(&d), 0..5);
+        assert!(d.clipboard.is_none());
+        assert!(!d.ctx.histories.contains_key(&focus));
+
+        // The retry must also replace a copy queued earlier in the same frame.
+        d.ctx.write_cut = Some(|text| text == "hello");
+        d.ctx.input.keys.extend([Key::Copy, Key::Cut]);
+        d.frames();
+        assert_eq!(d.app.value, " brave new world");
+        assert!(d.clipboard.is_none());
+        d.ctx.input.keys.push(Key::Undo);
+        d.frames();
+        assert_eq!(d.app.value, TEXT);
+        assert_eq!(selected(&d), 0..5);
+    }
+}
+
+#[test]
 fn a_mouse_press_leaves_touch_selection() {
     let mut d = Driver::new();
     let label = d.app.label;

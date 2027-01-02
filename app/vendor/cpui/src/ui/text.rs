@@ -3,9 +3,8 @@ use std::fmt::Display;
 use accesskit::Role;
 use cpui_render::{Color, Font, FontKind, FontWeight};
 
-use super::{Element, Kind, Response, TextSpec, Ui, Widget};
+use super::{Element, Fit, Kind, Response, TextSpec, Ui, Widget};
 use crate::id::Id;
-use crate::input::CursorIcon;
 use crate::style::{Align, Length, Sizing};
 
 /// The font settings a container gives the text inside, which a text sets over.
@@ -83,8 +82,11 @@ impl<'a> Ui<'a> {
             text,
             font,
             color: self.text_color.unwrap_or(theme.foreground),
-            wrap: !self.single_line,
-            line_clamp: None,
+            fit: if self.single_line {
+                Fit::Cut
+            } else {
+                Fit::Wrap(None)
+            },
             shrink: true,
             line_height: None,
             align: Align::Start,
@@ -490,7 +492,8 @@ impl Element<'_, '_, Text> {
         self.with(|t| t.selectable = true)
     }
 
-    /// One line, shortened with an ellipsis when it does not fit.
+    /// Shows one line with an ellipsis at the end when the text does not fit.
+    /// To keep both ends, use [`truncate_middle`](Self::truncate_middle).
     ///
     /// # Examples
     ///
@@ -502,7 +505,23 @@ impl Element<'_, '_, Text> {
     /// # });
     /// ```
     pub fn truncate(self) -> Self {
-        self.with(|t| t.spec.wrap = false)
+        self.with(|t| t.spec.fit = Fit::Cut)
+    }
+
+    /// Keeps both ends on one line, replacing the middle with an ellipsis when needed.
+    ///
+    /// Keeps whole graphemes and the original paragraph direction. A selection across the
+    /// ellipsis copies the omitted text too. Screen readers get the entire label.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.text("report-2026-final.csv").w(100).truncate_middle().selectable();
+    /// # });
+    /// ```
+    pub fn truncate_middle(self) -> Self {
+        self.with(|t| t.spec.fit = Fit::Middle)
     }
 
     /// Wraps to at most `lines` lines, the last ending with an ellipsis when the text goes on. The
@@ -521,7 +540,7 @@ impl Element<'_, '_, Text> {
     /// # });
     /// ```
     pub fn line_clamp(self, lines: u32) -> Self {
-        self.with(|t| (t.spec.wrap, t.spec.line_clamp) = (true, Some(lines.max(1))))
+        self.with(|t| t.spec.fit = Fit::Wrap(Some(lines.max(1))))
     }
 
     /// The width; a plain length is a fixed width.
@@ -567,15 +586,7 @@ impl Widget for Text {
         let response = ui.respond(self.id);
         let node = ui.text_node(self.spec);
         if self.selectable {
-            let ctx = &mut *ui.ctx;
-            ctx.widgets.push((self.id, node));
-            ctx.selectables.push((self.id, node));
-            if ctx.secondary == Some(self.id) {
-                ctx.text_menu = Some(super::TextMenu::label(self.id, ctx.theme));
-            }
-            if ctx.hot == Some(self.id) || ctx.active == Some(self.id) {
-                ctx.cursor = CursorIcon::Text;
-            }
+            ui.ctx.register_selectable(self.id, node);
         }
         let role = if self.heading {
             Role::Heading

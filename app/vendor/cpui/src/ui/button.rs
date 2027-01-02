@@ -2,12 +2,18 @@
 
 use std::fmt::Display;
 use std::ops::Range;
+use std::time::Duration;
 
-use super::{Element, IconSource, Kind, Response, Size, Ui, Widget};
+use super::{Element, IconName, IconSource, Kind, Response, Size, Ui, Widget};
+use crate::CursorIcon;
 use crate::action::{Action, ActionKey};
 use crate::element::Content;
+use crate::id::Id;
 use crate::input::{KeySet, Shortcut};
-use crate::style::{Sizing, Style};
+use crate::style::{Length, Sizing, Style};
+
+const REPEAT_AFTER: Duration = Duration::from_millis(400);
+const REPEAT_EVERY: Duration = Duration::from_millis(80);
 
 /// The look of a button.
 ///
@@ -62,7 +68,10 @@ pub struct Button {
     size: Size,
     icon: Option<IconSource>,
     icon_end: Option<IconSource>,
+    icon_size: Option<f32>,
+    icon_gap: Option<f32>,
     icon_only: bool,
+    repeat_on_hold: bool,
     loading: bool,
     focusable_when_disabled: bool,
     /// The action triggered on click and its first key.
@@ -97,7 +106,10 @@ impl<'a> Ui<'a> {
             size: Size::Medium,
             icon: None,
             icon_end: None,
+            icon_size: None,
+            icon_gap: None,
             icon_only: false,
+            repeat_on_hold: false,
             loading: false,
             focusable_when_disabled: false,
             action: None,
@@ -278,7 +290,38 @@ impl Element<'_, '_, Button> {
         self.with(|b| b.icon_end = Some(icon.into()))
     }
 
-    /// Shows only the icon; the text stays the accessible name. Without an icon the text shows.
+    /// Sets the size in logical pixels of both icons and the loading spinner.
+    /// The icon fits within the button height. The height and padding stay the same.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::IconName;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.button("Copy").icon(IconName::Copy).icon_size(14);
+    /// # });
+    /// ```
+    pub fn icon_size(self, size: impl Length) -> Self {
+        self.with(|b| b.icon_size = super::icon::length(size))
+    }
+
+    /// Sets the gap in logical pixels between the text and each icon.
+    /// An icon-only button has no gap.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::IconName;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.button("Next").icon_end(IconName::ChevronRight).icon_gap(4);
+    /// # });
+    /// ```
+    pub fn icon_gap(self, gap: impl Length) -> Self {
+        self.with(|b| b.icon_gap = super::icon::length(gap))
+    }
+
+    /// Shows only the icon, preferring the leading one if both are set. The text stays the
+    /// accessible name. Without an icon the text shows.
     ///
     /// Add a [`tooltip`](Element::tooltip): debug builds check for one.
     ///
@@ -292,6 +335,25 @@ impl Element<'_, '_, Button> {
     /// ```
     pub fn icon_only(self) -> Self {
         self.with(|b| b.icon_only = true)
+    }
+
+    /// Clicks on mouse press, then every 80 ms after a 400 ms delay while held over the button.
+    /// Moving off pauses repetition. Losing focus, loading or disabling cancels the hold.
+    /// Touch still clicks on release so a scroll can start here.
+    /// Keyboard and assistive technology clicks are unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut zoom = 100;
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.button("Zoom in").repeat_on_hold().clicked() {
+    ///     zoom += 10;
+    /// }
+    /// # });
+    /// ```
+    pub fn repeat_on_hold(self) -> Self {
+        self.with(|b| b.repeat_on_hold = true)
     }
 
     /// While `loading`, shows a spinner in place of the icon and ignores clicks.
@@ -373,6 +435,16 @@ impl Widget for Button {
         } else {
             ui.take_focus(id, KeySet::ACTIVATE)
         };
+        if ui.ctx.active == Some(id) {
+            if self.repeat_on_hold && focused && response.pressed {
+                ui.repeat_button(&mut response);
+            } else if ui.ctx.repeat_at.take().is_some() {
+                // Losing focus, disabling or removing repeat cancels this press for good.
+                ui.ctx.released = ui.ctx.active.take();
+                response.released = response.pressed;
+                response.pressed = false;
+            }
+        }
         if !disabled && ui.activated(focused) {
             response.activate();
         }
@@ -456,8 +528,14 @@ impl Widget for Button {
         }
         style = style.dimmed(&t, disabled && !self.loading);
         style = style.focus_ring(&t, ring);
-        let icon_size = size + 2.0;
-        let icon = if self.loading { None } else { self.icon };
+        let icon_size = self
+            .icon_size
+            .map_or_else(|| super::icon::default_size(size), |s| s.min(height));
+        let (icon, icon_end) = if self.icon_only {
+            (self.icon.or(self.icon_end), None)
+        } else {
+            (self.icon, self.icon_end)
+        };
         let has_icon = self.loading || icon.is_some();
         let icon_only = self.icon_only && has_icon;
         debug_assert!(
@@ -466,8 +544,8 @@ impl Widget for Button {
         );
         if icon_only {
             style = style.w(height).p(0);
-        } else if has_icon || self.icon_end.is_some() {
-            style = style.gap(t.spacing * 0.75);
+        } else if has_icon || icon_end.is_some() {
+            style = style.gap(self.icon_gap.unwrap_or(t.spacing * 0.75));
         }
         let node = ui.open(style, Content::Box);
         ui.interactive(id, node);
@@ -482,7 +560,7 @@ impl Widget for Button {
         }
         if !icon_only {
             ui.text_leaf_range(self.text.clone(), size, text, false);
-            if let Some(icon) = self.icon_end {
+            if let Some(icon) = icon_end {
                 ui.icon_slot(&icon, icon_size, text);
             }
         }
@@ -492,5 +570,52 @@ impl Widget for Button {
         access.focus_only = focus_only;
         access.shortcut = self.action.and_then(|(_, key)| key);
         response
+    }
+}
+
+impl Ui<'_> {
+    fn repeat_button(&mut self, button: &mut Response) {
+        let ctx = &mut *self.ctx;
+        let now = ctx.now();
+        if button.press_started {
+            // Only a mouse press starts a repeat. Touch and same-frame clicks use release.
+            button.activate();
+            ctx.repeat_at = Some(now + REPEAT_AFTER);
+        }
+        if let Some(mut at) = ctx.repeat_at.filter(|_| button.hovered) {
+            if now >= at {
+                button.activate();
+                // Timer frames have no input to cause a second pass. Never replay missed steps.
+                ctx.settle = true;
+                at += REPEAT_EVERY;
+                if at <= now {
+                    at = now + REPEAT_EVERY;
+                }
+                ctx.repeat_at = Some(at);
+            }
+            ctx.wake_at(at);
+        }
+    }
+
+    /// A small × inside a field or chip, which takes clicks of its own and is read as "Clear",
+    /// with `of` saying what. Returns whether it was clicked.
+    pub(super) fn clear_button(&mut self, id: Id, size: f32, of: Range<u32>) -> bool {
+        let response = self.respond(id);
+        let (t, disabled) = (self.ctx.theme, self.disabled);
+        let color = match response.hovered {
+            true => t.foreground,
+            false => t.muted_foreground,
+        };
+        let node = self.icon_leaf(IconName::Close, size, color);
+        if !disabled {
+            self.ctx.widgets.push((id, node));
+            if response.hovered {
+                self.ctx.cursor = CursorIcon::Pointer;
+            }
+        }
+        let label = self.push_text(self.ctx.locale().clear);
+        let access = self.describe(id, node, accesskit::Role::Button);
+        (access.label, access.description, access.disabled) = (label, of, disabled);
+        response.clicked
     }
 }

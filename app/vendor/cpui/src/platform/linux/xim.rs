@@ -12,6 +12,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cpui_render::Rect;
+use winit::event::{ElementState, KeyEvent};
+use winit::keyboard::ModifiersState;
 use winit::window::Window as WinitWindow;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -30,20 +32,33 @@ use crate::platform::TextEvent;
 
 type XimClient = X11rbClient<RustConnection>;
 
-/// How long the input method has to answer a key press before the key goes to the application.
-const KEY_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long to wait for the input method to open and create its first context.
 const OPEN_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How long to wait for the input method's reply to creating another context.
 const IC_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long to wait for the raw key event matching a winit key event.
 const RAW_KEY_TIMEOUT: Duration = Duration::from_millis(50);
+/// How long a forwarded key press waits to come back. The input method says nothing about a key
+/// it consumed, and one that is starting or under load answers late.
+const PENDING_KEY_TTL: Duration = Duration::from_secs(5);
+/// How long a forwarded key press goes unanswered, with nothing else heard, before the input
+/// method is asked for a reply it owes.
+const PROBE_AFTER: Duration = Duration::from_secs(1);
+/// How long it has for that reply before it counts as hung.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long an answer to a forwarded key press is expected at any moment.
+const PROMPT_REPLY: Duration = Duration::from_millis(200);
+/// How often the event loop checks for such an answer.
+const FAST_POLL: Duration = Duration::from_millis(2);
 /// How often a failed connection to an input method is tried again.
 const RETRY: Duration = Duration::from_secs(5);
 /// How often the event loop checks the input method while a text field is focused, so that
 /// commits and preedit changes that arrive without a window event (such as picking a candidate
 /// with the pointer) are shown.
-pub(crate) const POLL: Duration = Duration::from_millis(50);
+const POLL: Duration = Duration::from_millis(50);
+/// The same once nothing happened for [`IDLE_AFTER`], to wake an idle application less.
+const IDLE_POLL: Duration = Duration::from_millis(250);
+const IDLE_AFTER: Duration = Duration::from_secs(10);
 
 /// The XIM connection, made on the first focused text field and dropped when it fails.
 static XIM: OnceLock<Mutex<State>> = OnceLock::new();
@@ -121,9 +136,10 @@ pub(crate) fn focus(window: &WinitWindow, focused: bool) {
     }
 }
 
-/// Forwards a key event of an X11 window to the input method; returns whether it consumed the
-/// key, in which case the application must not handle it.
-pub(crate) fn key(window: &WinitWindow, pressed: bool) -> bool {
+/// Forwards a key event of an X11 window, with `modifiers` held, to the input method. Returns
+/// whether the input method has the key press now, in which case the application must not handle
+/// it: one the input method leaves alone comes back from [`take_text`].
+pub(crate) fn key(window: &WinitWindow, event: &KeyEvent, modifiers: ModifiersState) -> bool {
     let Some(id) = super::x11_id(window) else {
         return false;
     };
@@ -131,8 +147,8 @@ pub(crate) fn key(window: &WinitWindow, pressed: bool) -> bool {
     let Some(xim) = state.xim.as_mut() else {
         return false;
     };
-    match xim.key(id, pressed) {
-        Ok(consumed) => consumed,
+    match xim.key(id, event, modifiers) {
+        Ok(forwarded) => forwarded,
         Err(()) => {
             state.xim = None;
             state.retry_at = Some(Instant::now() + RETRY);
@@ -156,15 +172,23 @@ pub(crate) fn close(window: &WinitWindow) {
     }
 }
 
-/// Whether a text field wants the input method on some window.
-pub(crate) fn active() -> bool {
-    lock()
-        .xim
-        .as_ref()
-        .is_some_and(|xim| xim.windows.values().any(|window| window.enabled && window.focused))
+/// How often to check the input method: `None` without a focused text field or a key press that
+/// may still come back.
+pub(crate) fn polling() -> Option<Duration> {
+    let state = lock();
+    let xim = state.xim.as_ref()?;
+    let now = Instant::now();
+    if xim.handler.expects_reply(now) {
+        return Some(FAST_POLL);
+    }
+    let active = !xim.handler.pending_keys.is_empty()
+        || xim.windows.values().any(|window| window.enabled && window.focused);
+    let idle = now.saturating_duration_since(xim.last_activity) >= IDLE_AFTER
+        && xim.handler.preedit.values().all(|preedit| preedit.text.is_empty());
+    active.then_some(if idle { IDLE_POLL } else { POLL })
 }
 
-/// Handles the input method's pending messages and returns whether any text changed.
+/// Handles the input method's pending messages and returns whether any text or key arrived.
 pub(crate) fn poll() -> bool {
     let mut state = lock();
     let Some(xim) = state.xim.as_mut() else {
@@ -178,7 +202,7 @@ pub(crate) fn poll() -> bool {
     !xim.handler.events.is_empty()
 }
 
-/// Takes the text the input method produced for `window`.
+/// Takes the text the input method produced for `window` and the keys it left alone, in order.
 pub(crate) fn take_text(window: Option<&WinitWindow>) -> Vec<TextEvent> {
     let Some(id) = window.and_then(super::x11_id) else {
         return Vec::new();
@@ -259,9 +283,15 @@ struct Xim {
     windows: HashMap<Window, WindowState>,
     /// The window whose input context has the input focus.
     active: Option<Window>,
-    /// Synchronous key events waiting for their `SyncReply`.
-    pending_sync: u64,
     protocol: Atom,
+    /// When a key was last pressed, the input focus gained or a message received.
+    last_activity: Instant,
+    /// When the input method was last heard from.
+    heard: Instant,
+    /// When it was last asked for a reply.
+    probed: Option<Instant>,
+    /// It did not reply: keys stay with the application until it is heard again.
+    hung: bool,
 }
 
 #[derive(Default)]
@@ -290,8 +320,11 @@ impl Xim {
             handler: Handler::new(window),
             windows: HashMap::from([(window, WindowState::default())]),
             active: None,
-            pending_sync: 0,
             protocol,
+            last_activity: Instant::now(),
+            heard: Instant::now(),
+            probed: None,
+            hung: false,
         };
         let deadline = Instant::now() + OPEN_TIMEOUT;
         let ready = xim.pump_until(deadline, |xim| xim.handler.ics.contains_key(&window)).ok()?;
@@ -354,6 +387,9 @@ impl Xim {
         state.focused = focused;
         if !focused {
             state.keys.clear();
+            if let Some(ic) = self.handler.ics.get(&window) {
+                self.handler.pending_keys.remove(ic);
+            }
         }
         self.apply_focus()
     }
@@ -380,6 +416,7 @@ impl Xim {
             let _ = self.select_keys(old, false);
         }
         if let Some(new) = desired {
+            self.last_activity = Instant::now();
             if let Some(&ic) = self.handler.ics.get(&new) {
                 self.client.set_focus(im, ic).map_err(|_| ())?;
                 if let Some(spot) = self.windows.get(&new).and_then(|state| state.spot) {
@@ -420,49 +457,52 @@ impl Xim {
         Ok(())
     }
 
-    fn key(&mut self, window: Window, pressed: bool) -> Result<bool, ()> {
+    fn key(
+        &mut self,
+        window: Window,
+        event: &KeyEvent,
+        modifiers: ModifiersState,
+    ) -> Result<bool, ()> {
         if self.active != Some(window) {
             return Ok(false);
         }
         let Some(&ic) = self.handler.ics.get(&window) else {
             return Ok(false);
         };
+        let pressed = event.state == ElementState::Pressed;
         let want = if pressed {
             KEY_PRESS_EVENT
         } else {
             KEY_RELEASE_EVENT
         };
+        // Taken even when not forwarded, to stay in step with winit's key events.
         let Some(raw) = self.raw_key(window, want)? else {
             return Ok(false);
         };
-        if !pressed {
-            self.client
-                .forward_event(self.handler.im_id, ic, ForwardEventFlag::empty(), &raw)
-                .map_err(|_| ())?;
-            return Ok(false);
+        if self.hung {
+            // Behind the keys given back, while those are still to be read.
+            let behind = pressed && self.handler.events.iter().any(|&(at, _)| at == window);
+            if behind {
+                let returned = TextEvent::Returned(event.clone(), modifiers);
+                self.handler.push(ic, returned);
+            }
+            return Ok(behind);
         }
-        self.handler.expected = Some((raw.detail, raw.response_type));
-        self.handler.forwarded = false;
-        self.pending_sync = self.pending_sync.saturating_add(1);
+        // Not synchronous: an input method may never send the reply that would end the wait.
         self.client
-            .forward_event(self.handler.im_id, ic, ForwardEventFlag::SYNCHRONOUS, &raw)
+            .forward_event(self.handler.im_id, ic, ForwardEventFlag::empty(), &raw)
             .map_err(|_| ())?;
-        let deadline = Instant::now() + KEY_TIMEOUT;
-        let result = loop {
-            self.pump()?;
-            if self.pending_sync == 0 {
-                // The server may forward an unconsumed event just after the reply.
-                self.pump()?;
-                break Ok(!self.handler.forwarded);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                break Err(());
-            }
-            std::thread::sleep((deadline - now).min(Duration::from_millis(1)));
-        };
-        self.handler.expected = None;
-        result
+        if pressed {
+            self.last_activity = Instant::now();
+            self.handler.pending_keys.entry(ic).or_default().push_back(PendingKey {
+                detail: raw.detail,
+                time: raw.time,
+                sent_at: self.last_activity,
+                event: event.clone(),
+                modifiers,
+            });
+        }
+        Ok(pressed)
     }
 
     /// The raw X key event matching the next winit key event of `window`.
@@ -496,6 +536,7 @@ impl Xim {
             self.handler.windows_by_ic.remove(&ic);
             self.handler.spots.remove(&ic);
             self.handler.preedit.remove(&ic);
+            self.handler.pending_keys.remove(&ic);
             let _ = self.client.destroy_ic(self.handler.im_id, ic);
         }
         if state.selected {
@@ -526,10 +567,50 @@ impl Xim {
         loop {
             let event = match self.client.conn().poll_for_event() {
                 Ok(Some(event)) => event,
-                Ok(None) => return Ok(()),
+                Ok(None) => {
+                    let now = Instant::now();
+                    self.handler.expire_pending_keys(now);
+                    return self.check_alive(now);
+                }
                 Err(_) => return Err(()),
             };
             self.handle_event(event)?;
+        }
+    }
+
+    /// Gives the application back the keys of an input method that stopped answering. One that
+    /// consumed a key may well say nothing, so it is first asked for a reply it owes.
+    fn check_alive(&mut self, now: Instant) -> Result<(), ()> {
+        let Some(since) = self.handler.unheard_since(self.heard) else {
+            return Ok(());
+        };
+        if now.saturating_duration_since(since) < PROBE_AFTER {
+            return Ok(());
+        }
+        match self.probed.filter(|&at| at >= since) {
+            None => {
+                self.probed = Some(now);
+                self.client
+                    .get_im_values(self.handler.im_id, &[AttributeName::QueryInputStyle])
+                    .map_err(|_| ())?;
+            }
+            Some(at) if now.saturating_duration_since(at) >= PROBE_TIMEOUT => {
+                self.hung = true;
+                self.handler.return_keys(self.heard);
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Notes a message of the input method. One that was hung starts its compositions over.
+    fn hear(&mut self) {
+        self.heard = Instant::now();
+        self.last_activity = self.heard;
+        if std::mem::take(&mut self.hung) {
+            for &ic in self.handler.ics.values() {
+                let _ = self.client.reset_ic(self.handler.im_id, ic);
+            }
         }
     }
 
@@ -583,6 +664,7 @@ impl Xim {
         if message.type_ != self.protocol {
             return Ok(false);
         }
+        self.hear();
         let (data, property) = match message.format {
             8 => (message.data.as_data8().to_vec(), None),
             32 => {
@@ -609,7 +691,6 @@ impl Xim {
         };
         match request {
             Request::SyncReply { .. } => {
-                self.pending_sync = self.pending_sync.saturating_sub(1);
                 self.delete_protocol_property(property);
                 Ok(true)
             }
@@ -733,6 +814,22 @@ struct Preedit {
     caret: usize,
 }
 
+/// A key press the input method has and may send back.
+struct PendingKey {
+    detail: u8,
+    time: u32,
+    sent_at: Instant,
+    event: KeyEvent,
+    /// The modifiers held as it was pressed.
+    modifiers: ModifiersState,
+}
+
+impl PendingKey {
+    fn is_recent(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.sent_at) < PROMPT_REPLY
+    }
+}
+
 #[derive(Default)]
 struct Handler {
     im_id: u16,
@@ -748,11 +845,9 @@ struct Handler {
     spots: HashMap<u16, (i16, i16)>,
     /// The composition in progress of each input context.
     preedit: HashMap<u16, Preedit>,
-    /// The key event being forwarded while waiting for its reply.
-    expected: Option<(u8, u8)>,
-    /// Whether the server returned that key event as unconsumed.
-    forwarded: bool,
-    /// Text changes, with the window they belong to.
+    /// The key presses forwarded to each input context that may still come back, oldest first.
+    pending_keys: HashMap<u16, VecDeque<PendingKey>>,
+    /// Text changes and returned keys, with the window they belong to.
     events: Vec<(Window, TextEvent)>,
     disconnected: bool,
 }
@@ -788,6 +883,58 @@ impl Handler {
         if let Some(&window) = self.windows_by_ic.get(&ic) {
             self.events.push((window, event));
         }
+    }
+
+    /// Whether a key press forwarded just now may still come back.
+    fn expects_reply(&self, now: Instant) -> bool {
+        self.pending_keys
+            .values()
+            .any(|keys| keys.back().is_some_and(|key| key.is_recent(now)))
+    }
+
+    fn expire_pending_keys(&mut self, now: Instant) {
+        self.pending_keys.retain(|_, keys| {
+            while (keys.front())
+                .is_some_and(|key| now.saturating_duration_since(key.sent_at) >= PENDING_KEY_TTL)
+            {
+                keys.pop_front();
+            }
+            !keys.is_empty()
+        });
+    }
+
+    /// When the oldest key press forwarded since `heard` was sent.
+    fn unheard_since(&self, heard: Instant) -> Option<Instant> {
+        self.pending_keys
+            .values()
+            .flatten()
+            .map(|key| key.sent_at)
+            .filter(|&at| at > heard)
+            .min()
+    }
+
+    /// Queues the key presses forwarded since `heard` as not used, ends the compositions they
+    /// would have gone into and forgets the rest.
+    fn return_keys(&mut self, heard: Instant) {
+        for ic in self.ics.values().copied().collect::<Vec<_>>() {
+            self.clear_preedit(ic);
+        }
+        for (ic, keys) in std::mem::take(&mut self.pending_keys) {
+            for key in keys.into_iter().filter(|key| key.sent_at > heard) {
+                self.push(ic, TextEvent::Returned(key.event, key.modifiers));
+            }
+        }
+    }
+
+    /// Takes the pending press of key `detail` at `time`. With another time only a recent press
+    /// matches: an older one was consumed and is not the key the input method made up.
+    fn take_pending_key(&mut self, ic: u16, detail: u8, time: u32) -> Option<PendingKey> {
+        let now = Instant::now();
+        let keys = self.pending_keys.get_mut(&ic)?;
+        let exact = keys.iter().position(|key| key.detail == detail && key.time == time);
+        let recent = || keys.iter().position(|key| key.detail == detail && key.is_recent(now));
+        let index = exact.or_else(recent)?;
+        keys.remove(index)
     }
 
     fn clear_preedit(&mut self, ic: u16) {
@@ -873,12 +1020,18 @@ impl ClientHandler<XimClient> for Handler {
         &mut self,
         _client: &mut XimClient,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         _flag: ForwardEventFlag,
         xev: KeyPressEvent,
     ) -> Result<(), ClientError> {
-        if self.expected == Some((xev.detail, xev.response_type)) {
-            self.forwarded = true;
+        // The top bit marks an event another client sent.
+        if xev.response_type & 0x7f == KEY_PRESS_EVENT
+            && let Some(key) = self.take_pending_key(input_context_id, xev.detail, xev.time)
+        {
+            self.push(
+                input_context_id,
+                TextEvent::Returned(key.event, key.modifiers),
+            );
         }
         Ok(())
     }
@@ -986,10 +1139,10 @@ enum Charset {
 /// Decodes an X11 `COMPOUND_TEXT` byte sequence into UTF-8 without panicking.
 ///
 /// Supports unescaped UTF-8/ASCII/Latin-1, `ESC % G` UTF-8 segments, `ESC % /` extended segments,
-/// ISO-8859 GR designations, and multi-byte 94×94 sets (`ESC $ ( A` GB2312, `ESC $ ( B` JIS X 0208,
-/// `ESC $ ( C` KS X 1001), including mixed-charset strings produced by Xlib's
-/// `Xutf8TextListToTextProperty`. Returns `None` on malformed or unsupported sequences so callers
-/// can keep the editing session alive.
+/// ISO-8859 and katakana GR designations, and multi-byte 94×94 sets (`ESC $ ( A` GB2312,
+/// `ESC $ ( B` JIS X 0208, `ESC $ ( C` KS X 1001), including mixed-charset strings produced by
+/// Xlib's `Xutf8TextListToTextProperty`. Returns `None` on malformed or unsupported sequences so
+/// callers can keep the editing session alive.
 fn decode_compound_text(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());
@@ -1032,7 +1185,14 @@ fn decode_compound_text(bytes: &[u8]) -> Option<String> {
                 if label.eq_ignore_ascii_case(b"utf8") || label.eq_ignore_ascii_case(b"utf-8") {
                     out.push_str(&String::from_utf8_lossy(payload));
                 } else {
-                    let enc = encoding_rs::Encoding::for_label(label)?;
+                    // X has names of its own for these.
+                    let enc = if label.eq_ignore_ascii_case(b"big5-0")
+                        || label.eq_ignore_ascii_case(b"big5hkscs-0")
+                    {
+                        encoding_rs::BIG5
+                    } else {
+                        encoding_rs::Encoding::for_label(label)?
+                    };
                     out.push_str(&enc.decode_without_bom_handling(payload).0);
                 }
                 i = end;
@@ -1077,6 +1237,8 @@ fn decode_compound_text(bytes: &[u8]) -> Option<String> {
                         b'F' => Charset::Iso8859(encoding_rs::ISO_8859_7),
                         b'G' => Charset::Iso8859(encoding_rs::ISO_8859_6),
                         b'H' => Charset::Iso8859(encoding_rs::ISO_8859_8),
+                        // Halfwidth katakana, single bytes in Shift_JIS too.
+                        b'I' => Charset::Iso8859(encoding_rs::SHIFT_JIS),
                         b'L' => Charset::Iso8859(encoding_rs::ISO_8859_5),
                         b'M' => Charset::Iso8859(encoding_rs::WINDOWS_1254),
                         b'V' => Charset::Iso8859(encoding_rs::ISO_8859_10),

@@ -220,7 +220,7 @@ impl Face {
         }
         ui.focus_item(id, node, self.tab_stop);
         if let Some(icon) = self.icon {
-            ui.icon_slot(&icon, font + 2.0, color);
+            ui.icon_slot(&icon, super::icon::default_size(font), color);
         }
         if !icon_only {
             ui.text_leaf_range(self.text.clone(), font, color, false);

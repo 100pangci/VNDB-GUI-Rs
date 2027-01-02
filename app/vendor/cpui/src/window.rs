@@ -512,8 +512,8 @@ impl Ui<'_> {
     /// Shows the window's system menu after the frame, with its top left corner at (`x`, `y`) in
     /// the window, in logical pixels: restore, move, size, minimize, maximize and close, as the
     /// title bar's menu on Windows. A right click on the empty space of a
-    /// [title bar](crate::Container::drag_window) and Alt + Space show it already; call it for an
-    /// app icon in a title bar of the app's own. Ignored elsewhere than on Windows.
+    /// [title bar](crate::Container::drag_window) already requests it on Windows and Wayland.
+    /// Windows also handles Alt + Space. Other platforms ignore the request.
     ///
     /// # Examples
     ///

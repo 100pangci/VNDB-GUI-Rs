@@ -1,6 +1,7 @@
 //! One window of the app: interface state, the system window and renderer, and event and output
 //! syncing. See `runner` for multiple windows.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -11,9 +12,11 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase,
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::window::{
-    Fullscreen, ResizeDirection, Theme as WinitTheme, Window as WinitWindow, WindowLevel,
+    Fullscreen, ResizeDirection, Theme as WinitTheme, Window as WinitWindow, WindowButtons,
+    WindowLevel,
 };
 
+use super::popup::Popups;
 use super::runner::Event;
 use super::touch::Touch;
 use super::{App, Appearance, Options, TextScale, Waker};
@@ -24,8 +27,9 @@ use crate::drag_out::{DragEnd, DragOut};
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeyCode, Shortcut};
 use crate::locale::Locale;
-use crate::platform::{self, Instant, MOBILE, Native, screens};
+use crate::platform::{self, Instant, MOBILE, Native, TextEvent, screens};
 use crate::theme::Theme;
+use crate::ui::window_buttons::{Control, Controls};
 use crate::window::{Attention, Window};
 use crate::wrap;
 
@@ -34,11 +38,20 @@ use crate::wrap;
 const RESIZES_BY_EDGES: bool =
     !MOBILE && cfg!(not(any(target_os = "macos", target_arch = "wasm32")));
 
+/// Whether windows here may be X11 ones: on Linux and other Unix desktops.
+const X11: bool = cfg!(all(
+    unix,
+    not(any(target_vendor = "apple", target_os = "android"))
+));
+
 /// Logical pixels along the edges of a window without decorations where a press resizes it.
 const EDGE: f32 = 5.0;
 
 /// Logical pixels along an edge, from a corner, where a press resizes by that corner.
 const CORNER: f32 = 14.0;
+
+/// How often to ask whether an animated X11 window in the back is minimized.
+const MINIMIZED_POLL: Duration = Duration::from_millis(250);
 
 /// Android: interval for re-reading the insets.
 #[cfg(target_os = "android")]
@@ -48,7 +61,7 @@ const INSETS_POLL: Duration = Duration::from_millis(250);
 #[cfg(target_os = "android")]
 const INSETS_SETTLE: Duration = Duration::from_secs(1);
 
-fn winit_cursor(cursor: CursorIcon) -> winit::window::CursorIcon {
+pub(super) fn winit_cursor(cursor: CursorIcon) -> winit::window::CursorIcon {
     use winit::window::CursorIcon as W;
     match cursor {
         CursorIcon::Default => W::Default,
@@ -117,7 +130,7 @@ fn edge_at(at: (f32, f32), size: (f32, f32)) -> Option<ResizeDirection> {
     })
 }
 
-fn window_level(always_on_top: bool) -> WindowLevel {
+pub(super) fn window_level(always_on_top: bool) -> WindowLevel {
     if always_on_top {
         WindowLevel::AlwaysOnTop
     } else {
@@ -162,6 +175,8 @@ pub(super) struct View {
     /// Keeps the window the parent of its open file dialog; dropped before the window, declared
     /// before it.
     dialog_parent: platform::DialogParent,
+    /// Declared before the surface, so that popup windows go before the window they are of.
+    pub(super) popups: Popups,
     pub(super) surface: Option<Surface>,
     /// Cursor the interface last asked for, sent to the window unless an [`Self::edge`] shows
     /// its own.
@@ -181,6 +196,8 @@ pub(super) struct View {
     /// Appearance last sent to the window.
     pub(super) appearance: Appearance,
     pub(super) modifiers: ModifiersState,
+    #[cfg(target_os = "android")]
+    modifier_sides: [ModifiersState; 2],
     /// Shown on the screen: after the first frame, and again after each frame that ends being
     /// hidden.
     pub(super) shown: bool,
@@ -202,11 +219,22 @@ pub(super) struct View {
     pub(super) parent: Option<(Window, Weak<WinitWindow>)>,
     /// The bounds of the screen the window was last on, in physical pixels.
     screen: Option<Rect>,
-    /// Continuous drawing requested.
-    pub(super) animating: bool,
-    pub(super) wake: Option<Instant>,
-    /// When the last frame started, from which the animation timer counts.
-    pub(super) last_frame: Instant,
+    /// The next refresh has work, including a pointer move waiting for a single frame.
+    ticking: bool,
+    /// Buttons for which Input reports presses only, and the popup that took each press,
+    /// if any. Primary and middle presses already have their own lifecycle in Input.
+    pub(super) other_buttons: Vec<(MouseButton, Option<usize>)>,
+    /// Something besides the animation clock has asked for a frame, so `ui` runs in the next
+    /// one; see [`Context::ticked`].
+    pub(super) changed: Cell<bool>,
+    wake: Option<Instant>,
+    /// What the animation timer counts from: when the last frame started, or when it was due if
+    /// the timer asked for it.
+    last_frame: Instant,
+    /// Next refresh on platforms without a native clock. Shared by moves and animations.
+    due: Option<Instant>,
+    /// When a spinner next turns, apart from the other timed redraws.
+    turn: Option<Instant>,
     /// IME state last sent to the window.
     pub(super) ime: Option<bool>,
     /// Candidate window area last sent, with the scale it was sent at: Windows and X11 turn it into
@@ -214,17 +242,19 @@ pub(super) struct View {
     /// window gains focus or the IME starts, as the input method may have moved it.
     pub(super) ime_area: Option<(Rect, f64)>,
     /// IME target of the previous frame.
-    pub(super) ime_target: Option<Id>,
+    pub(super) ime_target: Option<(Id, accesskit::Role)>,
     /// Whether the platform handled the IME on the previous frame (iOS, Android, and CPUI's XIM
     /// client on X11); false means winit does.
     ime_handled: bool,
     pub(super) touch: Touch,
-    /// A finger just lifted: clear the pointer after this frame, as touch has no hover.
-    pub(super) lifted: bool,
     /// When a trackpad gesture last ended, where the platform tells.
     wheel_ended: Option<Instant>,
     /// Whether the window is minimized. Keep the layout and scroll positions until it returns.
     minimized: bool,
+    /// Maximize the window once it leaves full screen, where it cannot be both.
+    remaximize: bool,
+    /// Whether an animated X11 window in the back was minimized, and when that was asked.
+    minimized_read: Option<(Instant, bool)>,
     /// The scale changed and no frame was drawn since.
     rescaled: bool,
     /// Android: last IME state change and last inset read.
@@ -261,28 +291,22 @@ impl Asked {
         Some(wanted)
     }
 
-    /// Focus ends a request.
-    fn focus(&mut self, focused: bool) {
+    /// Focus ends a request. Returns whether it ended one.
+    fn focus(&mut self, focused: bool) -> bool {
         self.focused = focused;
-        if focused {
-            self.on = None;
-        }
+        focused && self.on.take().is_some()
     }
 }
 
 /// Filters repeated requests and windows whose decorations cannot change.
 fn decoration_change(current: bool, wanted: Option<bool>, transparent: bool) -> Option<bool> {
-    wanted.filter(|&value| {
-        value != current
-            && !MOBILE
-            && !cfg!(target_arch = "wasm32")
-            && !(cfg!(windows) && transparent)
-    })
+    let fixed = MOBILE || cfg!(target_arch = "wasm32") || (cfg!(windows) && transparent);
+    wanted.filter(|&value| !fixed && value != current)
 }
 
 impl View {
     /// The system window is created later.
-    pub(super) fn new(key: Window, options: Options, style: Style, shared: &Shared) -> View {
+    pub(super) fn new(key: Window, options: Options, style: Style, waker: Waker) -> View {
         let (light, dark, appearance, locale, text_scale, zoom) = style;
         let mut ctx = Context::new(light);
         ctx.set_themes(light, dark);
@@ -290,10 +314,8 @@ impl View {
         ctx.set_locale(locale);
         ctx.set_text_scale(text_scale);
         ctx.set_zoom(zoom);
-        let wake = shared.proxy.clone();
-        ctx.set_waker(Waker::new(move || {
-            let _ = wake.send_event(Event::Wake);
-        }));
+        ctx.set_waker(waker);
+        ctx.set_pause_loading_when_unfocused(options.pause_loading_when_unfocused);
         let desktop = !MOBILE && !cfg!(target_arch = "wasm32");
         let hidden = desktop && !options.visible;
         // A maximized window is not moved to the middle.
@@ -305,6 +327,7 @@ impl View {
             applied_decorations: options.decorations,
             options,
             ctx,
+            popups: Popups::default(),
             surface: None,
             cursor: CursorIcon::Default,
             transparent: false,
@@ -314,6 +337,8 @@ impl View {
             dialog_parent: Default::default(),
             appearance,
             modifiers: ModifiersState::empty(),
+            #[cfg(target_os = "android")]
+            modifier_sides: Default::default(),
             shown: false,
             hidden,
             visible: !hidden,
@@ -324,17 +349,22 @@ impl View {
             hidden_at: None,
             parent: None,
             screen: None,
-            animating: false,
+            ticking: false,
+            other_buttons: Vec::new(),
+            changed: Cell::new(true),
             wake: None,
             last_frame: Instant::now(),
+            due: None,
+            turn: None,
             ime: None,
             ime_area: None,
             ime_target: None,
             ime_handled: false,
             touch: Touch::default(),
-            lifted: false,
             wheel_ended: None,
             minimized: false,
+            remaximize: false,
+            minimized_read: None,
             rescaled: false,
             touched: false,
             attention: Asked::default(),
@@ -351,8 +381,14 @@ impl View {
         self.surface.as_ref().map(|s| &s.window)
     }
 
+    /// Settings shared by the window and its detached popups.
+    pub(super) fn configure_renderer(&self, renderer: &mut Renderer, transparent: bool) {
+        renderer.set_transparent(transparent);
+        renderer.set_spare_surface_idle_timeout(self.options.spare_surface_idle_timeout);
+    }
+
     /// Physical pixels per logical interface pixel, including the zoom.
-    fn input_scale(&self) -> f64 {
+    pub(super) fn input_scale(&self) -> f64 {
         self.window().map_or(1.0, |w| w.scale_factor()) * f64::from(self.ctx.zoom())
     }
 
@@ -365,9 +401,53 @@ impl View {
     }
 
     pub(super) fn redraw(&self) {
+        self.changed.set(true);
+        self.request_tick();
+    }
+
+    /// Asks for a frame of what is animating, which alone need not run `ui`.
+    fn request_tick(&self) {
         if let Some(window) = self.window() {
             window.request_redraw();
         }
+    }
+
+    /// The native clock, or `poll` where there is none, serves every request for the same
+    /// refresh. Any frame that gets there first decides afresh whether to keep ticking.
+    pub(super) fn set_ticking(&mut self, ticking: bool) {
+        let ticking = ticking && self.visible && !self.minimized;
+        // Browser requests are one-shot. Arm one when work starts or a frame finishes,
+        // never on every poll: winit would cancel and replace the pending callback.
+        #[cfg(target_arch = "wasm32")]
+        if ticking {
+            self.request_tick();
+        }
+        if self.ticking != ticking {
+            self.ticking = ticking;
+            if let Some(surface) = &mut self.surface {
+                surface.native.set_animating(ticking);
+            }
+        }
+    }
+
+    /// The next frame on restore starts its own clock, even on a replacement surface.
+    pub(super) fn pause_frames(&mut self) {
+        self.set_ticking(false);
+        self.due = None;
+        self.reset_input();
+        self.ctx.cancel_pointer();
+    }
+
+    fn reset_input(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            self.modifier_sides = Default::default();
+            self.modifiers = ModifiersState::empty();
+            self.ctx.input.command = false;
+            self.ctx.input.shift = false;
+        }
+        self.other_buttons.clear();
+        self.touch = Touch::default();
     }
 
     /// Whether the size the window has just taken came with a new scale and is to be drawn at
@@ -385,11 +465,9 @@ impl View {
         self.ctx.set_system_dark(platform::system_dark(&window));
         self.ctx.set_system_text_scale(platform::text_scale(&window));
         window.set_theme(window_theme(self.appearance));
-        window.request_redraw();
-    }
-
-    pub(super) fn has_frame_clock(&self) -> bool {
-        (self.surface.as_ref()).is_some_and(|s| s.native.has_frame_clock())
+        // A Linux desktop may have moved the window's buttons.
+        self.sync_insets();
+        self.redraw();
     }
 
     /// Whether the content extends into the title bar, which a window has only with decorations.
@@ -397,16 +475,30 @@ impl View {
         self.options.integrated_title_bar && self.decorations
     }
 
+    /// Whether cpui draws the window's buttons in the integrated title bar, as it does where
+    /// the system has none to show over the content: on Windows and Linux.
+    fn draws_buttons(&self) -> bool {
+        const DRAWS: bool = cfg!(any(
+            windows,
+            all(
+                unix,
+                not(any(target_vendor = "apple", target_os = "android"))
+            )
+        ));
+        DRAWS && self.options.integrated_title_bar
+    }
+
     /// Whether the window has the system's title bar and border. Windows shows a `transparent`
-    /// window, which keeps alpha, from a bitmap that covers all of it.
+    /// window, which keeps alpha, from a bitmap that covers all of it, and an integrated title
+    /// bar of cpui's own buttons takes the place of the system's.
     fn decorated(&self, transparent: bool) -> bool {
-        self.decorations && !(cfg!(windows) && transparent)
+        self.decorations && !(cfg!(windows) && transparent) && !self.draws_buttons()
     }
 
     /// Whether the window keeps the system's sizing frame outside its content: on Windows, one
     /// without decorations that the user may resize, unless it keeps alpha.
     pub(super) fn has_sizing_frame(&self, transparent: bool) -> bool {
-        cfg!(windows) && !self.decorations && self.options.resizable && !transparent
+        cfg!(windows) && !self.decorated(transparent) && self.options.resizable && !transparent
     }
 
     /// Created invisible; shown after the first frame. `transparent` tells whether the window
@@ -527,6 +619,16 @@ impl View {
         self.redraw();
     }
 
+    fn show_window_menu(&mut self, (x, y): (f32, f32)) {
+        let zoom = self.ctx.zoom();
+        if let Some(window) = self.window()
+            && platform::show_window_menu(window, (x * zoom, y * zoom))
+        {
+            // The system menu may keep the release without the window losing focus.
+            self.other_buttons.clear();
+        }
+    }
+
     /// Hands the drag of `out`, which the pointer held down began, to the system.
     fn start_drag_out(
         &mut self,
@@ -542,19 +644,17 @@ impl View {
             let _ = proxy.send_event(Event::DragOut(key, end));
         };
         #[cfg(any(windows, target_os = "macos"))]
-        let started = {
+        let started = !crate::drag_out::preparing() && {
             let theme = *self.ctx.theme();
             let scale = window.scale_factor() as f32;
             let image = drag_image(&out.label(), theme, &self.options.fonts, scale, zoom);
-            platform::drag_out(window, out, image.as_ref(), at, Box::new(done))
+            platform::drag_out(window, out, image, at, Box::new(done))
         };
         #[cfg(not(any(windows, target_os = "macos")))]
         let started = {
             let _ = (window, out, at, done);
             false
         };
-        // The release belongs to the system now, which keeps the pointer until it ends.
-        self.ctx.input.down = false;
         if !started {
             self.drag_out_ended(DragEnd::Cancelled);
         }
@@ -578,6 +678,9 @@ impl View {
     ) -> Option<FrameOutput> {
         let trace = shared.trace;
         let startup = trace && !self.shown && self.key == Window::MAIN;
+        if !self.minimized && self.visible {
+            self.place_popups();
+        }
         let View { ctx, surface, .. } = self;
         let surface = surface.as_mut()?;
         #[cfg(windows)]
@@ -589,10 +692,28 @@ impl View {
             shared.mark("first frame started");
         }
         self.rescaled = false;
-        // The timer counts from the start, so that drawing does not lengthen the interval.
-        self.last_frame = Instant::now();
-        let tapped = self.lifted && ctx.input.pressed && !ctx.input.cancel;
+        let now = Instant::now();
+        // A timed wake that came due inside a Windows loop that does not run `poll`.
+        #[cfg(windows)]
+        {
+            let due = |time: &mut Instant| now >= *time;
+            let taken = [self.wake.take_if(due), self.turn.take_if(due)];
+            if taken.iter().any(Option::is_some) {
+                self.changed.set(true);
+            }
+        }
+        ctx.ticked = !self.changed.replace(false);
+        // Count from the scheduled refresh to avoid drift. An earlier input frame or a
+        // missed interval starts a new schedule instead of waiting or catching up.
+        self.last_frame = self
+            .due
+            .take()
+            .filter(|&due| now >= due && now - due < due - self.last_frame)
+            .unwrap_or(now);
+        let lifted = ctx.input.touch_lifted();
+        let tapped = lifted && ctx.input.pressed && !ctx.input.cancel;
         let zoom_before = ctx.zoom();
+        let composing = !ctx.input.preedit.is_empty();
         ctx.native = Some(Arc::clone(&surface.window));
         let mut output = ctx.draw(&mut surface.renderer, app, app_frame);
         ctx.native = None;
@@ -604,17 +725,27 @@ impl View {
             surface.access.update_if_active(|| ctx.accessibility());
         }
         // Clear the pointer after a lift and redraw to drop hover.
-        let lifted = std::mem::take(&mut self.lifted);
         if lifted {
             ctx.input.pointer = None;
         }
         if trace {
             eprintln!(
-                "cpui: frame drawn={} damaged={:.0} repaint={}",
-                output.drawn, output.damaged, output.repaint
+                "cpui: frame drawn={} damaged={:.0} repaint={}{}",
+                output.drawn,
+                output.damaged,
+                output.repaint,
+                if ctx.reused { " animation" } else { "" }
             );
         }
-        let window = Arc::clone(&surface.window);
+        // A paint-only frame also consumes the browser's one-shot callback. Schedule the
+        // next refresh before skipping the window updates on that path.
+        let ticking =
+            output.repaint || !output.drawn || lifted || surface.native.touchpad_running();
+        self.set_ticking(ticking);
+        if self.ctx.reused {
+            return Some(output);
+        }
+        let window = Arc::clone(self.window()?);
         if startup {
             shared.mark("first frame drawn");
         }
@@ -666,7 +797,7 @@ impl View {
             window.set_title(title);
         }
         if let Some(fullscreen) = output.fullscreen {
-            window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
+            self.set_fullscreen(&window, fullscreen);
         }
         if let Some(always_on_top) = output.always_on_top {
             window.set_window_level(window_level(always_on_top));
@@ -676,7 +807,13 @@ impl View {
             platform::minimize(&window);
         }
         if let Some(maximized) = output.window_maximized.filter(|_| !MOBILE) {
-            window.set_maximized(maximized);
+            if self.maximizes_later(&window) {
+                self.remaximize = maximized;
+                self.sync_maximized();
+                self.redraw();
+            } else {
+                window.set_maximized(maximized);
+            }
         }
         if output.focus_window {
             platform::focus_window(&window, None);
@@ -686,15 +823,18 @@ impl View {
         {
             platform::request_attention(&window, attention);
         }
+        if output.drag_window || output.drag_out.is_some() {
+            // The system takes the pointer and keeps the release.
+            self.ctx.input.down = false;
+            self.other_buttons.clear();
+        }
         if output.drag_window {
             let _ = window.drag_window();
-            // The system moves the window and keeps the release.
-            self.ctx.input.down = false;
         }
         if let Some(out) = output.drag_out.take() {
             self.start_drag_out(&window, &out, shared);
         }
-        if output.title_bar_double_click {
+        if output.title_bar_double_click && !self.maximizes_later(&window) {
             platform::title_bar_double_click(&window);
         }
         // Physical pixels of the content, as hit testing counts them; only for a title bar of the
@@ -707,9 +847,8 @@ impl View {
             platform::set_maximize_button(&window, button);
             self.maximize_button = button;
         }
-        if let Some((x, y)) = output.window_menu {
-            let zoom = self.ctx.zoom();
-            platform::show_window_menu(&window, (x * zoom, y * zoom));
+        if let Some(at) = output.window_menu {
+            self.show_window_menu(at);
         }
         // One file dialog per window at a time.
         if let Some((id, dialog)) = output.file_dialog.take()
@@ -731,31 +870,39 @@ impl View {
             self.appearance = appearance;
             window.set_theme(window_theme(appearance));
             (self.ctx).set_system_dark(platform::system_dark(&window));
-            window.request_redraw();
+            self.redraw();
         }
         if zoom_after != zoom_before {
             self.rescale_pointer(zoom_before, zoom_after);
             if self.sync_insets() {
-                window.request_redraw();
+                self.redraw();
             }
         }
-        self.sync_ime(&output, tapped, trace);
-        let gesturing = (self.surface.as_ref()).is_some_and(|s| s.native.touchpad_running());
-        self.animating = output.repaint || !output.drawn || lifted || gesturing;
+        self.sync_ime(&output, tapped, composing, trace);
         if let Some(text) = &output.clipboard {
-            platform::set_clipboard_text(text);
+            let outcome = platform::set_clipboard_text(&window, text, output.copy_id.is_some());
             if trace {
-                eprintln!("cpui: clipboard set, {} chars", text.chars().count());
+                eprintln!(
+                    "cpui: clipboard {outcome:?}, {} chars",
+                    text.chars().count()
+                );
+            }
+            if let Some(id) = output.copy_id {
+                self.ctx.input.copy_result = Some((id, outcome));
+                self.redraw();
             }
         }
         if let (Some(image), Some(write)) = (&output.clipboard_image, self.ctx.write_image) {
-            write(image);
+            write(&window, image);
             if trace {
                 let (width, height) = image.size();
                 eprintln!("cpui: clipboard set, {width} x {height} image");
             }
         }
-        self.wake = output.wake;
+        (self.wake, self.turn) = (self.ctx.wake, self.ctx.turn);
+        if let Some(surface) = &self.surface {
+            surface.native.set_wake(output.wake);
+        }
         #[cfg(target_os = "android")]
         {
             let dark = self.ctx.theme().is_dark();
@@ -769,11 +916,7 @@ impl View {
                 self.back_handled = Some(back);
             }
         }
-        // Animation frames come from the display link, or the timer in `poll`. Requesting a redraw
-        // here would draw continuously.
-        let animating = self.animating;
         if let Some(surface) = &mut self.surface {
-            surface.native.set_animating(animating);
             // Showing the window or setting its state may have undone what shows its alpha.
             surface.renderer.window_changed();
         }
@@ -825,25 +968,32 @@ impl View {
     /// Hides the window, which keeps its interface state and draws nothing until shown again.
     pub(super) fn hide(&mut self) {
         self.visible = false;
+        self.pause_frames();
         (self.held, self.focus_on_show) = (false, false);
         // Shown again where the pointer then is, with no press carried over.
         self.ctx.input.pointer = None;
         self.edge = None;
         self.ctx.set_window_focused(false);
+        self.truncate_popups(0);
         let Some(surface) = &mut self.surface else {
             return;
         };
-        surface.native.set_animating(false);
-        surface.renderer.set_occluded(true);
         if std::mem::take(&mut self.shown) {
             self.hidden_at = platform::hide_window(&surface.window);
         }
+        // Once off screen, which lets the renderer give up the frame shown.
+        surface.renderer.set_occluded(true);
     }
 
     /// Makes a hidden window draw again, from scratch, to show with its next frame.
     pub(super) fn unhide(&mut self) {
         self.visible = true;
         if let Some(surface) = &mut self.surface {
+            // Only a restored window has a size to draw at.
+            #[cfg(windows)]
+            if std::mem::take(&mut self.minimized) {
+                surface.window.set_minimized(false);
+            }
             surface.renderer.set_occluded(false);
             surface.renderer.invalidate();
         }
@@ -852,9 +1002,14 @@ impl View {
     /// Lets the pointer through the window or not, if asked and not already so.
     pub(super) fn set_click_through(&mut self, click_through: Option<bool>) {
         if let Some(click_through) = click_through.filter(|&wanted| wanted != self.click_through)
-            && let Some(window) = self.window()
+            && let Some(surface) = &mut self.surface
         {
-            platform::set_click_through(window, click_through, self.transparent);
+            if platform::set_click_through(&surface.window, click_through, self.transparent) {
+                // A frame that changes nothing is not shown.
+                surface.renderer.invalidate();
+                self.changed.set(true);
+                surface.window.request_redraw();
+            }
             self.click_through = click_through;
         }
     }
@@ -869,11 +1024,13 @@ impl View {
                 || (cfg!(windows) && window.is_minimized() == Some(true))
         });
         if self.minimized {
+            // Windows discards the client pixels. Even a same-size restore needs a full frame.
             #[cfg(windows)]
             if let Some(surface) = &mut self.surface {
-                // A posted app wake reaches the loop even when Windows does not paint the window.
-                surface.native.set_animating(false);
+                surface.renderer.invalidate();
             }
+            self.truncate_popups(0);
+            self.pause_frames();
             return;
         }
         if let Some(window) = self.window().cloned() {
@@ -919,9 +1076,34 @@ impl View {
 
     /// Tells the interface whether the window is maximized, which comes with a resize.
     pub(super) fn sync_maximized(&mut self) {
-        let maximized =
-            !MOBILE && self.window().is_some_and(|window| platform::is_maximized(window));
+        let maximized = !MOBILE
+            && (self.remaximize
+                || self.window().is_some_and(|window| platform::is_maximized(window)));
         self.ctx.set_window_maximized(maximized);
+    }
+
+    /// Whether a maximized state has to wait until the window leaves full screen: on Windows, the
+    /// content of a maximized window without the system's decorations never covers the taskbar.
+    fn maximizes_later(&self, window: &WinitWindow) -> bool {
+        cfg!(windows) && !self.decorated(self.transparent) && window.fullscreen().is_some()
+    }
+
+    /// Enters or leaves full screen, for which a window that [`Self::maximizes_later`] is
+    /// restored first and maximized again after.
+    fn set_fullscreen(&mut self, window: &WinitWindow, fullscreen: bool) {
+        if fullscreen
+            && cfg!(windows)
+            && !self.decorated(self.transparent)
+            && window.fullscreen().is_none()
+            && window.is_maximized()
+        {
+            self.remaximize = true;
+            window.set_maximized(false);
+        }
+        window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
+        if !fullscreen && std::mem::take(&mut self.remaximize) {
+            window.set_maximized(true);
+        }
     }
 
     /// Sends a decoration change to the window. A window that is full screen takes it when it
@@ -931,18 +1113,25 @@ impl View {
             return;
         }
         self.applied_decorations = self.decorations;
-        #[cfg(windows)]
-        if self.options.resizable {
-            platform::set_sizing_frame(window, !self.decorations);
+        // Where cpui draws the title bar, the system's frame stays as it is.
+        if !self.draws_buttons() {
+            #[cfg(windows)]
+            if self.options.resizable {
+                platform::set_sizing_frame(window, !self.decorations);
+            }
+            window.set_decorations(self.decorations);
         }
-        window.set_decorations(self.decorations);
         if let Some(surface) = &mut self.surface {
             surface.renderer.resize();
         }
         if self.options.integrated_title_bar {
             self.sync_insets();
         }
-        window.request_redraw();
+        self.redraw();
+    }
+
+    fn mouse_held(&self) -> bool {
+        self.ctx.input.down || self.ctx.input.middle_down || !self.other_buttons.is_empty()
     }
 
     /// Whether a press on an edge resizes the window: one without decorations that the user may
@@ -951,8 +1140,7 @@ impl View {
         RESIZES_BY_EDGES
             && !self.decorated(self.transparent)
             && self.options.resizable
-            && !self.ctx.input.down
-            && !self.ctx.input.middle_down
+            && !self.mouse_held()
             && (self.window()).is_some_and(|w| w.fullscreen().is_none() && !w.is_maximized())
     }
 
@@ -987,27 +1175,25 @@ impl View {
         edge.is_some()
     }
 
-    /// Enables the IME for a focused target and places the candidate window.
-    pub(super) fn sync_ime(&mut self, output: &FrameOutput, tapped: bool, trace: bool) {
+    /// Enables the IME for a focused target and places the candidate window. `composing` tells
+    /// whether there was a composition before the frame.
+    fn sync_ime(&mut self, output: &FrameOutput, tapped: bool, composing: bool, trace: bool) {
         let Some(window) = self.window().map(Arc::clone) else {
             return;
         };
         let changed = self.ime != Some(output.ime);
-        // Focus moved between targets: reset the IME so preedit does not carry over.
-        let target = self.ctx.ime.map(|target| target.id);
-        let switched = output.ime && !changed && target != self.ime_target;
+        // Focus moved between targets, or a click dropped the composition: reset the IME so
+        // preedit does not carry over.
+        let reset = std::mem::take(&mut self.ctx.ime_reset);
+        let target = self.ctx.ime.map(|target| (target.id, target.role));
+        let switched = output.ime && !changed && (reset || target != self.ime_target);
         self.ime_target = target;
-        if switched && !self.ctx.input.preedit.is_empty() {
-            self.ctx.input.preedit.clear();
-            window.request_redraw();
+        if switched || !output.ime {
+            if switched && !self.ctx.input.preedit.is_empty() {
+                self.redraw();
+            }
+            self.ctx.input.clear_preedit();
         }
-        // Android: tapping the focused input reopens a keyboard closed by the back key.
-        #[cfg(target_os = "android")]
-        if tapped && output.ime && !changed {
-            platform::android::show_keyboard();
-        }
-        #[cfg(not(target_os = "android"))]
-        let _ = tapped;
         if changed {
             if trace {
                 eprintln!("cpui: ime allowed={}", output.ime);
@@ -1019,14 +1205,25 @@ impl View {
             }
             self.ime_area = None;
         }
-        if !output.ime {
-            self.ctx.input.preedit.clear();
+        // Dropped by a click, or as the focus moved: the input method would go on with it.
+        if composing && self.ctx.input.preedit.is_empty() {
+            platform::discard_composition(&window);
         }
         let zoom = self.ctx.zoom();
         let ime_area = output
             .ime_area
             .map(|a| Rect::new(a.x * zoom, a.y * zoom, a.w * zoom, a.h * zoom));
-        let handled = platform::sync_text_field(&window, output.ime, ime_area, switched);
+        #[cfg(target_os = "android")]
+        let handled = platform::android::sync_text_input(
+            target.map(|(_, role)| role),
+            changed || switched,
+            tapped,
+        );
+        #[cfg(not(target_os = "android"))]
+        let handled = {
+            let _ = tapped;
+            platform::sync_text_field(&window, output.ime, ime_area, switched)
+        };
         // The platform stopped handling the IME (for example, CPUI's XIM connection failed):
         // winit may still have it disabled, so sync it again.
         let resumed = std::mem::replace(&mut self.ime_handled, handled) && !handled;
@@ -1062,6 +1259,21 @@ impl View {
         }
     }
 
+    /// The buttons cpui draws in the title bar now: those the desktop shows that the window can
+    /// use, and none in full screen.
+    fn window_controls(&self, window: &WinitWindow) -> Controls {
+        if !self.draws_buttons() || !self.integrated() || platform::is_fullscreen(window) {
+            return Controls::default();
+        }
+        let minimizes =
+            self.parent.is_none() && window.enabled_buttons().contains(WindowButtons::MINIMIZE);
+        platform::window_controls(window).retain(|control| match control {
+            Control::Minimize => minimizes,
+            Control::Maximize => self.options.resizable,
+            Control::Close => true,
+        })
+    }
+
     /// Applies the mobile safe area and integrated title-bar insets, returning whether they
     /// changed.
     pub(super) fn sync_insets(&mut self) -> bool {
@@ -1071,7 +1283,13 @@ impl View {
         let mut changed = false;
         let zoom = self.ctx.zoom();
         if self.options.integrated_title_bar {
-            let bar = if self.integrated() {
+            let controls = self.window_controls(&window);
+            changed = self.ctx.window_controls != controls;
+            self.ctx.window_controls = controls;
+            // The system's buttons, or those cpui draws, of which there may be none.
+            let bar = if self.draws_buttons() {
+                controls.insets()
+            } else if self.integrated() {
                 platform::title_bar_insets(&window)
             } else {
                 Default::default()
@@ -1159,6 +1377,31 @@ impl View {
         }
     }
 
+    /// Adds the text of the system control or the input method since the last frame to the input.
+    pub(super) fn read_text(&mut self, trace: bool) {
+        let events = platform::take_text(self.window().map(|window| &**window));
+        if trace && !events.is_empty() {
+            eprintln!("cpui: {} text events", events.len());
+        }
+        for event in events {
+            let input = &mut self.ctx.input;
+            match event {
+                TextEvent::Commit(text) => input.commit_text(&text),
+                #[cfg(target_os = "android")]
+                TextEvent::Paste => self.paste(),
+                TextEvent::Preedit(text, cursor) => {
+                    (input.preedit, input.preedit_cursor) = (text, cursor);
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                TextEvent::Key(key) => input.push_key(key),
+                #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+                TextEvent::Returned(event, modifiers) => self.key(&event, modifiers),
+            }
+            self.changed.set(true);
+            self.touched = true;
+        }
+    }
+
     /// Adds what a touchpad did since the last frame to the input, where the system follows its
     /// gestures itself: a pan scrolls, and a pinch zooms about the pointer.
     pub(super) fn read_touchpad(&mut self) {
@@ -1166,6 +1409,7 @@ impl View {
         let Some(motion) = motion else {
             return;
         };
+        self.changed.set(true);
         let scale = self.input_scale() as f32;
         let (x, y) = self.turned(-motion.pan.0 / scale, -motion.pan.1 / scale);
         let input = &mut self.ctx.input;
@@ -1192,12 +1436,14 @@ impl View {
         let Some(drops) = drops else {
             return;
         };
+        self.changed.set(true);
+        let zoom = self.ctx.zoom();
         let input = &mut self.ctx.input;
         let (hover, was_over) = (drops.hover, input.file_hover || input.text_hover);
         input.file_hover = hover.is_some_and(|h| h.kinds.files);
         input.text_hover = hover.is_some_and(|h| h.kinds.text);
         match hover.map(|h| h.at).or(drops.at) {
-            Some(at) => input.pointer = Some(at),
+            Some((x, y)) => input.pointer = Some((x / zoom, y / zoom)),
             // What was over the window has left, and the pointer with it.
             None if was_over => input.pointer = None,
             None => {}
@@ -1209,8 +1455,102 @@ impl View {
         }
     }
 
+    /// The pointer moved to `(x, y)` of the window's content, in logical pixels.
+    pub(super) fn pointer_at(&mut self, x: f32, y: f32) {
+        self.ctx.input.pointer = Some((x, y));
+        self.ctx.pointer_outside = false;
+        // A mouse moved after a touch hovers again.
+        let was_touch = std::mem::take(&mut self.ctx.input.touch);
+        if was_touch || self.mouse_held() {
+            self.redraw();
+            return;
+        }
+        // Once a UI frame is pending, only its final position matters. A paint-only
+        // animation still needs a hit test to decide whether to rebuild the interface.
+        if self.ticking && self.changed.get() {
+            return;
+        }
+        if self.ctx.pointer_moved() {
+            self.changed.set(true);
+            if !self.ticking {
+                self.set_ticking(true);
+            }
+        }
+    }
+
+    pub(super) fn pointer_gone(&mut self) {
+        self.ctx.pointer_left();
+        if self.ctx.hover_changed() || self.ctx.is_dragging() {
+            self.redraw();
+        }
+    }
+
+    pub(super) fn mouse_button(
+        &mut self,
+        button: MouseButton,
+        state: ElementState,
+        popup: Option<usize>,
+        trace: bool,
+    ) {
+        let pressed = state == ElementState::Pressed;
+        // The system resizes the window and keeps the release.
+        if button == MouseButton::Left
+            && popup.is_none()
+            && let Some(edge) = self.edge
+        {
+            if pressed && let Some(window) = self.window() {
+                let _ = window.drag_resize_window(edge);
+            }
+            return;
+        }
+        if button == MouseButton::Middle && pressed {
+            self.track_edge(None);
+        }
+        if !matches!(button, MouseButton::Left | MouseButton::Middle) {
+            self.other_buttons.retain(|&(held, _)| held != button);
+            if !pressed {
+                return;
+            }
+            self.other_buttons.push((button, popup));
+        }
+        let input = &mut self.ctx.input;
+        match button {
+            MouseButton::Left => {
+                input.down = pressed;
+                input.pressed |= pressed;
+                input.released |= !pressed;
+            }
+            MouseButton::Middle => {
+                input.middle_down = pressed;
+                input.middle_pressed |= pressed;
+                input.middle_released |= !pressed;
+            }
+            MouseButton::Right => {
+                input.secondary = true;
+                if trace {
+                    eprintln!("cpui: secondary press at {:?}", input.pointer);
+                }
+            }
+            MouseButton::Back => input.back = true,
+            MouseButton::Forward => input.forward = true,
+            MouseButton::Other(_) => return,
+        }
+        self.ctx.input.touch = false;
+        self.touched = true;
+        self.redraw();
+    }
+
     pub(super) fn input(&mut self, event: WindowEvent, trace: bool) {
         let scale = self.input_scale();
+        if matches!(
+            event,
+            WindowEvent::Resized(_)
+                | WindowEvent::Moved(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Focused(_)
+        ) {
+            self.popups.forget_screen();
+        }
         match event {
             WindowEvent::Resized(_) => self.resized(),
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -1226,115 +1566,42 @@ impl View {
                 let screen = screen.map(|monitor| screens::bounds(&monitor));
                 let crossed = std::mem::replace(&mut self.screen, screen) != screen;
                 let read = crossed && self.ctx.monitors.get().is_some();
-                if self.sync_position() || read {
+                // Popups stay where they are on the window.
+                if self.sync_position() || read || self.popups.open() {
                     self.redraw();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(scale);
+                self.popups.pointer_returned();
                 if self.track_edge(Some((p.x, p.y))) {
                     return;
                 }
-                self.ctx.input.pointer = Some((p.x, p.y));
-                self.ctx.pointer_outside = false;
-                // A mouse moved after a touch hovers again.
-                let was_touch = std::mem::take(&mut self.ctx.input.touch);
-                if was_touch || self.ctx.pointer_moved() {
-                    self.redraw();
-                }
+                self.pointer_at(p.x, p.y);
             }
             WindowEvent::CursorLeft { .. } => {
                 self.track_edge(None);
-                self.ctx.pointer_left();
-                if self.ctx.hover_changed() || self.ctx.is_dragging() {
-                    self.redraw();
+                // Over a popup window it has not left the window.
+                if !self.popups.has_pointer() {
+                    self.pointer_gone();
                 }
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
-                // The system resizes the window and keeps the release.
-                if let Some(edge) = self.edge {
-                    if state == ElementState::Pressed
-                        && let Some(window) = self.window()
-                    {
-                        let _ = window.drag_resize_window(edge);
-                    }
-                    return;
-                }
-                let input = &mut self.ctx.input;
-                input.touch = false;
-                match state {
-                    ElementState::Pressed => (input.pressed, input.down) = (true, true),
-                    ElementState::Released => (input.released, input.down) = (true, false),
-                }
-                self.touched = true;
-                self.redraw();
-            }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Right,
-                ..
-            } => {
-                (self.ctx.input.secondary, self.ctx.input.touch) = (true, false);
-                if trace {
-                    eprintln!("cpui: secondary press at {:?}", self.ctx.input.pointer);
-                }
-                self.touched = true;
-                self.redraw();
-            }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Middle,
-                ..
-            } => {
-                if state == ElementState::Pressed {
-                    self.track_edge(None);
-                }
-                let input = &mut self.ctx.input;
-                input.touch = false;
-                match state {
-                    ElementState::Pressed => {
-                        (input.middle_pressed, input.middle_down) = (true, true);
-                    }
-                    ElementState::Released => {
-                        (input.middle_released, input.middle_down) = (true, false);
-                    }
-                }
-                self.touched = true;
-                self.redraw();
-            }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: button @ (MouseButton::Back | MouseButton::Forward),
-                ..
-            } => {
-                let input = &mut self.ctx.input;
-                match button {
-                    MouseButton::Back => input.back = true,
-                    _ => input.forward = true,
-                }
-                input.touch = false;
-                self.touched = true;
-                self.redraw();
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.mouse_button(button, state, None, trace)
             }
             WindowEvent::Touch(touch) => {
                 let p = touch.location.to_logical::<f32>(scale);
-                let (id, at) = (touch.id, (p.x, p.y));
-                self.ctx.input.touch = true;
-                match touch.phase {
-                    TouchPhase::Started => self.touch.start(id, at, Instant::now(), &mut self.ctx),
-                    TouchPhase::Moved => self.touch.moved(id, at, &mut self.ctx.input),
-                    TouchPhase::Ended | TouchPhase::Cancelled => {
-                        let cancelled = touch.phase == TouchPhase::Cancelled;
-                        let now = Instant::now();
-                        self.lifted |= self.touch.end(id, at, cancelled, now, &mut self.ctx);
-                    }
+                let phase = match touch.phase {
+                    TouchPhase::Started => crate::TouchPhase::Down,
+                    TouchPhase::Moved => crate::TouchPhase::Move,
+                    TouchPhase::Ended => crate::TouchPhase::Up,
+                    TouchPhase::Cancelled => crate::TouchPhase::Cancel,
+                };
+                let id = (touch.device_id, touch.id);
+                if self.touch.handle(&mut self.ctx, id, phase, (p.x, p.y), Instant::now()) {
+                    self.touched = true;
+                    self.redraw();
                 }
-                self.touched = true;
-                self.redraw();
             }
             WindowEvent::PinchGesture { delta, .. } => {
                 // Reported for macOS trackpads; elsewhere pinches come as touches, from
@@ -1383,33 +1650,24 @@ impl View {
                 self.ctx.input.wheel_control |= platform::wheel_control();
                 self.redraw();
             }
-            WindowEvent::ModifiersChanged(modifiers) => {
-                self.modifiers = modifiers.state();
-                let command = match platform::apple_keys() {
-                    true => self.modifiers.super_key(),
-                    false => self.modifiers.control_key(),
-                };
-                let held = (self.modifiers.shift_key(), command);
-                // What is shown may follow them, such as a hint while Shift is held.
-                let input = &mut self.ctx.input;
-                if (input.shift, input.command) != held {
-                    (input.shift, input.command) = held;
-                    self.redraw();
-                }
-            }
+            WindowEvent::ModifiersChanged(modifiers) => self.set_modifiers(modifiers.state()),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
                 ..
             } => {
                 let event = platform::key_event(event);
-                // The input method CPUI owns (X11) sees the key first and may consume it.
+                #[cfg(target_os = "android")]
+                if let Some(held) = platform::android::modifiers(&mut self.modifier_sides, &event) {
+                    self.set_modifiers(held);
+                    return;
+                }
+                // The input method CPUI owns (X11) sees the key first, and `read_text` gets it back
+                // if it is not used.
                 if !is_synthetic
-                    && let Some(window) = self.window().cloned()
-                    && platform::ime_key(&window, event.state == ElementState::Pressed)
+                    && let Some(window) = self.window()
+                    && platform::ime_key(window, &event, self.modifiers)
                 {
-                    self.touched = true;
-                    self.redraw();
                     return;
                 }
                 // Alt + Space shows the window menu, which winit keeps from the system (Windows).
@@ -1418,16 +1676,14 @@ impl View {
                     && self.modifiers == ModifiersState::ALT
                     && event.physical_key == space;
                 if window_menu && event.state == ElementState::Pressed {
-                    if let Some(window) = self.window() {
-                        platform::show_window_menu(window, (0.0, 0.0));
-                    }
+                    self.show_window_menu((0.0, 0.0));
                     return;
                 }
                 // On gaining focus winit reports keys still held as presses (Windows, X11), before
                 // their modifiers: the Enter that closed a file dialog would act again, and the W
                 // of the Ctrl + W that closed another window would be typed.
                 if event.state == ElementState::Pressed && !is_synthetic {
-                    self.key(&event);
+                    self.key(&event, self.modifiers);
                     self.touched = true;
                     self.redraw();
                 }
@@ -1438,11 +1694,10 @@ impl View {
                         (self.ctx.input.preedit, self.ctx.input.preedit_cursor) = (text, cursor);
                     }
                     Ime::Commit(text) => {
-                        self.ctx.input.preedit.clear();
-                        self.ctx.input.text.push_str(&text);
+                        self.ctx.input.commit_text(&text);
                         self.touched = true;
                     }
-                    Ime::Disabled => self.ctx.input.preedit.clear(),
+                    Ime::Disabled => self.ctx.input.clear_preedit(),
                     // The IME starts, for a composition or on focus: place the candidates again,
                     // as another window may have moved them.
                     Ime::Enabled => self.ime_area = None,
@@ -1450,14 +1705,24 @@ impl View {
                 self.redraw();
             }
             WindowEvent::Focused(focused) => {
-                // winit 0.30 on macOS may send `Focused(true)` before the queued creation-time
-                // `Focused(false)` and no `true` after it: ask the window instead.
-                #[cfg(target_os = "macos")]
-                let focused = self.window().map_or(focused, |window| window.has_focus());
-                self.attention.focus(focused);
+                if !focused {
+                    self.reset_input();
+                }
+                // An X11 window stays marked until told otherwise, and then cannot ask again.
+                if self.attention.focus(focused)
+                    && X11
+                    && let Some(window) = self.window()
+                {
+                    platform::request_attention(window, None);
+                }
                 // Screens may have changed unannounced, as on Wayland, while it was in the back.
                 self.ctx.monitors.take();
-                if focused != self.ctx.window_focused {
+                // A popup past the window closes as the keyboard goes elsewhere, as a press on the
+                // desktop beside a small window is meant to do; not as its own file dialog opens.
+                if !focused && self.popups.open() && self.dialog_open.is_none() {
+                    self.ctx.input.blurred = true;
+                }
+                if !focused || focused != self.ctx.window_focused {
                     // Losing it drops a press or drag the window may never see the end of.
                     self.ctx.set_window_focused(focused);
                     self.redraw();
@@ -1470,8 +1735,8 @@ impl View {
                 if focused && let Some(window) = self.window() {
                     platform::raise_file_dialog(window);
                 }
-                if let Some(surface) = &mut self.surface {
-                    surface.renderer.set_foreground(focused);
+                for renderer in self.idle_renderers() {
+                    renderer.set_foreground(focused);
                 }
                 // The text size is changed in the Settings app, so it is read again on return.
                 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -1487,6 +1752,7 @@ impl View {
                 }
             }
             WindowEvent::Occluded(occluded) => {
+                self.ctx.covered = occluded;
                 if let Some(surface) = &mut self.surface {
                     surface.renderer.set_occluded(occluded || !self.visible);
                 }
@@ -1516,15 +1782,41 @@ impl View {
         }
     }
 
-    pub(super) fn key(&mut self, event: &winit::event::KeyEvent) {
-        let modifiers = self.modifiers;
+    fn set_modifiers(&mut self, modifiers: ModifiersState) {
+        self.modifiers = modifiers;
+        let command = match platform::apple_keys() {
+            true => self.modifiers.super_key(),
+            false => self.modifiers.control_key(),
+        };
+        let held = (self.modifiers.shift_key(), command);
+        // What is shown may follow them, such as a hint while Shift is held.
+        let input = &mut self.ctx.input;
+        if (input.shift, input.command) != held {
+            (input.shift, input.command) = held;
+            self.redraw();
+        }
+    }
+
+    fn paste(&mut self) {
+        self.ctx.input.push_paste(&platform::clipboard_text().unwrap_or_default());
+    }
+
+    /// Adds a key pressed with `modifiers` held to the input.
+    fn key(&mut self, event: &winit::event::KeyEvent, modifiers: ModifiersState) {
         let input = &mut self.ctx.input;
         match event.logical_key {
+            #[cfg(target_os = "android")]
+            WinitKey::Named(NamedKey::Paste) => return self.paste(),
             WinitKey::Named(NamedKey::BrowserBack) => input.back = true,
             WinitKey::Named(NamedKey::BrowserForward) => input.forward = true,
             _ => {}
         }
+        // Space after a dead key types the accent alone, which only the text tells.
+        let accent = !platform::apple_keys()
+            && (event.text.as_ref())
+                .is_some_and(|text| text.chars().any(|c| !c.is_whitespace() && !c.is_control()));
         let code = match &event.logical_key {
+            WinitKey::Named(NamedKey::Space) if accent => None,
             WinitKey::Named(named) => named_key(*named).map(KeyCode::Named),
             WinitKey::Character(_) => platform::shortcut_key(event).map(|c| {
                 let command = modifiers.control_key() || modifiers.super_key();
@@ -1539,9 +1831,7 @@ impl View {
             };
             input.push_shortcut(shortcut);
             if shortcut.pastes() {
-                if let Some(text) = platform::clipboard_text() {
-                    input.text.push_str(&text);
-                }
+                self.paste();
                 return;
             }
             if shortcut.editing().is_some() {
@@ -1550,6 +1840,7 @@ impl View {
         }
         if code.is_none_or(|code| matches!(code, KeyCode::Char(_)))
             && !(modifiers.control_key() || modifiers.super_key())
+            && (platform::apple_keys() || !modifiers.alt_key())
             && let Some(text) = &event.text
             && !text.chars().any(char::is_control)
         {
@@ -1558,17 +1849,34 @@ impl View {
         }
     }
 
+    /// When to ask again whether the window is minimized, while it is. An X11 window gets no event
+    /// that tells, and one with the keyboard is not.
+    fn minimized_until(&mut self, now: Instant) -> Option<Instant> {
+        if !X11 || self.ctx.window_focused {
+            return None;
+        }
+        let recent = self.minimized_read.filter(|&(at, _)| now < at + MINIMIZED_POLL);
+        let (at, minimized) = recent.unwrap_or_else(|| {
+            let minimized = self.window().and_then(|window| window.is_minimized());
+            (now, minimized == Some(true))
+        });
+        self.minimized_read = Some((at, minimized));
+        minimized.then_some(at + MINIMIZED_POLL)
+    }
+
     /// Runs due timed work and returns the next wake time.
     pub(super) fn poll(&mut self, now: Instant) -> Option<Instant> {
         let mut wake: Option<Instant> = None;
         let mut at = |time: Instant| wake = Some(wake.map_or(time, |w: Instant| w.min(time)));
         // Release idle presentation buffers without waiting for a frame.
-        if let Some(surface) = &mut self.surface
-            && let Some(time) = surface.renderer.purgeable_at()
-        {
-            if now >= time {
-                surface.renderer.make_idle_purgeable();
-            } else {
+        for renderer in self.idle_renderers() {
+            let mut next = renderer.purgeable_at();
+            if next.is_some_and(|time| now >= time) {
+                renderer.make_idle_purgeable();
+                // The spare or a buffer still in use can have a later deadline.
+                next = renderer.purgeable_at();
+            }
+            if let Some(time) = next {
                 at(time);
             }
         }
@@ -1612,28 +1920,42 @@ impl View {
                 }
             }
         }
-        let mut timer_due = self.wake.take_if(|time| now >= *time).is_some();
+        let mut woken = self.wake.take_if(|time| now >= *time).is_some();
         if let Some(time) = self.wake {
             at(time);
         }
-        // A browser draws a requested redraw with its next frame, in step with the display; a
-        // timer there would only add its wait to the frame's.
-        #[cfg(target_arch = "wasm32")]
-        if self.animating {
-            self.redraw();
-            return wake;
-        }
-        // Without a display link, animate on a timer at the refresh rate. Not while minimized:
-        // frames are skipped then, so the timer would only ask for frames that draw nothing.
-        if self.animating && !self.minimized && !self.has_frame_clock() {
-            let rate = (self.window())
-                .and_then(|w| w.current_monitor())
-                .and_then(|m| m.refresh_rate_millihertz());
-            let next = self.last_frame + frame_interval(rate);
-            if now >= next {
-                timer_due = true;
+        if let Some(time) = self.turn {
+            if now < time {
+                at(time);
+            } else if let Some(later) = self.minimized_until(now) {
+                at(later);
             } else {
+                self.turn = None;
+                woken = true;
+            }
+        }
+        if woken {
+            self.changed.set(true);
+        }
+        let mut timer_due = woken;
+        // Read the monitor once per frame, even if many moves arrive before the refresh.
+        if self.ticking
+            && !cfg!(target_arch = "wasm32")
+            && let Some(surface) = &self.surface
+            && !surface.native.has_frame_clock()
+        {
+            let next = *self.due.get_or_insert_with(|| {
+                let rate =
+                    surface.window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+                // After an idle spell there was no missed tick to catch up with.
+                (self.last_frame + frame_interval(rate)).max(now)
+            });
+            if now < next {
                 at(next);
+            } else if let Some(time) = self.minimized_until(now) {
+                at(time);
+            } else {
+                timer_due = true;
             }
         }
         if timer_due {
@@ -1641,8 +1963,9 @@ impl View {
             if let Some(surface) = &self.surface {
                 surface.native.clock.request_frame(&surface.window);
             }
+            // Not `redraw`, which would run `ui` for a mere animation frame.
             #[cfg(not(windows))]
-            self.redraw();
+            self.request_tick();
         }
         wake
     }

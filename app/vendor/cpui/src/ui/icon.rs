@@ -77,6 +77,17 @@ impl From<&Bitmap> for IconSource {
     }
 }
 
+/// The side of an icon beside text of size `font`.
+pub(super) const fn default_size(font: f32) -> f32 {
+    font + 2.0
+}
+
+/// A custom icon size or gap. Nonfinite values leave the default in place.
+pub(super) fn length(value: impl Length) -> Option<f32> {
+    let px = value.px();
+    px.is_finite().then_some(px.max(0.0))
+}
+
 /// An icon, declared with [`Ui::icon`] and set up through [`Element`].
 ///
 /// # Examples
@@ -155,7 +166,7 @@ impl<'a> Ui<'a> {
         let theme = &self.ctx.theme;
         let icon = Icon {
             name,
-            size: self.text_size.unwrap_or(theme.font_size) + 2.0,
+            size: default_size(self.text_size.unwrap_or(theme.font_size)),
             color: self.text_color.unwrap_or(theme.foreground),
         };
         Element::new(self, icon)

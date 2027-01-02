@@ -39,8 +39,14 @@ pub struct Locale {
     pub increase: &'static str,
     /// Text input clear button.
     pub clear: &'static str,
-    /// Toast close button.
+    /// The close button of a toast and of an integrated title bar.
     pub close: &'static str,
+    /// The minimize button of an integrated title bar.
+    pub minimize: &'static str,
+    /// The maximize button of an integrated title bar.
+    pub maximize: &'static str,
+    /// The maximize button of an integrated title bar, once the window is maximized.
+    pub restore: &'static str,
     /// Password input: the button that shows the password.
     pub show_password: &'static str,
     /// Password input: the button that hides it again.
@@ -59,6 +65,16 @@ pub struct Locale {
     pub month_heading: &'static str,
     /// Whether calendar weeks start on Sunday, not Monday.
     pub week_starts_on_sunday: bool,
+    /// The calendar's button that chooses today.
+    pub today: &'static str,
+    /// What assistive technology calls a timeline.
+    pub timeline: &'static str,
+    /// What assistive technology calls a rating.
+    pub rating: &'static str,
+    /// What a copy button says once it has copied.
+    pub copied: &'static str,
+    /// A week number for assistive technology, with `{week}`.
+    pub week: &'static str,
     /// Calendar previous-month button.
     pub previous_month: &'static str,
     /// Calendar next-month button.
@@ -140,6 +156,9 @@ impl Locale {
             increase: "Increase",
             clear: "Clear",
             close: "Close",
+            minimize: "Minimize",
+            maximize: "Maximize",
+            restore: "Restore",
             show_password: "Show password",
             hide_password: "Hide password",
             search: "Search…",
@@ -162,6 +181,11 @@ impl Locale {
             weekdays: ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
             month_heading: "{month} {year}",
             week_starts_on_sunday: true,
+            today: "Today",
+            timeline: "Timeline",
+            rating: "Rating",
+            copied: "Copied",
+            week: "Week {week}",
             previous_month: "Previous month",
             next_month: "Next month",
             twelve_hour_clock: true,
@@ -214,6 +238,9 @@ impl Locale {
             increase: "增加",
             clear: "清除",
             close: "关闭",
+            minimize: "最小化",
+            maximize: "最大化",
+            restore: "还原",
             show_password: "显示密码",
             hide_password: "隐藏密码",
             search: "搜索…",
@@ -226,6 +253,11 @@ impl Locale {
             weekdays: ["一", "二", "三", "四", "五", "六", "日"],
             month_heading: "{year}年{month}",
             week_starts_on_sunday: false,
+            today: "今天",
+            timeline: "时间线",
+            rating: "评分",
+            copied: "已拷贝",
+            week: "第 {week} 周",
             previous_month: "上个月",
             next_month: "下个月",
             twelve_hour_clock: false,
@@ -280,6 +312,9 @@ impl Locale {
             increase: "增加",
             clear: "清除",
             close: "關閉",
+            minimize: "最小化",
+            maximize: "最大化",
+            restore: "還原",
             show_password: "顯示密碼",
             hide_password: "隱藏密碼",
             search: "搜尋…",
@@ -292,6 +327,11 @@ impl Locale {
             weekdays: ["一", "二", "三", "四", "五", "六", "日"],
             month_heading: "{year}年{month}",
             week_starts_on_sunday: true,
+            today: "今天",
+            timeline: "時間軸",
+            rating: "評分",
+            copied: "已拷貝",
+            week: "第 {week} 週",
             previous_month: "上個月",
             next_month: "下個月",
             twelve_hour_clock: true,
@@ -344,6 +384,9 @@ impl Locale {
             increase: "増やす",
             clear: "消去",
             close: "閉じる",
+            minimize: "最小化",
+            maximize: "最大化",
+            restore: "元に戻す",
             show_password: "パスワードを表示",
             hide_password: "パスワードを隠す",
             search: "検索…",
@@ -356,6 +399,11 @@ impl Locale {
             weekdays: ["月", "火", "水", "木", "金", "土", "日"],
             month_heading: "{year}年{month}",
             week_starts_on_sunday: true,
+            today: "今日",
+            timeline: "タイムライン",
+            rating: "評価",
+            copied: "コピーしました",
+            week: "第{week}週",
             previous_month: "前の月",
             next_month: "次の月",
             twelve_hour_clock: false,
@@ -408,6 +456,9 @@ impl Locale {
             increase: "늘리기",
             clear: "지우기",
             close: "닫기",
+            minimize: "최소화",
+            maximize: "최대화",
+            restore: "이전 크기로 복원",
             show_password: "암호 보기",
             hide_password: "암호 숨기기",
             search: "검색…",
@@ -420,6 +471,11 @@ impl Locale {
             weekdays: ["월", "화", "수", "목", "금", "토", "일"],
             month_heading: "{year}년 {month}",
             week_starts_on_sunday: true,
+            today: "오늘",
+            timeline: "타임라인",
+            rating: "평점",
+            copied: "복사됨",
+            week: "{week}주차",
             previous_month: "이전 달",
             next_month: "다음 달",
             twelve_hour_clock: true,
