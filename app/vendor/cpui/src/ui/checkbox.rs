@@ -23,6 +23,36 @@ pub struct Checkbox<'v> {
     checked: &'v mut bool,
     text: Range<u32>,
     indeterminate: bool,
+    label: Label,
+}
+
+/// Where a checkbox or a switch has its label, and whether the two take their row's width.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Label {
+    pub(super) left: bool,
+    pub(super) fill: bool,
+}
+
+impl Label {
+    /// Applies this to the row of the control and its label. A label on the left of a row that
+    /// fills keeps the control at the right edge.
+    pub(super) fn row(self, mut style: Style) -> Style {
+        if self.fill {
+            style = style.w_fill();
+        }
+        if self.left {
+            style = style.justify_between();
+        }
+        style
+    }
+
+    /// Declares the label's `text` if this is its place: `first`, before the control, or after it.
+    pub(super) fn text(self, ui: &mut Ui<'_>, text: &Range<u32>, first: bool) {
+        if self.left == first {
+            let theme = ui.ctx.theme;
+            ui.text_leaf_range(text.clone(), theme.font_size, theme.foreground, false);
+        }
+    }
 }
 
 impl<'a> Ui<'a> {
@@ -47,6 +77,7 @@ impl<'a> Ui<'a> {
             checked,
             text,
             indeterminate: false,
+            label: Label::default(),
         };
         Element::new(self, checkbox)
     }
@@ -74,6 +105,35 @@ impl Element<'_, '_, Checkbox<'_>> {
     pub fn indeterminate(self, indeterminate: bool) -> Self {
         self.with(|c| c.indeterminate = indeterminate)
     }
+
+    /// Puts the label before the box. With [`w_fill`](Self::w_fill), the box then goes to the
+    /// right edge, as in a list of settings.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut wrap = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.checkbox(&mut wrap, "Wrap lines").label_left().w_fill();
+    /// # });
+    /// ```
+    pub fn label_left(self) -> Self {
+        self.with(|c| c.label.left = true)
+    }
+
+    /// Stretches across the container: a click anywhere in the row toggles it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut wrap = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.checkbox(&mut wrap, "Wrap lines").w_fill();
+    /// # });
+    /// ```
+    pub fn w_fill(self) -> Self {
+        self.with(|c| c.label.fill = true)
+    }
 }
 
 impl Widget for Checkbox<'_> {
@@ -93,9 +153,10 @@ impl Widget for Checkbox<'_> {
         let checked = ui.ctx.animate(id, 0, if filled { 1.0 } else { 0.0 });
         let mixed_t = ui.ctx.animate(id, 1, if mixed { 1.0 } else { 0.0 });
         let hover = ui.ctx.fade(id, 2, response.hovered && !disabled, 1.0);
-        let style = Style::row().gap(8).dimmed(&theme, disabled);
+        let style = self.label.row(Style::row().gap(8)).dimmed(&theme, disabled);
         let node = ui.open(style, Content::Box);
         ui.interactive(id, node);
+        self.label.text(ui, &self.text, true);
         let size = theme.font_size + 2.0;
         ui.leaf(
             // The ring goes around the box, not the label.
@@ -111,7 +172,7 @@ impl Widget for Checkbox<'_> {
                 hover,
             },
         );
-        ui.text_leaf_range(self.text.clone(), theme.font_size, theme.foreground, false);
+        self.label.text(ui, &self.text, false);
         ui.ctx.tree.close();
         let access = ui.describe(id, node, accesskit::Role::CheckBox);
         (access.label, access.toggled) = (self.text, Some(*self.checked));

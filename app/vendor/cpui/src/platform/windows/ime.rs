@@ -1,4 +1,5 @@
-//! Places the composition window of Chinese and Japanese input methods at the caret.
+//! Places the composition window of Chinese and Japanese input methods at the caret, and cancels
+//! a composition.
 //!
 //! winit puts the composition window at the lower-left corner of the cursor area, where Korean
 //! input methods expect it. Chinese and Japanese ones open their first candidate window relative
@@ -7,7 +8,8 @@
 
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::UI::Input::Ime::{
-    CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
+    CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
+    ImmSetCompositionWindow, NI_COMPOSITIONSTR,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use winit::window::Window;
@@ -52,6 +54,22 @@ pub(crate) fn place_composition(window: &Window, area: Rect) {
             return;
         }
         ImmSetCompositionWindow(himc, &form);
+        ImmReleaseContext(hwnd, himc);
+    }
+}
+
+/// Makes the input method of `window` drop its composition, if there is one.
+pub(crate) fn cancel_composition(window: &Window) {
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    // SAFETY: `hwnd` is a live window of this thread, and the context is released once it is used.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_null() {
+            return;
+        }
+        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
         ImmReleaseContext(hwnd, himc);
     }
 }

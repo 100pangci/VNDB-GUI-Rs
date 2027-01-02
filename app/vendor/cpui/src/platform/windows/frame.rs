@@ -9,7 +9,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+};
+use windows_sys::Win32::UI::Shell::{
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DefSubclassProc,
+    RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWL_STYLE, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed, MINMAXINFO,
     NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -160,6 +166,43 @@ pub(crate) fn request_inner_size(window: &Window, size: LogicalSize<f32>) -> boo
     window.request_inner_size(size).is_some()
 }
 
+/// Leaves a taskbar that hides itself an edge of `area`, the content of a maximized window. The
+/// system takes a window whose content covers the whole screen for full screen and does not bring
+/// the taskbar up over it.
+pub(super) fn spare_hidden_taskbar(area: &mut RECT) {
+    /// Physical pixels.
+    const GAP: i32 = 2;
+    // SAFETY: all zeros is a valid `MONITORINFO` and `APPBARDATA`. Both are sized for their calls,
+    // which take valid pointers and keep none.
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromRect(area, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            return;
+        }
+        let screen = info.rcMonitor;
+        let hides = |edge| {
+            let mut bar: APPBARDATA = std::mem::zeroed();
+            bar.cbSize = size_of::<APPBARDATA>() as u32;
+            bar.uEdge = edge;
+            bar.rc = screen;
+            SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut bar) != 0
+        };
+        if area.left <= screen.left && hides(ABE_LEFT) {
+            area.left = screen.left + GAP;
+        }
+        if area.top <= screen.top && hides(ABE_TOP) {
+            area.top = screen.top + GAP;
+        }
+        if area.right >= screen.right && hides(ABE_RIGHT) {
+            area.right = screen.right - GAP;
+        }
+        if area.bottom >= screen.bottom && hides(ABE_BOTTOM) {
+            area.bottom = screen.bottom - GAP;
+        }
+    }
+}
+
 unsafe extern "system" fn subclass(
     hwnd: HWND,
     message: u32,
@@ -185,6 +228,9 @@ unsafe extern "system" fn subclass(
             let (zoomed, minimized) = unsafe { (IsZoomed(hwnd) != 0, IsIconic(hwnd) != 0) };
             // No title bar. A maximized window reaches past the screen's edges by the frame.
             params.rgrc[0].top = outer.top + if zoomed { border } else { 0 };
+            if zoomed && !minimized {
+                spare_hidden_taskbar(&mut params.rgrc[0]);
+            }
             if !minimized {
                 FRAMES.with(|f| f.borrow_mut().insert(hwnd as usize, border));
             }

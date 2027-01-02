@@ -3,9 +3,9 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt::Display;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
-use cpui_render::Rect;
+use cpui_render::{Color, Rect};
 
 use super::list::{RowHeight, Rows};
 use super::scroll::{ScrollSetup, Scrollbar};
@@ -448,6 +448,7 @@ pub struct Table<'u, 'a> {
     columns: &'u [TableColumn<'u>],
     rows: usize,
     row_height: f32,
+    stripes: Option<[Color; 2]>,
     /// `None` fits the rows, up to [`MAX_HEIGHT`].
     height: Option<Sizing>,
     selected: Option<&'u mut Option<usize>>,
@@ -455,10 +456,13 @@ pub struct Table<'u, 'a> {
     sort: Option<&'u mut Option<Sort>>,
     column_widths: Option<&'u mut Vec<f32>>,
     setup: ScrollSetup,
+    empty: Range<u32>,
 }
 
 /// Tallest table that fits its rows, in logical pixels at a text scale of 1; a longer one scrolls.
 const MAX_HEIGHT: f32 = 240.0;
+/// Height in rows of the body of a table that shows a text for having none.
+const EMPTY_ROWS: usize = 3;
 
 impl<'a> Ui<'a> {
     /// A table with the columns `columns` and `rows` rows.
@@ -488,12 +492,14 @@ impl<'a> Ui<'a> {
             columns,
             rows,
             row_height,
+            stripes: None,
             height: None,
             selected: None,
             selection: None,
             sort: None,
             column_widths: None,
             setup: ScrollSetup::default(),
+            empty: 0..0,
         }
     }
 }
@@ -516,6 +522,45 @@ impl<'u, 'a> Table<'u, 'a> {
     /// ```
     pub fn row_height(mut self, row_height: impl Length) -> Self {
         self.row_height = self.ui.ctx.theme.taller(row_height.px().max(1.0));
+        self
+    }
+
+    /// Tints every other body row with the theme's muted color, starting with the second.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::TableColumn;
+    /// # cpui::doctest::show(move |ui| {
+    /// let columns = [TableColumn::new("Name")];
+    /// ui.table(&columns, 100).striped().show(|row, i| {
+    ///     row.text(format_args!("File {i}"));
+    /// });
+    /// # });
+    /// ```
+    pub fn striped(self) -> Self {
+        let muted = self.ui.ctx.theme.muted;
+        self.stripe_colors(muted.alpha(0.0), muted.alpha(muted.a * 0.5))
+    }
+
+    /// Alternates `first` and `second` by row index, excluding the header.
+    /// Hover and selection colors take precedence.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::TableColumn;
+    /// # cpui::doctest::show(move |ui| {
+    /// let columns = [TableColumn::new("Name")];
+    /// let t = ui.theme();
+    /// let tint = t.surface.mix(t.accent, 0.05);
+    /// ui.table(&columns, 100).stripe_colors(t.surface, tint).show(|row, i| {
+    ///     row.text(format_args!("File {i}"));
+    /// });
+    /// # });
+    /// ```
+    pub fn stripe_colors(mut self, first: Color, second: Color) -> Self {
+        self.stripes = Some([first, second]);
         self
     }
 
@@ -557,6 +602,25 @@ impl<'u, 'a> Table<'u, 'a> {
     /// ```
     pub fn h_fill(self) -> Self {
         self.h(Sizing::FILL)
+    }
+
+    /// Muted text in the middle of the body while there are no rows, such as when a filter
+    /// matches nothing.
+    ///
+    /// The header stays, and without a height set the body is three rows high then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # use cpui::TableColumn;
+    /// let columns = [TableColumn::new("Name")];
+    /// ui.table(&columns, 0).empty("No one by that name").show(|_, _| {});
+    /// # });
+    /// ```
+    pub fn empty(mut self, text: impl Display) -> Self {
+        self.empty = self.ui.push_text(text);
+        self
     }
 
     /// Sets when the table's scrollbar shows: by default while the pointer is over it and while
@@ -790,12 +854,14 @@ impl<'u, 'a> Table<'u, 'a> {
             columns,
             rows,
             row_height,
+            stripes,
             height,
             selected: bound,
             mut selection,
             sort,
             mut column_widths,
             setup,
+            empty,
         } = self;
         let theme = ui.ctx.theme;
         let table = ui.next_id(Kind::Table);
@@ -857,6 +923,11 @@ impl<'u, 'a> Table<'u, 'a> {
         // Shift selects from the anchor, the row last selected without Shift, to the target.
         let (shift, command) = (ui.ctx.input.shift, ui.ctx.input.command);
         let mut anchor = ui.local((table, "anchor"), || None::<usize>).filter(|&row| row < rows);
+        let seen = ui.local((table, "seen"), || None::<usize>);
+        if before != seen {
+            // The app chose the row.
+            anchor = before;
+        }
         let mut selection_changed = false;
         if let Some(set) = selection.as_deref_mut() {
             // Rows that are gone are at the end: found without a walk of every selected row.
@@ -876,7 +947,6 @@ impl<'u, 'a> Table<'u, 'a> {
             }
         }
         let highlighted = moved.or(before);
-        let seen = ui.local((table, "seen"), || None::<usize>);
         let reveal = moved.or(highlighted.filter(|_| highlighted != seen));
         // Header, separator, rows, the frame's own edges, and room for a bar across that keeps
         // its own, or that has no rows to lie over.
@@ -885,7 +955,9 @@ impl<'u, 'a> Table<'u, 'a> {
             ..setup
         };
         let bar = across_bar.make_room(Style::default(), false, wide).padding.bottom;
-        let fitted = (rows + 1) as f32 * row_height + 3.0 + bar;
+        let empty = Some(empty).filter(|text| rows == 0 && !text.is_empty());
+        let body = if empty.is_some() { EMPTY_ROWS } else { rows };
+        let fitted = (body + 1) as f32 * row_height + 3.0 + bar;
         let tallest = ui.ctx.theme.taller_rows(MAX_HEIGHT);
         let height = height.unwrap_or(Sizing::Fixed(fitted.min(tallest)));
         let disabled = ui.disabled;
@@ -951,6 +1023,10 @@ impl<'u, 'a> Table<'u, 'a> {
                 stick_to_end: false,
                 sideways: Some((table, content_width(columns, &widths))),
             };
+            // The text lies over the list, which still scrolls the header across.
+            if empty.is_some() {
+                ui.open(Style::stack().fill(), Content::Box);
+            }
             ui.virtual_list(shown, list, setup, false, |ui, index| {
                 let id = ui.next_id(Kind::Row);
                 let hit = ui.respond(id);
@@ -982,6 +1058,8 @@ impl<'u, 'a> Table<'u, 'a> {
                 };
                 let background = if on {
                     theme.accent.alpha(0.14)
+                } else if let Some(colors) = stripes {
+                    colors[index % 2].mix(theme.muted, hover)
                 } else {
                     theme.muted.alpha(hover)
                 };
@@ -1003,6 +1081,12 @@ impl<'u, 'a> Table<'u, 'a> {
                 let access = ui.describe(id, node, accesskit::Role::Row);
                 access.selected = Some(on);
             });
+            if let Some(text) = empty {
+                ui.open(Style::row().fill().center().px(COLUMN_GAP), Content::Box);
+                ui.text_from(text).muted().text_align(Align::Center);
+                ui.ctx.tree.close();
+                ui.ctx.tree.close();
+            }
         });
         ui.ctx.tree.close();
         match column_widths {

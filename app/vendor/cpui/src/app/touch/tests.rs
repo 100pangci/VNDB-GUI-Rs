@@ -1,11 +1,16 @@
 use cpui_render::Rect;
 
 use super::*;
+use crate::TouchPhase::{Cancel, Down, Move, Up};
 use crate::app::App;
 use crate::context::FrameOutput;
 use crate::offscreen::Offscreen;
 use crate::theme::Theme;
 use crate::ui::Ui;
+
+fn source(id: u64) -> Source {
+    (winit::event::DeviceId::dummy(), id)
+}
 
 fn setup() -> (Touch, Context, Instant) {
     (
@@ -18,11 +23,11 @@ fn setup() -> (Touch, Context, Instant) {
 #[test]
 fn a_tap_presses_on_lift_without_cancelling() {
     let (mut touch, mut ctx, now) = setup();
-    touch.start(1, (10.0, 10.0), now, &mut ctx);
+    touch.handle(&mut ctx, source(1), Down, (10.0, 10.0), now);
     assert!(!ctx.input.pressed && ctx.input.down);
-    touch.moved(1, (12.0, 13.0), &mut ctx.input);
+    touch.handle(&mut ctx, source(1), Move, (12.0, 13.0), now);
     assert!(!ctx.input.pressed);
-    assert!(touch.end(1, (12.0, 13.0), false, now, &mut ctx));
+    touch.handle(&mut ctx, source(1), Up, (12.0, 13.0), now);
     let input = &ctx.input;
     assert!(input.pressed && input.released && !input.down && !input.cancel);
     assert_eq!((input.scroll, input.scroll_x), (0.0, 0.0));
@@ -31,24 +36,24 @@ fn a_tap_presses_on_lift_without_cancelling() {
 #[test]
 fn moving_past_the_slop_scrolls_without_pressing() {
     let (mut touch, mut ctx, now) = setup();
-    touch.start(1, (100.0, 100.0), now, &mut ctx);
+    touch.handle(&mut ctx, source(1), Down, (100.0, 100.0), now);
     assert!(!ctx.input.pressed);
-    touch.moved(1, (100.0, 80.0), &mut ctx.input);
-    touch.moved(1, (90.0, 60.0), &mut ctx.input);
+    touch.handle(&mut ctx, source(1), Move, (100.0, 80.0), now);
+    touch.handle(&mut ctx, source(1), Move, (90.0, 60.0), now);
     let input = &ctx.input;
     assert!(!input.pressed && input.cancel && input.touch_scroll);
     // Moving up and left scrolls the content down and right, including the cancelling move.
     assert_eq!((input.scroll, input.scroll_x), (40.0, 10.0));
     assert_eq!(touch.poll(now + LONG_PRESS, &mut ctx), (false, None));
     ctx.input.end_frame();
-    assert!(touch.end(1, (90.0, 60.0), false, now, &mut ctx));
+    touch.handle(&mut ctx, source(1), Up, (90.0, 60.0), now);
     assert!(!ctx.input.pressed && ctx.input.released && ctx.input.cancel);
 }
 
 #[test]
 fn holding_still_becomes_a_secondary_press() {
     let (mut touch, mut ctx, now) = setup();
-    touch.start(1, (50.0, 50.0), now, &mut ctx);
+    touch.handle(&mut ctx, source(1), Down, (50.0, 50.0), now);
     assert_eq!(touch.poll(now, &mut ctx), (false, Some(now + TAP_TIME)));
     // Without a control under the finger, there is nothing to draw as pressed.
     assert_eq!(
@@ -62,9 +67,9 @@ fn holding_still_becomes_a_secondary_press() {
     // that drops what the long press started dragging.
     ctx.input.end_frame();
     assert_eq!(touch.poll(now + 2 * LONG_PRESS, &mut ctx), (false, None));
-    touch.moved(1, (50.0, 90.0), &mut ctx.input);
+    touch.handle(&mut ctx, source(1), Move, (50.0, 90.0), now);
     assert_eq!(ctx.input.scroll, 0.0);
-    touch.end(1, (50.0, 90.0), false, now, &mut ctx);
+    touch.handle(&mut ctx, source(1), Up, (50.0, 90.0), now);
     let input = &ctx.input;
     assert!(!input.pressed && input.released && !input.cancel && !input.secondary);
 }
@@ -72,19 +77,21 @@ fn holding_still_becomes_a_secondary_press() {
 #[test]
 fn two_fingers_pinch_and_neither_taps_or_scrolls() {
     let (mut touch, mut ctx, now) = setup();
-    touch.start(1, (100.0, 100.0), now, &mut ctx);
+    touch.handle(&mut ctx, source(1), Down, (100.0, 100.0), now);
     ctx.input.end_frame();
-    touch.start(2, (140.0, 100.0), now, &mut ctx);
+    touch.handle(&mut ctx, source(2), Down, (140.0, 100.0), now);
     assert!(ctx.input.cancel && !ctx.input.pressed);
     // Twice as far apart, about their middle; a third finger is ignored.
-    touch.moved(2, (180.0, 100.0), &mut ctx.input);
-    touch.moved(3, (0.0, 0.0), &mut ctx.input);
+    touch.handle(&mut ctx, source(2), Move, (180.0, 100.0), now);
+    touch.handle(&mut ctx, source(3), Move, (0.0, 0.0), now);
     let pinch = ctx.input.pinch.unwrap();
     assert_eq!((pinch.factor, pinch.center), (2.0, (140.0, 100.0)));
     assert_eq!((ctx.input.scroll, ctx.input.touch_scroll), (0.0, false));
     ctx.input.end_frame();
-    assert!(!touch.end(2, (180.0, 100.0), false, now, &mut ctx));
-    assert!(touch.end(1, (100.0, 100.0), false, now, &mut ctx));
+    touch.handle(&mut ctx, source(2), Up, (180.0, 100.0), now);
+    assert!(ctx.input.down && !ctx.input.released);
+    touch.handle(&mut ctx, source(1), Up, (100.0, 100.0), now);
+    assert!(ctx.input.touch_lifted());
     assert!(!ctx.input.pressed && ctx.input.cancel);
 }
 
@@ -162,31 +169,33 @@ impl<A: App> TouchDriver<A> {
     }
 
     fn frame(&mut self, dt_ms: u64) -> FrameOutput {
+        let lifted = self.ctx.input.touch_lifted();
         self.now += Duration::from_millis(dt_ms);
         self.ctx.input.time = Some(self.now);
-        self.ctx.frame(&mut self.target, &mut self.app)
+        let output = self.ctx.frame(&mut self.target, &mut self.app);
+        if lifted {
+            self.ctx.input.pointer = None;
+        }
+        output
+    }
+
+    fn send(&mut self, id: u64, phase: TouchPhase, at: (f32, f32)) -> bool {
+        self.touch.handle(&mut self.ctx, source(id), phase, at, self.now)
     }
 
     fn start(&mut self, id: u64, at: (f32, f32)) -> FrameOutput {
-        self.ctx.input.touch = true;
-        self.touch.start(id, at, self.now, &mut self.ctx);
+        self.send(id, Down, at);
         self.frame(16)
     }
 
     fn move_to(&mut self, id: u64, at: (f32, f32)) -> FrameOutput {
-        self.ctx.input.touch = true;
-        self.touch.moved(id, at, &mut self.ctx.input);
+        self.send(id, Move, at);
         self.frame(16)
     }
 
     fn end(&mut self, id: u64, at: (f32, f32)) -> FrameOutput {
-        self.ctx.input.touch = true;
-        let lifted = self.touch.end(id, at, false, self.now, &mut self.ctx);
-        let out = self.frame(16);
-        if lifted {
-            self.ctx.input.pointer = None;
-        }
-        out
+        self.send(id, Up, at);
+        self.frame(16)
     }
 
     /// Lets `ms` pass with the finger where it is, then draws.
@@ -209,6 +218,126 @@ impl<A: App> TouchDriver<A> {
 
 fn center(r: Rect) -> (f32, f32) {
     (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+#[derive(Default)]
+struct Pads {
+    pad: Rect,
+    area: Rect,
+    button: Rect,
+    events: Vec<(TouchPhase, crate::Contact)>,
+    active: usize,
+    other: Option<crate::Contact>,
+    shift: f32,
+    modal: bool,
+    off: bool,
+    clicks: u32,
+    zoom: f32,
+}
+
+impl App for Pads {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().p(16).gap(8).scale(1.5).translate(self.shift, 0).children(|ui| {
+            let pad = ui.canvas(160, 80);
+            let pad = if self.off { pad } else { pad.multi_touch() };
+            let pad = pad.paint(|p| {
+                self.events.extend(p.contacts().events());
+                self.active = p.contacts().active().count();
+            });
+            let area = ui.custom_area(0, 160, 80).multi_touch().response();
+            self.other = ui.contacts_on(&area).active().next();
+            let button = ui.button("Tap").w(160).response();
+            self.clicks += u32::from(button.clicked());
+            if let Some(pinch) = ui.pinch_on(&button) {
+                self.zoom = pinch.factor;
+            }
+            (self.pad, self.area, self.button) = (pad.rect(), area.rect(), button.rect());
+        });
+        if self.modal {
+            ui.open_dialog("pause");
+            ui.dialog("pause").children(|ui| {
+                ui.text("Paused");
+            });
+        }
+    }
+}
+
+#[test]
+fn crossing_fingers_keep_their_targets_and_a_reused_id_starts_a_new_contact() {
+    let mut d = TouchDriver::with(Pads::default());
+    let (pad, area) = (center(d.app.pad), center(d.app.area));
+    d.send(1, Down, pad);
+    d.send(2, Down, area);
+    d.start(3, (pad.0 + 20.0, pad.1));
+    d.send(1, Move, area);
+    d.send(3, Move, (pad.0 + 20.0, pad.1)); // Reported again on Android.
+    d.move_to(2, pad);
+    assert_eq!(d.app.active, 2);
+    assert_eq!(d.app.other.unwrap().window_position, pad);
+
+    d.send(1, Up, area);
+    d.start(1, pad);
+    let [(Down, a), (Down, b), (Move, moved), (Up, end), (Down, next)] = d.app.events.as_slice()
+    else {
+        panic!("unexpected canvas events: {:?}", d.app.events);
+    };
+    assert_eq!(moved.position, (80.0, 128.0));
+    assert_eq!((moved.id, end.id), (a.id, a.id));
+    assert_ne!(a.id, b.id);
+    assert_ne!(a.id, next.id);
+    assert_eq!(d.app.active, 2);
+
+    d.send(3, Cancel, pad);
+    d.ctx.set_window_focused(false);
+    d.frame(16);
+    assert_eq!((d.app.active, d.app.other), (0, None));
+    assert!(matches!(&d.app.events[5..], [(Cancel, _), (Cancel, _)]));
+    assert!(!d.send(1, Up, pad));
+}
+
+#[test]
+fn an_independent_finger_leaves_taps_and_pinches_alone_and_ends_on_opt_out() {
+    let mut d = TouchDriver::with(Pads::default());
+    let (pad, button) = (center(d.app.pad), center(d.app.button));
+    d.start(1, button);
+    d.send(2, Down, pad);
+    d.end(1, button);
+    assert_eq!(d.app.clicks, 1);
+    assert_eq!(
+        d.app.events.len(),
+        1,
+        "no replay on the click's second pass"
+    );
+
+    d.start(3, button);
+    d.start(4, (button.0 + 10.0, button.1));
+    d.move_to(4, (button.0 + 20.0, button.1));
+    assert_eq!((d.app.zoom, d.app.active), (2.0, 1));
+    assert!(!d.send(3, Move, button));
+    assert!(d.ctx.input.pinch.is_none());
+    d.app.off = true;
+    d.frame(16);
+    d.app.off = false;
+    d.frame(16);
+    assert!(!d.send(2, Move, button));
+    assert_eq!((d.app.active, d.app.events.len()), (0, 1));
+}
+
+#[test]
+fn a_stationary_finger_follows_its_area_until_a_modal_blocks_it() {
+    let mut d = TouchDriver::with(Pads::default());
+    let area = center(d.app.area);
+    d.start(1, area);
+    d.app.shift = 30.0;
+    d.frame(16);
+    let held = d.app.other.unwrap();
+    assert_eq!(held.window_position, area);
+    assert_eq!(held.position, (60.0, 40.0));
+
+    d.app.modal = true;
+    d.frame(16);
+    assert!(d.app.other.is_none());
+    assert!(!d.send(1, Move, center(d.app.area)));
 }
 
 #[test]
@@ -430,7 +559,8 @@ fn dragging_a_grabbed_widget_that_caught_a_fling_is_not_cancelled() {
     let at = center(d.app.slider_rect);
     d.start(2, at);
     d.move_to(2, (at.0 + 40.0, at.1));
-    assert!(d.touch.end(2, (at.0 + 40.0, at.1), false, d.now, &mut d.ctx));
+    d.send(2, Up, (at.0 + 40.0, at.1));
+    assert!(d.ctx.input.touch_lifted());
     assert!(!d.ctx.input.cancel);
 }
 
@@ -506,6 +636,29 @@ impl App for ListAbove {
             self.clicks += u32::from(button.clicked());
             self.menus += u32::from(button.secondary_clicked());
         });
+    }
+}
+
+#[test]
+fn cancelling_a_drag_or_switching_to_a_pinch_does_not_fling() {
+    for pinch in [false, true] {
+        let mut d = TouchDriver::with(ListAbove::default());
+        let (x, y) = center(d.app.list);
+        d.start(1, (x, y));
+        d.move_to(1, (x, y - 30.0));
+        d.move_to(1, (x, y - 60.0));
+        let row = d.app.first;
+        assert!(row > 0);
+        d.send(1, Move, (x, y - 90.0));
+        if pinch {
+            d.send(2, Down, (x + 40.0, y));
+            d.end(1, (x, y - 90.0));
+        } else {
+            d.send(1, Cancel, (x, y - 90.0));
+        }
+        d.frame(16);
+        d.frame(16);
+        assert_eq!(d.app.first, row);
     }
 }
 

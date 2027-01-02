@@ -8,12 +8,13 @@
 //! light and the font settings and text scaling factor are unknown.
 
 use std::io::Write;
-use std::sync::{Condvar, Mutex, Once};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use cpui_render::{DesktopAntialias, DesktopTextSettings, SubpixelOrder};
 
 use super::dbus::{self, Body, Kind, Message, Value, call, strings};
+use crate::ui::window_buttons::Controls;
 
 const NAMESPACE: &str = "org.freedesktop.appearance";
 const KEY: &str = "color-scheme";
@@ -22,25 +23,31 @@ const INTERFACE: &str = "org.gnome.desktop.interface";
 const FONT_KEYS: [&str; 3] = ["font-antialiasing", "font-rgba-order", "font-hinting"];
 /// GNOME's text size, a scale of the font sizes.
 const TEXT_KEY: &str = "text-scaling-factor";
+/// The window manager's settings, and where they have the window's buttons.
+const WM_PREFERENCES: &str = "org.gnome.desktop.wm.preferences";
+const BUTTONS_KEY: &str = "button-layout";
 pub(super) const PORTAL: &str = "org.freedesktop.portal.Desktop";
 pub(super) const PATH: &str = "/org/freedesktop/portal/desktop";
 const SETTINGS: &str = "org.freedesktop.portal.Settings";
 
-/// Longest [`dark`] and [`fonts`] wait for the first read, before the first window.
+/// Longest wait for the first read of all settings together, before the first window.
 const FIRST_READ: Duration = Duration::from_millis(100);
-/// Serial of the first subscription, after `Hello`'s; the second follows.
+/// Serial of the first subscription, after `Hello`'s; the others follow.
 const MATCH_SERIAL: u32 = 2;
 /// Serial of the first font setting's read; the others follow.
-const FONT_SERIAL: u32 = MATCH_SERIAL + 2;
+const FONT_SERIAL: u32 = MATCH_SERIAL + 3;
 /// Serial of the appearance's read, sent after the font settings', whose replies so arrive first.
 const READ_SERIAL: u32 = FONT_SERIAL + FONT_KEYS.len() as u32;
-/// Serial of the text scaling factor's read, sent last.
+/// Serial of the text scaling factor's read.
 const TEXT_SERIAL: u32 = READ_SERIAL + 1;
+/// Serial of the button layout's read, sent last.
+const BUTTONS_SERIAL: u32 = TEXT_SERIAL + 1;
 
 /// The answers shared with the background thread.
 static ANSWER: Answer<bool> = Answer::new();
 static FONTS: Answer<DesktopTextSettings> = Answer::new();
 static TEXT_SCALE: Answer<f32> = Answer::new();
+static BUTTONS: Answer<Controls> = Answer::new();
 
 /// Follows the settings in the background, calling `changed`. Starts once.
 pub(crate) fn watch(changed: impl Fn() + Send + 'static) {
@@ -62,21 +69,34 @@ fn unavailable() {
     ANSWER.publish(None, false);
     FONTS.publish(None, false);
     TEXT_SCALE.publish(None, false);
+    BUTTONS.publish(None, false);
 }
 
-/// `None` if unavailable; waits up to [`FIRST_READ`] at first.
+/// What is left of [`FIRST_READ`], which starts with the first setting asked for.
+fn first_wait() -> Duration {
+    static END: OnceLock<Instant> = OnceLock::new();
+    let end = END.get_or_init(|| Instant::now() + FIRST_READ);
+    end.saturating_duration_since(Instant::now())
+}
+
+/// `None` if unavailable. Waits for the first read.
 pub(crate) fn dark() -> Option<bool> {
-    ANSWER.read(FIRST_READ)
+    ANSWER.read(first_wait())
 }
 
-/// GNOME's font settings; `None` if unavailable. Waits up to [`FIRST_READ`] at first.
+/// GNOME's font settings, `None` if unavailable. Waits for the first read.
 pub(crate) fn fonts() -> Option<DesktopTextSettings> {
-    FONTS.read(FIRST_READ)
+    FONTS.read(first_wait())
 }
 
-/// GNOME's text scaling factor; `None` if unavailable. Waits up to [`FIRST_READ`] at first.
+/// GNOME's text scaling factor, `None` if unavailable. Waits for the first read.
 pub(crate) fn text_scale() -> Option<f32> {
-    TEXT_SCALE.read(FIRST_READ)
+    TEXT_SCALE.read(first_wait())
+}
+
+/// Where the desktop has the window's buttons, if it says. Waits for the first read.
+pub(crate) fn buttons() -> Option<Controls> {
+    BUTTONS.read(first_wait())
 }
 
 /// A value once known: `None` until answered, and the inner `None` when unavailable.
@@ -124,6 +144,7 @@ fn follow(changed: &dyn Fn()) -> Option<()> {
     let rules = [
         format!("arg0='{NAMESPACE}',arg1='{KEY}'"),
         format!("arg0='{INTERFACE}'"),
+        format!("arg0='{WM_PREFERENCES}',arg1='{BUTTONS_KEY}'"),
     ];
     for (serial, rule) in (MATCH_SERIAL..).zip(rules) {
         let rule = format!(
@@ -148,6 +169,7 @@ fn follow(changed: &dyn Fn()) -> Option<()> {
     }
     bus.write_all(&read(READ_SERIAL, NAMESPACE, KEY)).ok()?;
     bus.write_all(&read(TEXT_SERIAL, INTERFACE, TEXT_KEY)).ok()?;
+    bus.write_all(&read(BUTTONS_SERIAL, WM_PREFERENCES, BUTTONS_KEY)).ok()?;
     // No timeout when waiting for signals.
     bus.set_read_timeout(None).ok()?;
     // The font settings, published once all are read; and the reads that failed.
@@ -155,6 +177,11 @@ fn follow(changed: &dyn Fn()) -> Option<()> {
     let (mut unread, mut failed) = (FONT_KEYS.len(), 0);
     let publish_text_scale = |value: Option<Value<'_>>| {
         if TEXT_SCALE.publish(value.and_then(Value::real).map(|v| v as f32), true) {
+            changed();
+        }
+    };
+    let publish_buttons = |value: Option<Value<'_>>| {
+        if BUTTONS.publish(value.and_then(Value::text).map(Controls::from_layout), true) {
             changed();
         }
     };
@@ -170,7 +197,15 @@ fn follow(changed: &dyn Fn()) -> Option<()> {
         let font_read = font_read.map(|i| i as usize).filter(|&i| i < FONT_KEYS.len());
         let appearance_read = message.reply_to == Some(READ_SERIAL);
         let text_read = message.reply_to == Some(TEXT_SERIAL);
+        let buttons_read = message.reply_to == Some(BUTTONS_SERIAL);
         match (message.kind, font_read) {
+            (Kind::Return, None) if buttons_read => {
+                publish_buttons(Body::new(&message.body, message.big).variant(0));
+            }
+            (Kind::Error, None) if buttons_read => {
+                publish_buttons(None);
+                failed += 1;
+            }
             (Kind::Return, None) if text_read => {
                 publish_text_scale(Body::new(&message.body, message.big).variant(0));
             }
@@ -222,14 +257,16 @@ fn follow(changed: &dyn Fn()) -> Option<()> {
                     fonts[i] = value.and_then(Value::text).map(str::to_owned);
                     publish_fonts(&fonts);
                 }
-                if (namespace, key) == (INTERFACE, TEXT_KEY) {
+                if (namespace, key) == (WM_PREFERENCES, BUTTONS_KEY) {
+                    publish_buttons(value);
+                } else if (namespace, key) == (INTERFACE, TEXT_KEY) {
                     publish_text_scale(value);
                 }
             }
             _ => {}
         }
         // No portal, or none of the settings: nothing to follow.
-        if failed > FONT_KEYS.len() + 1 {
+        if failed > FONT_KEYS.len() + 2 {
             return None;
         }
     }

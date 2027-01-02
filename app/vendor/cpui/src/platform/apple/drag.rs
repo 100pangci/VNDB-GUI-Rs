@@ -1,10 +1,11 @@
 //! Dragging text or files out of a window to another program, with a dragging session of the
 //! window's view: the system runs the drag and reports how it ended.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use objc2::rc::{Allocated, Retained};
+use objc2::rc::{Allocated, Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
 use winit::window::Window;
@@ -17,6 +18,7 @@ use crate::drag_out::{DragEnd, DragImage, DragOut, Later};
 // SAFETY: matches AppKit's symbol, a global NSString valid for the whole process.
 unsafe extern "C" {
     static NSDeviceRGBColorSpace: &'static AnyObject;
+    static NSDefaultRunLoopMode: &'static AnyObject;
 }
 
 /// `NSDragOperationCopy` and `NSEventTypeLeftMouseDown`.
@@ -27,6 +29,8 @@ const LEFT_MOUSE_DOWN: usize = 1;
 type Done = Box<dyn FnOnce(DragEnd)>;
 
 thread_local! {
+    /// Whether a session is beginning, inside the window's handling of an event.
+    static BEGINNING: Cell<bool> = const { Cell::new(false) };
     /// What runs when the session in progress ends.
     static SESSION: RefCell<Option<Done>> = const { RefCell::new(None) };
     /// The source of every session: it holds nothing of its own, and lives as long as the thread,
@@ -73,11 +77,13 @@ extern "C-unwind" fn provide(
     item: *mut AnyObject,
     kind: *mut AnyObject,
 ) {
-    let path = LATER.with_borrow(|later| {
+    // Out of `LATER` before waiting, which handles events that may ask again.
+    let asked = LATER.with_borrow(|later| {
         let (later, providers) = later.as_ref()?;
         let index = providers.iter().position(|p| Retained::as_ptr(p).cast_mut() == this)?;
-        later.paths().into_iter().nth(index)
+        Some((later.clone(), index))
     });
+    let path = asked.and_then(|(later, index)| later.paths(wait).into_iter().nth(index));
     let Some(path) = path else { return };
     // SAFETY: public AppKit and Foundation methods on the main thread; `item` and `kind` are live
     // objects the system passes for the call, and the URL string is a new object.
@@ -92,6 +98,32 @@ extern "C-unwind" fn provide(
         let text: *mut AnyObject = msg_send![url, absoluteString];
         let _: bool = msg_send![item, setString: text, forType: kind];
     }
+}
+
+/// Handles the application's next event, if one comes within a moment. While a session begins,
+/// the window is still handling an event, which no other may interrupt: then this only sleeps.
+fn wait() {
+    if BEGINNING.get() {
+        std::thread::sleep(Duration::from_millis(10));
+        return;
+    }
+    // SAFETY: public AppKit and Foundation methods on the main thread, which runs the pasteboard's
+    // callback; the mode is a valid NSString, and a null event is not sent.
+    autoreleasepool(|_| unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let until: *mut AnyObject =
+            msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.02f64];
+        let event: *mut AnyObject = msg_send![
+            app,
+            nextEventMatchingMask: usize::MAX,
+            untilDate: until,
+            inMode: NSDefaultRunLoopMode,
+            dequeue: true
+        ];
+        if !event.is_null() {
+            let _: () = msg_send![app, sendEvent: event];
+        }
+    });
 }
 
 /// The items of `later`'s files, which make their paths as a program takes them.
@@ -235,14 +267,12 @@ pub(crate) fn drag_out(
         return false;
     }
     // SAFETY: public AppKit and Foundation methods on the main thread, with live objects. The
-    // view is not flipped, so its height turns a position from the top into one from the bottom.
-    // The event is made as a press at the pointer, which the session needs to begin; the system
-    // follows the real button from there.
+    // view is flipped: its origin is at the top left. The event is made as a press at the pointer,
+    // which the session needs to begin. The system follows the real button from there.
     unsafe {
-        let bounds: CGRect = msg_send![view, bounds];
         let in_view = CGPoint {
             x: f64::from(at.0),
-            y: bounds.h - f64::from(at.1),
+            y: f64::from(at.1),
         };
         let ns_window: *mut AnyObject = msg_send![view, window];
         if ns_window.is_null() {
@@ -309,12 +339,14 @@ pub(crate) fn drag_out(
             Retained::as_ptr(source).cast_mut()
         });
         SESSION.set(Some(done));
+        BEGINNING.set(true);
         let session: *mut AnyObject = msg_send![
             view,
             beginDraggingSessionWithItems: items,
             event: event,
             source: source
         ];
+        BEGINNING.set(false);
         if session.is_null() {
             SESSION.set(None);
             return false;

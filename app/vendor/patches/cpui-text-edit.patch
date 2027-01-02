@@ -1,8 +1,8 @@
 diff --git a/src/context.rs b/src/context.rs
-index 44d9628251736630fe59cc3f4c0aae86722ab6d2..d676cc7bae5661ea867c7c50cd6208eb62948d82 100644
+index 14357db48cb6daef5624b86cd5e777c392da1729..bb5bc203fd3eb83dbc7e901ed66d4f95870633f5 100644
 --- a/src/context.rs
 +++ b/src/context.rs
-@@ -8,7 +8,7 @@ mod labels;
+@@ -11,7 +11,7 @@ mod labels;
  mod pointer;
  mod settings;
  mod snap;
@@ -10,12 +10,12 @@ index 44d9628251736630fe59cc3f4c0aae86722ab6d2..d676cc7bae5661ea867c7c50cd6208eb
 +pub(crate) mod text;
  pub(crate) mod touch;
  
- pub(crate) use text::EditCommand;
+ pub(crate) use labels::Source;
 diff --git a/src/context/text.rs b/src/context/text.rs
-index c2ed5fa0f7882cc07cf2eb46f44c2d993707f383..3b5b92dbd74e760ccb9b7837548d88530b2e8715 100644
+index 113ab5b923ed61cfeb37112c5c5d11e3d35cc3d5..f30fd786aa94ddc2a64065d29bf927c70db8ef82 100644
 --- a/src/context/text.rs
 +++ b/src/context/text.rs
-@@ -14,10 +14,14 @@ use crate::wrap::LineBox;
+@@ -15,10 +15,14 @@ use crate::wrap::{Cut, Fit, LineBox};
  /// A command of the edit menu of a text input or selectable text, which touch or a right click
  /// shows, in the menu's order.
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +31,7 @@ index c2ed5fa0f7882cc07cf2eb46f44c2d993707f383..3b5b92dbd74e760ccb9b7837548d8853
      SelectAll,
  }
  
-@@ -458,7 +462,7 @@ impl Context {
+@@ -494,7 +498,7 @@ impl Context {
          }
      }
  
@@ -41,22 +41,22 @@ index c2ed5fa0f7882cc07cf2eb46f44c2d993707f383..3b5b92dbd74e760ccb9b7837548d8853
              Content::Text { text, .. } | Content::Rich { text, .. } => {
                  &self.strings[text.start as usize..text.end as usize]
 diff --git a/src/lib.rs b/src/lib.rs
-index e462f0b8895edbf622ad8409917bf9e663cdba44..72093a27fc2849051d5ad6db256c1840427384a6 100644
+index b88a576bccc50f7d5a8bc532e3fc9b721750505b..f728231dda57854e748ad0e6a7e97d8980ad4c28 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -197,6 +197,7 @@ pub use offscreen::Offscreen;
- pub use style::{
-     Align, BorderStyle, BoxShadow, Direction, Edges, Gradient, Inset, Length, Shadow, Sizing, Style,
+@@ -202,6 +202,7 @@ pub use style::{
+     Align, BorderSides, BorderStyle, BoxShadow, Direction, Edges, Gradient, Inset, Length, Shadow,
+     Sizing, Style,
  };
 +pub use context::text::EditCommand as TextEditCommand;
  pub use theme::{BaseColor, Theme};
  pub use ui::ImageError;
  pub use ui::{
 diff --git a/src/ui.rs b/src/ui.rs
-index 9321c087c57fcf23f9d815fe65f1905afe91843f..0c58c96972273119b6e8de77be06cc80181030b1 100644
+index 371d0a4d897e257f9709dc1be19295ad79597ea8..aaddc070f840545ebad56ab0f0edb5f4add7cf8d 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
-@@ -913,6 +913,30 @@ impl<'a> Ui<'a> {
+@@ -979,6 +979,30 @@ impl<'a> Ui<'a> {
          }
      }
  
@@ -87,18 +87,3 @@ index 9321c087c57fcf23f9d815fe65f1905afe91843f..0c58c96972273119b6e8de77be06cc80
      /// Reads the clipboard's image as PNG, such as a screenshot or an image copied in a browser;
      /// `None` if it holds none. An image [copied](Self::copy_image) earlier in this frame is
      /// returned, and text copied then leaves none.
-diff --git a/src/ui/text_input.rs b/src/ui/text_input.rs
-index cc7dfe6d1d67849e3d1b5754c310663bd8b9c413..e311e1e6b9f062e772b1ea7d28c5c96fdb32fdf1 100644
---- a/src/ui/text_input.rs
-+++ b/src/ui/text_input.rs
-@@ -812,7 +812,9 @@ impl Widget for TextInput<'_> {
-         if focused && ctx.touch.owner == Some(id) {
-             editor.touch(ctx, to_text);
-         }
--        if let Some((_, command)) = ctx.edit_command.take_if(|(target, _)| *target == id) {
-+        if let Some((_, command)) = ctx.edit_command.take_if(|(target, _)| *target == id)
-+            && !disabled
-+        {
-             editor.command(ctx, command, &mut response);
-         }
-         if focused {

@@ -477,7 +477,7 @@ impl<'a> Ui<'a> {
             (None, false) => (0, px(&state)),
         };
         let n = &mut self.ctx.tree.nodes[node as usize];
-        (n.scroll, n.both_axes) = (scroll, both_axes);
+        (n.scroll, n.both_axes, n.scrolls) = (scroll, both_axes, true);
         self.ctx.scrollers.push((id, node, horizontal));
         if both_axes {
             self.ctx.scrollers.push((x_id, node, true));
@@ -500,7 +500,7 @@ impl<'a> Ui<'a> {
     pub(super) fn pan(&mut self, node: u32) {
         let nodes = &self.ctx.tree.nodes;
         let (mut at, mut held) = (node as usize, false);
-        while !held && nodes[at].float.is_none() && nodes[at].parent != NONE {
+        while !held && !nodes[at].floating() && nodes[at].parent != NONE {
             at = nodes[at].parent as usize;
             held = (self.ctx.scrollers.iter()).any(|&(_, n, across)| across && n as usize == at);
             let style = &nodes[at].style;

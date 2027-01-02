@@ -106,6 +106,22 @@ pub(crate) fn title_bar_insets(window: &Window) -> TitleBarInsets {
     }
 }
 
+/// Let winit finish this callback before `AppKit` enters its zoom loop, so resize events can
+/// reach the app while the window animates.
+pub(crate) fn schedule_zoom(window: &Window) {
+    let Some(view) = ns_view(window) else {
+        return;
+    };
+    // SAFETY: on the main thread, the run loop retains the view's window until `zoom:` runs.
+    unsafe {
+        let window: *mut AnyObject = msg_send![view, window];
+        if let Some(window) = window.as_ref() {
+            let _: () = msg_send![window, performSelector: sel!(zoom:),
+                withObject: std::ptr::null::<AnyObject>(), afterDelay: 0.0f64];
+        }
+    }
+}
+
 /// What a double click on the title bar does, as set in System Settings.
 pub(crate) enum DoubleClick {
     Zoom,

@@ -9,9 +9,10 @@ fn pasted_text_uses_unix_newlines() {
 }
 
 #[test]
-fn copied_text_uses_windows_newlines_without_doubling() {
-    assert_eq!(windows_newlines("a\nb"), "a\r\nb");
-    assert_eq!(windows_newlines("a\r\nb\rc"), "a\r\nb\r\nc");
+fn windows_text_preserves_complete_lines_or_rejects_the_write() {
+    let expected: Vec<_> = "a\r\nb\r\nc\r\nd\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(windows_text("a\nb\r\nc\rd"), Some(expected));
+    assert_eq!(windows_text("partial\0text"), None);
 }
 
 #[test]
@@ -85,7 +86,9 @@ fn a_wheel_message_with_control_reads_as_control_held() {
             time: 0,
             pt: POINT { x: 0, y: 0 },
         };
-        super::windows::watch_wheel(std::ptr::from_ref(&msg).cast());
+        assert!(!super::windows::filter_input(
+            std::ptr::from_ref(&msg).cast()
+        ));
         super::wheel_control()
     };
     assert!(wheel((120 << 16) | 0x0008));

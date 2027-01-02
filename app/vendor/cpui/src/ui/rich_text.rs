@@ -8,10 +8,11 @@ use cpui_render::{Color, Font, FontKind, FontWeight};
 
 use super::text::InheritedFont;
 use super::{Element, Kind, Response, Tone, Ui, Widget};
+use crate::context::Source;
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, KeySet};
-use crate::rich::{Look, Run, RunKind, RunWidths};
+use crate::rich::{Look, Run, RunKind};
 use crate::style::{Align, Length, Sizing, Style};
 use crate::theme::Theme;
 use crate::wrap::{LineBox, Measure};
@@ -709,7 +710,9 @@ impl<K> Element<'_, '_, RichText<K>> {
     /// Lets the user select across the runs and copy them as plain text.
     ///
     /// Dragging selects, a double click selects a word and a triple click everything, as in
-    /// selectable [text](Ui::text). A press on a link or tag clicks it instead.
+    /// selectable [text](Ui::text). A primary click on a link or tag activates it instead.
+    /// A right click anywhere in the paragraph offers Copy and Select All unless the app supplies a
+    /// [context menu](Ui::context_menu) for the paragraph.
     ///
     /// # Examples
     ///
@@ -897,6 +900,11 @@ impl<K> Element<'_, '_, RichText<K>> {
 impl<K> Widget for RichText<K> {
     fn show(self, ui: &mut Ui<'_>) -> Response {
         let disabled = ui.disabled;
+        // Links and tags handle primary and middle clicks. A right click belongs to the
+        // selectable paragraph, including when the app supplies its menu.
+        if self.selectable && self.hovered && ui.ctx.secondary.is_some() {
+            ui.ctx.secondary = Some(self.id);
+        }
         let mut response = ui.respond(self.id);
         // Links take focus and claim Space and Enter only when the paragraph is enabled.
         for i in self.links.start as usize..self.links.end as usize {
@@ -920,20 +928,20 @@ impl<K> Widget for RichText<K> {
         let fonts = ui.renderer.font_system();
         let face = Font::ui(self.size);
         let s = &ctx.strings[self.text.start as usize..self.text.end as usize];
-        let mut widths = RunWidths {
-            fonts,
-            runs: &ctx.runs[runs],
-            base: self.text.start,
+        let source = Source {
             font: face,
+            text: s,
+            runs: &ctx.runs[runs],
         };
+        let widths = || source.run_widths(fonts, self.text.start, self.wrap);
         let m = fonts.metrics(face);
         let metrics = LineBox::new(&m, self.size, self.line_height);
         // Minimum width: the widest unbreakable part when wrapping, the ellipsis when truncating.
         let (content, min) = if self.wrap {
-            let (w, min) = crate::wrap::measure(s, widths);
+            let (w, min) = ctx.labels.widths(source, || crate::wrap::measure(s, widths()));
             (w.ceil(), min.ceil())
         } else {
-            let w = widths.width(s, 0..s.len());
+            let w = widths().width(s, 0..s.len());
             (w.ceil(), fonts.measure(face, crate::wrap::ELLIPSIS))
         };
         let style = Style::default().w(self.width);
@@ -955,11 +963,7 @@ impl<K> Widget for RichText<K> {
             selection: 0..0,
         });
         if self.selectable {
-            ctx.widgets.push((self.id, node));
-            ctx.selectables.push((self.id, node));
-            if ctx.hot == Some(self.id) || ctx.active == Some(self.id) {
-                ctx.cursor = CursorIcon::Text;
-            }
+            ctx.register_selectable(self.id, node);
         }
         // A link without text has nothing to point at or name.
         let links = (self.links.start as usize..self.links.end as usize).filter(|&i| {

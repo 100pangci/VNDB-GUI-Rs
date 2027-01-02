@@ -1,9 +1,16 @@
 //! Gallery shared by the `gallery` example, the documentation site and snapshot tests.
 
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+
 use cpui::{
-    Align, App, Color, Date, IconName, Locale, Rect, Shortcut, Sizing, Sort, SortDirection, Style,
-    TableColumn, Ui,
+    Align, App, Color, Date, Edges, Frame, IconName, Locale, Rect, Shortcut, Sizing, Sort,
+    SortDirection, Style, TableColumn, ToastStyle, Ui,
 };
+// The standard clock is not available in a browser.
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 cpui::actions! {
     enum Command {
@@ -11,6 +18,8 @@ cpui::actions! {
     }
 }
 
+/// The tag of the waveform's custom area, unlike those of other pages beside the gallery.
+pub const WAVE: u32 = u32::MAX;
 /// The blocks, in the order they are placed.
 const BLOCKS: usize = 16;
 /// Narrowest column, and the space between columns and between blocks.
@@ -55,6 +64,9 @@ pub struct Gallery {
     pub wave_time: f32,
     pub wave_seen: f32,
     pub wave_playing: bool,
+    /// When `ui` last ran, from which `paint` carries the wave on, and its color.
+    pub wave_at: Option<Instant>,
+    pub wave_ink: Swatch,
     /// Changes the pattern of the cells.
     pub cells: u64,
     /// Where the name input, the template select and the popover button were last drawn.
@@ -146,7 +158,7 @@ const KINDS: [(&str, &str); 6] = [
     ("photo", "png"),
     ("draft", "txt"),
     ("scan", "pdf"),
-    ("backup", "zip"),
+    ("workspace-backup-before-migration", "zip"),
     ("sketch", "svg"),
 ];
 const FILES: usize = 120;
@@ -190,10 +202,16 @@ fn labelled(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
     });
 }
 
-impl App for Gallery {
-    fn ui(&mut self, ui: &mut Ui<'_>) {
+impl Gallery {
+    /// Mobile apps can add a menu for their system integration.
+    pub fn ui_with_menus(&mut self, ui: &mut Ui<'_>, extra: impl FnOnce(&mut Ui<'_>)) {
+        ui.set_tooltip_delay(Duration::from_millis(500));
         if !self.in_page {
-            self.menus(ui);
+            ui.set_toast_margin(Edges {
+                bottom: 24.0,
+                ..Edges::all(16)
+            });
+            self.menus(ui, extra);
         }
         // A page keeps a little room for the focus rings at the edges.
         let pad = if self.in_page { 6.0 } else { 40.0 };
@@ -228,6 +246,30 @@ impl App for Gallery {
     }
 }
 
+impl App for Gallery {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.ui_with_menus(ui, |_| {});
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+        if tag != WAVE {
+            return;
+        }
+        let since = self.wave_at.filter(|_| self.wave_playing);
+        let time = self.wave_time + since.map_or(0.0, |at| at.elapsed().as_secs_f32());
+        // Bars two pixels apart, as tall as two sines multiplied, one moving with time.
+        let bars = (rect.w / 2.0) as usize;
+        for i in 0..bars {
+            let x = i as f32 / bars as f32;
+            let moving = (x * 9.0 - time * 2.0).sin() * (x * 53.0).sin();
+            let level = moving * (1.0 - (2.0 * x - 1.0).abs());
+            let height = (level.abs() * rect.h).max(1.0);
+            let (left, top) = (rect.x + i as f32 * 2.0, rect.y + (rect.h - height) / 2.0);
+            frame.rect(Rect::new(left, top, 1.0, height), self.wave_ink.0);
+        }
+    }
+}
+
 impl Gallery {
     fn block(&mut self, ui: &mut Ui<'_>, block: usize) {
         match block {
@@ -250,7 +292,7 @@ impl Gallery {
         }
     }
 
-    fn menus(&mut self, ui: &mut Ui<'_>) {
+    fn menus(&mut self, ui: &mut Ui<'_>, extra: impl FnOnce(&mut Ui<'_>)) {
         ui.menu_bar().children(|ui| {
             ui.menu("File").children(|ui| {
                 ui.menu_item("New").icon(IconName::Plus);
@@ -282,32 +324,26 @@ impl Gallery {
                     ui.set_locale(Locale::en());
                 }
             });
+            extra(ui);
         });
     }
 
     fn wave(&mut self, ui: &mut Ui<'_>) {
-        block(ui, "Waveform", "ui.canvas", |ui| {
-            let time = self.wave_time;
-            ui.canvas(Sizing::FILL, 96).paint(|p| {
-                let (w, h) = p.size();
-                let ink = p.theme().foreground;
-                // Bars two pixels apart, as tall as two sines multiplied, one moving with time.
-                let bars = (w / 2.0) as usize;
-                for i in 0..bars {
-                    let x = i as f32 / bars as f32;
-                    let moving = (x * 9.0 - time * 2.0).sin() * (x * 53.0).sin();
-                    let level = moving * (1.0 - (2.0 * x - 1.0).abs());
-                    let bh = (level.abs() * h).max(1.0);
-                    p.rect(Rect::new(i as f32 * 2.0, (h - bh) / 2.0, 1.0, bh), ink);
-                }
-            });
+        block(ui, "Waveform", "ui.custom_area", |ui| {
             let now = ui.elapsed().as_secs_f32();
             if self.wave_playing {
-                // Asks for the next frame only while playing.
                 self.wave_time += now - self.wave_seen;
-                ui.request_repaint();
             }
             self.wave_seen = now;
+            self.wave_at = Some(Instant::now());
+            self.wave_ink = Swatch(ui.theme().foreground);
+            // Painted on every refresh while playing, without running `ui`.
+            let area = ui.custom_area(WAVE, Sizing::FILL, 96);
+            if self.wave_playing {
+                area.animated();
+            } else {
+                area.revision(u64::from(self.wave_time.to_bits()));
+            }
             ui.row().gap(12).items_center().children(|ui| {
                 let (label, icon) = if self.wave_playing {
                     ("Pause", IconName::Pause)
@@ -371,11 +407,34 @@ impl Gallery {
 
     fn preferences(&mut self, ui: &mut Ui<'_>) {
         block(ui, "Preferences", "ui.switch", |ui| {
-            ui.switch(&mut self.notify, "Notify when a build finishes");
-            ui.switch(&mut self.motion, "Reduce motion");
+            for (on, label) in [
+                (&mut self.notify, "Notify when a build finishes"),
+                (&mut self.motion, "Reduce motion"),
+            ] {
+                ui.switch(on, label)
+                    .when(self.density == 0, |s| s.small())
+                    .min_h(if self.density == 2 { 40 } else { 24 });
+            }
             ui.column().w_fill().gap(10).children(|ui| {
                 labelled(ui, "Volume", |ui| {
-                    ui.text(format_args!("{:.0}", self.volume)).text_sm().muted();
+                    ui.row().gap(4).children(|ui| {
+                        ui.text(format_args!("{:.0}%", self.volume)).text_sm().muted();
+                        for (label, icon, step) in [
+                            ("Lower volume", IconName::Minus, -1.0),
+                            ("Raise volume", IconName::Plus, 1.0),
+                        ] {
+                            let next = (self.volume + step).clamp(0.0, 100.0);
+                            let button = ui.button(label).ghost().small().icon(icon).icon_only();
+                            if button
+                                .tooltip(label)
+                                .repeat_on_hold()
+                                .disabled(next == self.volume)
+                                .clicked()
+                            {
+                                self.volume = next;
+                            }
+                        }
+                    });
                 });
                 ui.slider(&mut self.volume, 0.0..=100.0).step(1.0).aria_label("Volume");
             });
@@ -407,11 +466,13 @@ impl Gallery {
                 TableColumn::new("Name").sortable(),
                 TableColumn::new("Size").w(88).align(Align::End).sortable(),
             ];
-            let table = ui.table(&columns, shown.len()).h(204).selected(&mut self.row);
+            let table = ui.table(&columns, shown.len()).striped().h(204).selected(&mut self.row);
             let table = table.sort(&mut self.sort).show(|row, i| {
                 let file = shown[i];
-                row.text(file_name(file));
+                let name = file_name(file);
+                row.text(&name).truncate_middle();
                 row.text(size_text(file_size(file))).muted();
+                row.tooltip(name);
             });
             if table.sort_changed() {
                 self.row = None;
@@ -522,7 +583,7 @@ impl Gallery {
                 ui.button("Outline").outline();
             });
             ui.flow().gap(8).children(|ui| {
-                ui.button("New").icon(IconName::Plus).small();
+                ui.button("New").small().icon(IconName::Plus).icon_gap(4);
                 ui.button("Ghost").icon_end(IconName::ChevronRight).ghost().small();
                 ui.button("Disabled").small().disabled(true);
                 let refresh = ui.button("Refresh").icon(IconName::Refresh).outline().small();
@@ -548,18 +609,34 @@ impl Gallery {
     fn overlays(&mut self, ui: &mut Ui<'_>) {
         block(ui, "Overlays", "ui.popover", |ui| {
             ui.flow().gap(8).children(|ui| {
-                let more = ui.button("Popover").outline().tooltip("Opens a popover").response();
-                self.more = more.rect();
-                ui.popover(&more).children(|ui| {
-                    ui.text("Popover").font_semibold();
-                    ui.text("Click outside or press Esc to close.").text_sm().muted();
-                });
-                let menu = ui.button("Menu").icon_end(IconName::ChevronDown).outline().response();
-                ui.dropdown_menu(&menu).children(|ui| {
-                    ui.menu_item("Duplicate").icon(IconName::Copy);
-                    ui.menu_item("Download").icon(IconName::Download);
-                    ui.menu_separator();
-                    ui.menu_item("Delete").icon(IconName::Trash).danger();
+                ui.row().gap(4).children(|ui| {
+                    let more = ui.button("Popover").outline().tooltip("Opens a popover").response();
+                    self.more = more.rect();
+                    ui.popover(&more).children(|ui| {
+                        ui.text("Popover").font_semibold();
+                        ui.text("Click outside or press Esc to close.").text_sm().muted();
+                    });
+                    let menu = ui
+                        .button("More actions")
+                        .icon(IconName::ChevronDown)
+                        .icon_only()
+                        .outline()
+                        .tooltip("More actions")
+                        .response();
+                    ui.dropdown_menu(&menu).anchor(&more).children(|ui| {
+                        for (label, icon) in [
+                            ("Duplicate", IconName::Copy),
+                            ("Download", IconName::Download),
+                        ] {
+                            ui.menu_item(label).icon(icon).icon_size(14).icon_gap(6);
+                        }
+                        ui.menu_separator();
+                        ui.menu_item("Delete")
+                            .icon(IconName::Trash)
+                            .icon_size(14)
+                            .icon_gap(6)
+                            .danger();
+                    });
                 });
                 if !self.in_page && ui.button("Dialog").outline().clicked() {
                     self.dialog_open = true;
@@ -669,7 +746,7 @@ impl Gallery {
                     return;
                 }
                 if ui.button("Save").outline().small().clicked() {
-                    ui.toast("Saved").success();
+                    ui.toast("Saved").success().style(ToastStyle::Alert).icon_size(16);
                 }
                 if ui.button("Delete").outline().small().clicked() {
                     self.deleted += 3;

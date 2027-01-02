@@ -1,12 +1,12 @@
 use std::fmt::Display;
 use std::ops::Range;
 
+use super::checkbox::Label;
 use super::{Element, Kind, Response, Ui, Widget};
 use crate::element::Content;
 use crate::input::KeySet;
 use crate::style::{Length, Style};
 
-const TRACK_WIDTH: f32 = 36.0;
 const LABEL_GAP: f32 = 8.0;
 
 /// A switch, declared with [`Ui::switch`].
@@ -23,8 +23,10 @@ const LABEL_GAP: f32 = 8.0;
 pub struct Switch<'v> {
     on: &'v mut bool,
     text: Range<u32>,
+    track: (f32, f32),
     min_width: f32,
     min_height: f32,
+    label: Label,
 }
 
 impl<'a> Ui<'a> {
@@ -49,14 +51,81 @@ impl<'a> Ui<'a> {
         let switch = Switch {
             on,
             text,
+            track: (36.0, 20.0),
             min_width: 0.0,
             min_height: 0.0,
+            label: Label::default(),
         };
         Element::new(self, switch)
     }
 }
 
 impl Element<'_, '_, Switch<'_>> {
+    /// Uses a compact 28 × 16 track. The label keeps its usual size.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut sync = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.switch(&mut sync, "Sync").small().min_h(40);
+    /// # });
+    /// ```
+    pub fn small(self) -> Self {
+        self.track_size(28, 16)
+    }
+
+    /// Sets the track size in logical pixels. The default is 36 × 20.
+    ///
+    /// The width must exceed the height so the thumb can travel. Ignores nonpositive or
+    /// nonfinite sizes. Use [`min_w`](Self::min_w) and [`min_h`](Self::min_h) for a larger target.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut sync = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.switch(&mut sync, "").track_size(32, 18).min_w(48).min_h(40).aria_label("Sync");
+    /// # });
+    /// ```
+    pub fn track_size(self, width: impl Length, height: impl Length) -> Self {
+        let (w, h) = (width.px(), height.px());
+        self.with(|switch| {
+            if w.is_finite() && w > h && h > 0.0 {
+                switch.track = (w, h);
+            }
+        })
+    }
+
+    /// Puts the label before the track. With [`w_fill`](Self::w_fill), the track then goes to
+    /// the right edge, as in a list of settings.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut sync = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.switch(&mut sync, "Sync").label_left().w_fill();
+    /// # });
+    /// ```
+    pub fn label_left(self) -> Self {
+        self.with(|switch| switch.label.left = true)
+    }
+
+    /// Stretches across the container: a click anywhere in the row toggles it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut sync = true;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.switch(&mut sync, "Sync").w_fill();
+    /// # });
+    /// ```
+    pub fn w_fill(self) -> Self {
+        self.with(|switch| switch.label.fill = true)
+    }
+
     /// Sets the minimum layout and pointer-target width in logical pixels, including any label.
     /// Enlarging a switch without a label centers the track horizontally without resizing it.
     /// A non-positive or non-finite width removes the minimum.
@@ -110,22 +179,35 @@ impl Widget for Switch<'_> {
         // Kept only while they move or are on, unlike `animate`.
         let hover = ui.ctx.fade(id, 1, response.hovered && !disabled, 1.0);
         let press = ui.ctx.fade(id, 2, response.pressed && !disabled, 1.0);
-        let mut style = Style::row()
-            .gap(LABEL_GAP)
-            .min_w(self.min_width)
-            .min_h(self.min_height)
-            .dimmed(&theme, disabled);
-        if self.text.is_empty() && self.min_width > TRACK_WIDTH + LABEL_GAP {
-            // The empty label's usual gap must not offset the track in the wider target.
-            style = style.gap(0).justify_center();
-        }
+        let (width, height) = self.track;
+        let labelled = !self.text.is_empty();
+        let row = self.label.row(Style::row()).dimmed(&theme, disabled);
+        let style = if labelled {
+            row.gap(LABEL_GAP).min_w(self.min_width).min_h(self.min_height)
+        } else {
+            // Preserve the label-free target without reserving a gap on just one side.
+            let row = row
+                .min_w(self.min_width.max(width + LABEL_GAP))
+                .min_h(self.min_height.max(ui.glyph_height(theme.font_size)));
+            match (self.label.fill, self.label.left) {
+                (false, _) => row.justify_center(),
+                (true, true) => row.justify_end(),
+                (true, false) => row,
+            }
+        };
         let node = ui.open(style, Content::Box);
         if !disabled {
             ui.ctx.widgets.push((id, node));
         }
+        if labelled {
+            self.label.text(ui, &self.text, true);
+        }
         let track = ui.leaf(
             // The ring goes around the track, not the label.
-            Style::default().w(TRACK_WIDTH).h(20).rounded(10).focus_ring(&theme, ring),
+            Style::default()
+                .size(width, height)
+                .rounded(height / 2.0)
+                .focus_ring(&theme, ring),
             (0.0, 0.0),
             Content::Switch {
                 on,
@@ -138,7 +220,9 @@ impl Widget for Switch<'_> {
                 },
             },
         );
-        ui.text_leaf_range(self.text.clone(), theme.font_size, theme.foreground, false);
+        if labelled {
+            self.label.text(ui, &self.text, false);
+        }
         ui.ctx.tree.close();
         // Revealing a larger target must show the track and its ring, not just its padding.
         let focus = if self.min_width > 0.0 || self.min_height > 0.0 {

@@ -5,6 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use cpui::{
     App, BoxShadow, Color, Context, FillRule, Frame, Keymap, Offscreen, Path, Rect, Shortcut,
@@ -150,7 +151,7 @@ impl App for Everything {
             ];
             let table = ui.table(&columns, 50).h(100).sort(&mut self.sort);
             table.show(|row, i| {
-                row.text(format_args!("文件 {i}"));
+                row.text(format_args!("工作区备份文件-{i}.zip")).truncate_middle();
                 row.text(i * 3);
             });
         });
@@ -287,19 +288,26 @@ fn steady_frames_do_not_allocate() {
         ..Everything::default()
     };
 
+    // Advance at 30 Hz so the toast slides fully into view before we count allocations.
+    let mut now = Instant::now();
+    let mut frame = |ctx: &mut Context, app: &mut Everything| {
+        now += Duration::from_millis(33);
+        ctx.input.time = Some(now);
+        ctx.frame(&mut renderer, app)
+    };
     for _ in 0..3 {
-        ctx.frame(&mut renderer, &mut app);
+        frame(&mut ctx, &mut app);
     }
     ctx.input.pointer = Some(center(app.input));
     ctx.input.pressed = true;
-    ctx.frame(&mut renderer, &mut app);
+    frame(&mut ctx, &mut app);
     ctx.input.released = true;
-    ctx.frame(&mut renderer, &mut app);
+    frame(&mut ctx, &mut app);
     ctx.input.pointer = Some((400.0, 500.0));
     ctx.input.scroll = 2400.0;
     ctx.input.shortcuts.push(Shortcut::command('s'));
     for _ in 0..5 {
-        ctx.frame(&mut renderer, &mut app);
+        frame(&mut ctx, &mut app);
     }
 
     // Check that the counter counts.
@@ -322,7 +330,7 @@ fn steady_frames_do_not_allocate() {
         if i % 4 == 0 {
             ctx.input.shortcuts.push(Shortcut::command('s'));
         }
-        outputs.push(ctx.frame(&mut renderer, &mut app));
+        outputs.push(frame(&mut ctx, &mut app));
     }
     COUNTING.with(|on| on.set(false));
 

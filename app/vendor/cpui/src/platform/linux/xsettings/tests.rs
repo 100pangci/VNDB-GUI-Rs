@@ -36,7 +36,7 @@ fn xsettings_come_before_the_x_resources() {
     let resources = "Xft.dpi:\t96\nXft.rgba:\trgb\nXft.hintstyle:\thintnone\n";
     for big in [false, true] {
         let data = property(big);
-        let settings = settings_of(Some(&data), Some(resources.as_bytes()));
+        let settings = xft_of(Some(&data), Some(resources.as_bytes())).settings();
         let expected = DesktopTextSettings {
             antialias: Some(DesktopAntialias::Subpixel(SubpixelOrder::Bgr)),
             hinting: Some(false),
@@ -47,7 +47,10 @@ fn xsettings_come_before_the_x_resources() {
             let _ = Xft::from_xsettings(&data[..len]);
         }
     }
-    let off = settings_of(None, Some(b"Xft.antialias: false\nXft.rgba: rgb"));
+    let off = xft_of(None, Some(b"Xft.antialias: false\nXft.rgba: rgb")).settings();
     assert_eq!(off.antialias, Some(DesktopAntialias::None));
-    assert_eq!(settings_of(None, None), DesktopTextSettings::default());
+    assert_eq!(
+        xft_of(None, None).settings(),
+        DesktopTextSettings::default()
+    );
 }

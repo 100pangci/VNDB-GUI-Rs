@@ -509,7 +509,7 @@ impl<V: PartialEq> Widget for SegmentedItem<'_, '_, V> {
                 let full = if square {
                     side
                 } else {
-                    let icon = icon.as_ref().map_or(0.0, |_| font + 2.0);
+                    let icon = icon.as_ref().map_or(0.0, |_| super::icon::default_size(font));
                     let label = if icon_only {
                         0.0
                     } else {
@@ -548,7 +548,7 @@ impl<V: PartialEq> Widget for SegmentedItem<'_, '_, V> {
         }
         let color = t.muted_foreground.mix(t.foreground, hover.max(on));
         if let Some(icon) = icon {
-            ui.icon_slot(&icon, font + 2.0, color);
+            ui.icon_slot(&icon, super::icon::default_size(font), color);
         }
         if !icon_only {
             ui.text_leaf_range(text.clone(), font, color, false);

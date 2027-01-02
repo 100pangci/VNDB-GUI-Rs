@@ -299,8 +299,8 @@ impl<'a> Menu<'_, 'a> {
                 if !response.clicked && ui.dismissed(panel, response.last_rect) {
                     scope.open = None;
                     open = false;
-                    // No press means Escape: focus returns to the title.
-                    if !ui.ctx.input.pressed {
+                    // Escape returns focus to the title.
+                    if ui.ctx.input.keys.contains(&Key::Escape) {
                         ui.ctx.focus = Some(id);
                         ui.ctx.focus_visible = true;
                     }

@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DV_E_FORMATETC, S_OK};
-use windows::Win32::System::Com::{FORMATETC, IDataObject};
+use windows::Win32::System::Com::FORMATETC;
 use windows::Win32::System::Ole::{CF_BITMAP, IDropSource};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 
 use super::super::drop::{files_of, format, kinds_of, text_of};
-use super::{Data, DragOut, Source};
+use super::{DragOut, Source, data_object};
 
 #[test]
 fn what_is_dragged_out_reads_as_what_a_window_takes_and_ends_as_the_system_asks() {
@@ -15,7 +15,7 @@ fn what_is_dragged_out_reads_as_what_a_window_takes_and_ends_as_the_system_asks(
         files: vec![PathBuf::from(r"C:\x\a.txt"), PathBuf::from(r"C:\x\ü b.txt")],
         later: None,
     };
-    let data: IDataObject = Data::new(&out).into();
+    let data = data_object(&out);
 
     // As another program, or this window's own drop target, reads it.
     let kinds = kinds_of(&data);
@@ -55,7 +55,7 @@ fn deferred_files_are_made_when_asked_for_not_when_asked_about() {
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         vec![PathBuf::from(r"C:\x\a.txt")]
     });
-    let data: IDataObject = Data::new(&out).into();
+    let data = data_object(&out);
     // Passing over a window only asks which formats there are.
     assert!(kinds_of(&data).files);
     assert_eq!(made.load(std::sync::atomic::Ordering::Relaxed), 0);

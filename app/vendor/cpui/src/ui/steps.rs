@@ -351,7 +351,7 @@ impl Widget for StepItem {
                 None => marker.border(1, t.border),
             };
             ui.open(marker, Content::Box);
-            let glyph = t.font_size_sm + 2.0;
+            let glyph = super::icon::default_size(t.font_size_sm);
             match (icon.as_ref(), failed, state) {
                 (Some(icon), ..) => {
                     ui.icon_slot(icon, glyph, on_fill);

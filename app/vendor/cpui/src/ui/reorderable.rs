@@ -252,6 +252,8 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
         // while the pointer carries it.
         let mut laid = std::mem::take(&mut order.laid);
         laid.clear();
+        // An item was added, whose size only the next pass knows.
+        let mut added = false;
         for entry in items.iter() {
             let item = id.with(("item", key(entry)));
             ui.ctx.check_key(item);
@@ -273,6 +275,7 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
                 },
                 _ => {
                     let kept = order.items.iter().find(|l| l.item == item).copied();
+                    added |= kept.is_none() && !order.items.is_empty();
                     kept.unwrap_or(Laid {
                         item,
                         size: 0.0,
@@ -362,7 +365,9 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
                 let landed = carried.is_none() && (at - slot).abs() <= 0.5;
                 sliding |= carried.is_none() && !landed;
                 if landed {
+                    // The next frame builds it in its place again.
                     order.landing = None;
+                    ui.ctx.repaint = true;
                 }
                 // Raised while carried, settling as it lands.
                 let raised = ui.ctx.animate_slower_effect(
@@ -383,6 +388,8 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
                 continue;
             }
             let at = match order.settling {
+                // The place of an item not laid out yet is known only in the next pass.
+                _ if size == 0.0 => slot,
                 true => ui.ctx.animate_length_effect(item, 0, slot, REVEAL, MotionEffect::Reorder),
                 false => {
                     ui.ctx.hold_length(item, 0, slot);
@@ -479,9 +486,8 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
             // surface color, so that the shadow does not show through it.
             let nodes = &mut ui.ctx.tree.nodes;
             let (first, end) = (node as usize + 1, nodes[node as usize].end as usize);
-            let drawn = |k: &usize| {
-                nodes[*k].style.background.is_some() || nodes[*k].style.border.is_some()
-            };
+            let drawn =
+                |k: &usize| nodes[*k].style.background.is_some() || nodes[*k].style.has_border();
             let surface = (first..end).find(drawn).or((first < end).then_some(first));
             let surface = surface.map(|k| nodes[k].style);
             let radius = surface.map_or(Corners::default(), |style| style.radius);
@@ -499,7 +505,8 @@ impl<'a, T, H: Hash, K: Fn(&T) -> H> Reorderable<'_, 'a, T, K> {
         if floating.is_none() {
             order.landing = None;
         }
-        order.settling = sliding;
+        order.settling = sliding || added;
+        ui.ctx.settle |= added;
         order.items.clear();
         order.items.extend(shown.iter().map(|&i| laid[i]));
         (order.laid, order.shown) = (laid, shown);

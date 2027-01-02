@@ -157,6 +157,31 @@ fn clipped_container_does_not_grow_with_content() {
 }
 
 #[test]
+fn a_filling_clip_with_a_maximum_stays_in_its_parent() {
+    // Down a column, then across a row.
+    for (parent, child) in [
+        (Style::column(), Style::column().fill().max_h(500.0)),
+        (Style::row(), Style::row().fill().max_w(500.0)),
+    ] {
+        let mut t = Tree::default();
+        t.open(parent.w(Sizing::Fixed(200.0)).h(Sizing::Fixed(200.0)));
+        let list = t.open(child.overflow_hidden());
+        for _ in 0..30 {
+            t.leaf(fixed(20.0, 20.0), (0.0, 0.0));
+        }
+        t.layout();
+        assert_eq!(rect(&t, list), (0.0, 0.0, 200.0, 200.0));
+    }
+    // Content of its own is not given up, only room for children.
+    let mut t = Tree::default();
+    t.open(Style::column().h(Sizing::Fixed(20.0)));
+    let style = Style::column().fill().max_h(500.0).overflow_hidden();
+    let text = t.leaf(style, (30.0, 40.0));
+    t.layout();
+    assert_eq!(rect(&t, text), (0.0, 0.0, 30.0, 40.0));
+}
+
+#[test]
 fn subtree_end_marks_contiguous_range() {
     let mut t = Tree::default();
     let root = t.open(Style::column());

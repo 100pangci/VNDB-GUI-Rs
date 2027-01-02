@@ -2,6 +2,7 @@
 
 use std::fmt::Display;
 use std::ops::Range;
+use std::time::Duration;
 
 use cpui_render::Color;
 
@@ -15,7 +16,7 @@ use crate::theme::Theme;
 const SPOKES: usize = 8;
 const TURNS_PER_SECOND: f32 = 1.0;
 
-/// The color of a [`Badge`] or [`Alert`].
+/// The color of a [`Badge`], [`Alert`] or [toast](Ui::toast).
 ///
 /// # Examples
 ///
@@ -46,16 +47,26 @@ impl Tone {
     /// (tinted background, text color). The text is darkened or lightened as needed to stay
     /// readable on the tint.
     pub(super) fn colors(self, t: &Theme) -> (Color, Color) {
-        let (color, strength) = match self {
+        let strength = match self {
             Tone::Neutral => return (t.muted, t.foreground),
-            Tone::Accent => (t.accent, 0.14),
-            Tone::Success => (t.success, 0.14),
-            Tone::Warning => (t.warning, 0.16),
-            Tone::Danger => (t.danger, 0.14),
+            Tone::Warning => 0.16,
+            _ => 0.14,
         };
+        let color = self.solid(t);
         let tint = t.background.mix(color.alpha(1.0), strength).alpha(1.0);
         let text = crate::theme::readable(color, tint, t.foreground);
         (color.alpha(strength), text)
+    }
+
+    /// The tone's color at full strength, for marks and bars.
+    pub(super) fn solid(self, t: &Theme) -> Color {
+        match self {
+            Tone::Neutral => t.muted_foreground,
+            Tone::Accent => t.accent,
+            Tone::Success => t.success,
+            Tone::Warning => t.warning,
+            Tone::Danger => t.danger,
+        }
     }
 
     pub(super) fn icon(self) -> IconName {
@@ -305,6 +316,22 @@ pub struct Alert {
 }
 
 impl<'a> Ui<'a> {
+    /// Let even an unbroken path wrap before it can push an action off the end of the row.
+    pub(super) fn message_column(&mut self, style: Style, text: impl FnOnce(&mut Self)) {
+        let column = self.ctx.tree.nodes.len();
+        self.container(style.w_fill().gap(2)).children(text);
+        self.ctx.tree.nodes[column].yields = true;
+    }
+
+    /// Centers the icon beside the first line, even when the message wraps.
+    pub(super) fn message_icon(&mut self, icon: &IconSource, size: f32, color: Color) -> f32 {
+        let line = self.glyph_height(self.ctx.theme.font_size);
+        self.open(Style::row().h(line.max(size)).self_start(), Content::Box);
+        self.icon_slot(icon, size, color);
+        self.ctx.tree.close();
+        line
+    }
+
     /// A full-width message in a tinted box. The icon follows the tone unless set.
     ///
     /// # Examples
@@ -394,23 +421,15 @@ impl Widget for Alert {
         let node = ui.open(style, Content::Box);
         ui.ctx.widgets.push((id, node));
         let icon = self.icon.unwrap_or(self.tone.icon().into());
-        // Beside the first line of the text, in the middle of that line.
-        let line = ui.glyph_height(t.font_size);
-        ui.open(Style::row().h(line).items_center(), Content::Box);
-        ui.icon_slot(&icon, t.font_size + 2.0, fg);
-        ui.ctx.tree.close();
-        // The column may be narrower than a word too long for the line, as in a path, and text
-        // that fills it then breaks that word instead of pushing past the alert.
-        let column = ui.ctx.tree.nodes.len();
+        let line = ui.message_icon(&icon, super::icon::default_size(t.font_size), fg);
         ui.nested(id, |ui| {
-            ui.column().w_fill().gap(2).text_color(fg).children(|ui| {
+            ui.message_column(Style::column(), |ui| {
                 if let Some(title) = self.title.clone() {
-                    ui.text_from(title).font_bold().w_fill();
+                    ui.text_from(title).font_bold().text_color(fg).w_fill();
                 }
-                ui.text_from(self.text.clone()).w_fill();
+                ui.text_from(self.text.clone()).text_color(fg).w_fill();
             });
         });
-        ui.ctx.tree.nodes[column].yields = true;
         if self.closable {
             // On the first line, taking no more height than it, with its icon against the padding.
             let overhang = (t.control_height_sm - line) / 2.0;
@@ -448,7 +467,9 @@ pub struct Spinner {
 }
 
 impl<'a> Ui<'a> {
-    /// A spinner for work of unknown length. It redraws continuously.
+    /// A spinner for work of unknown length. It is drawn again only when it turns a spoke, 8
+    /// times a second, and stays still with motion off. To show a result as soon as it is ready,
+    /// ask for that frame with a [`Waker`](crate::Waker).
     ///
     /// # Examples
     ///
@@ -464,13 +485,28 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn spinner(&mut self) -> Element<'_, 'a, Spinner> {
-        let size = self.ctx.theme.font_size + 2.0;
+        let size = super::icon::default_size(self.ctx.theme.font_size);
         Element::new(self, Spinner { size })
     }
 
+    pub(super) fn loading_motion(&self) -> bool {
+        self.ctx.theme.motion > 0.0
+            && (!self.ctx.pause_loading_when_unfocused || self.window_focused())
+    }
+
     pub(super) fn spinner_leaf(&mut self, size: f32, color: Color) {
-        let elapsed = (self.ctx.now()).saturating_duration_since(self.ctx.epoch).as_secs_f32();
-        let head = (elapsed * TURNS_PER_SECOND * SPOKES as f32).floor() as usize % SPOKES;
+        let head = if self.loading_motion() {
+            // It turns a spoke at a time, and between two the picture does not change.
+            let step = Duration::from_secs_f32(1.0 / (TURNS_PER_SECOND * SPOKES as f32));
+            let steps = u32::try_from(self.elapsed().as_nanos() / step.as_nanos()).unwrap_or(0);
+            // A covered window is drawn again once it shows.
+            if !self.ctx.covered {
+                self.ctx.turn_at(self.ctx.epoch + step * steps.saturating_add(1));
+            }
+            steps as usize % SPOKES
+        } else {
+            0
+        };
         self.canvas(size, size).decoration().paint(|p| {
             let c = size / 2.0;
             for i in 0..SPOKES {
@@ -487,7 +523,6 @@ impl<'a> Ui<'a> {
                 );
             }
         });
-        self.ctx.repaint = true;
     }
 }
 
@@ -590,6 +625,7 @@ pub struct Empty<'u, 'a> {
     title: Range<u32>,
     description: Option<Range<u32>>,
     icon: Option<IconSource>,
+    tone: Tone,
     shown: bool,
 }
 
@@ -617,12 +653,31 @@ impl<'a> Ui<'a> {
             title,
             description: None,
             icon: None,
+            tone: Tone::Neutral,
             shown: false,
         }
     }
 }
 
 impl<'a> Empty<'_, 'a> {
+    /// Colors the icon and its tile, for the page after something succeeded or failed. Without
+    /// an [`icon`](Self::icon), a tone other than neutral shows its own.
+    ///
+    /// Screen readers are not told the color, so say what happened in the title.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// # use cpui::Tone;
+    /// ui.empty("Payment received").tone(Tone::Success);
+    /// # });
+    /// ```
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
     /// A large muted icon above the title.
     ///
     /// # Examples
@@ -676,15 +731,18 @@ impl<'a> Empty<'_, 'a> {
             self.description.clone(),
             self.icon.clone(),
         );
+        let tone = self.tone;
+        let icon = icon.or((tone != Tone::Neutral).then(|| tone.icon().into()));
+        let (tint, color) = tone.colors(&t);
         let outer = Style::column().fill().center().p(t.spacing * 3.0);
         self.ui.container(outer).children(|ui| {
             let inner = Style::column().max_w(t.wider(400.0)).items_center();
             ui.container(inner).children(|ui| {
                 // The icon sits in a tile, as a picture of what is missing.
                 if let Some(icon) = icon {
-                    let tile = Style::row().w(40).h(40).center().rounded(t.radius_lg).bg(t.muted);
+                    let tile = Style::row().w(40).h(40).center().rounded(t.radius_lg).bg(tint);
                     ui.container(tile).children(|ui| {
-                        ui.icon_slot(&icon, 22.0, t.foreground);
+                        ui.icon_slot(&icon, 22.0, color);
                     });
                     ui.container(Style::default().h(t.spacing * 2.0));
                 }

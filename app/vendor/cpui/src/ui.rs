@@ -15,6 +15,7 @@ mod collapsible;
 mod color_picker;
 mod combobox;
 mod container;
+mod copy_button;
 mod description_list;
 pub(crate) mod drag;
 mod feedback;
@@ -32,6 +33,7 @@ mod painter;
 mod popup;
 mod popup_button;
 mod radio;
+mod rating;
 mod reorderable;
 mod resizable;
 mod rich_text;
@@ -40,6 +42,7 @@ mod segmented;
 mod select;
 mod sidebar;
 mod slider;
+mod statistic;
 mod steps;
 mod switch;
 mod table;
@@ -48,12 +51,14 @@ mod text;
 pub(crate) mod text_input;
 mod text_menu;
 mod time_input;
+mod timeline;
 pub(crate) mod toast;
 mod toggle;
 mod toggle_group;
 mod touch_select;
 pub(crate) mod tree;
 mod widget;
+pub(crate) mod window_buttons;
 
 pub use accordion::{Accordion, AccordionItem, AccordionUi};
 pub use avatar::{Avatar, AvatarGroup};
@@ -66,6 +71,7 @@ pub use collapsible::Collapsible;
 pub use color_picker::ColorPicker;
 pub use combobox::Combobox;
 pub use container::Container;
+pub use copy_button::CopyButton;
 pub use description_list::{DescriptionItem, DescriptionList, DescriptionListUi};
 pub use drag::DropTarget;
 pub use feedback::{Alert, Badge, Empty, Kbd, Spinner, Tone};
@@ -84,10 +90,11 @@ pub use number::{Num, NumberInput};
 pub use pagination::Pagination;
 pub use painter::Painter;
 pub use popup::{
-    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popover, Reveal, Sheet,
-    Tooltip,
+    AlertDialog, ContextMenu, Dialog, Drawer, DropdownMenu, HoverCard, Popconfirm, Popover, Reveal,
+    Sheet, Tooltip,
 };
 pub use radio::{Radio, RadioGroup, RadioGroupUi, RadioItem};
+pub use rating::Rating;
 pub use reorderable::Reorderable;
 pub use resizable::{Resizable, ResizableSecond};
 pub use rich_text::{RichText, RichTextUi, TextRun};
@@ -96,7 +103,8 @@ pub use scroll::{ScrollMetrics, Scrollbar};
 pub use segmented::{Segmented, SegmentedItem, SegmentedUi};
 pub use select::Select;
 pub use sidebar::SidebarItem;
-pub use slider::{Progress, RangeSlider, Slider};
+pub use slider::{Progress, ProgressRing, RangeSlider, Slider};
+pub use statistic::Statistic;
 pub use steps::{StepItem, Steps, StepsUi};
 pub use switch::Switch;
 pub use table::{Sort, SortDirection, Table, TableColumn, TableResponse, TableRow};
@@ -105,7 +113,8 @@ pub use text::Text;
 pub use text_input::{TextInput, TextSelection};
 pub(crate) use text_menu::TextMenu;
 pub use time_input::TimeInput;
-pub use toast::{Toast, ToastPosition};
+pub use timeline::{Timeline, TimelineItem, TimelineUi};
+pub use toast::{Toast, ToastPosition, ToastStyle};
 pub use toggle::Toggle;
 pub use toggle_group::{ToggleGroup, ToggleGroupUi, ToggleItem};
 pub use tree::{Tree, TreeItem, TreeUi};
@@ -123,16 +132,37 @@ use accesskit::Role;
 use crate::access::Access;
 use crate::app::{Appearance, TextScale, Waker};
 use crate::clipboard::ClipboardImage;
-use crate::context::{Context, ThemeScope};
+use crate::context::{Context, Source, ThemeScope};
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{CursorIcon, Key, KeyCode, KeySet, Shortcut};
-use crate::layout::{NONE, Place, float_room};
+use crate::layout::{NONE, Place, float_bounds, float_room};
 use crate::motion::{Motion, Spring};
 use crate::paint::Ink;
 use crate::style::{Align, Sizing, Style};
 use crate::theme::Theme;
-use crate::wrap::LineBox;
+use crate::wrap::{Cut, Fit, LineBox};
+
+fn copy_id(key: impl Hash) -> Id {
+    Id::ROOT.with(("copy", key))
+}
+
+/// A locale's pattern with `value` in its `hole`, or after it where the pattern has none.
+struct Pattern<T> {
+    pattern: &'static str,
+    hole: &'static str,
+    value: T,
+}
+
+impl<T: Display> Display for Pattern<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (pattern, value) = (self.pattern, &self.value);
+        match pattern.split_once(self.hole) {
+            Some((before, after)) => write!(f, "{before}{value}{after}"),
+            None => write!(f, "{pattern} {value}"),
+        }
+    }
+}
 
 /// Widget kinds, part of derived ids.
 #[derive(Debug, Clone, Copy)]
@@ -236,9 +266,7 @@ pub(crate) struct TextSpec {
     text: Range<u32>,
     font: Font,
     color: Color,
-    wrap: bool,
-    /// Wraps to at most this many lines.
-    line_clamp: Option<u32>,
+    fit: Fit,
     /// Unwrapped text may shrink and be truncated.
     shrink: bool,
     /// Height of each line; `None` for the font's own.
@@ -296,8 +324,6 @@ pub struct Ui<'a> {
     chosen: bool,
     /// The group the avatars being declared are in.
     avatars: Option<avatar::Grouped>,
-    /// In a menu: whether its items keep room for an icon, and whether one has had an icon.
-    menu_icons: (bool, bool),
     pub(crate) in_modal: bool,
     /// Inside a closing panel, including any layers declared by its content.
     inert: bool,
@@ -330,7 +356,6 @@ impl<'a> Ui<'a> {
             tooltip_pending: false,
             chosen: false,
             avatars: None,
-            menu_icons: (false, false),
             in_modal: false,
             inert: false,
             entry_target: None,
@@ -847,7 +872,8 @@ impl<'a> Ui<'a> {
         self.in_modal || !(self.ctx.modal.is_some() || self.ctx.modal_before)
     }
 
-    /// Writes `text` to the clipboard after this frame (the X11 clipboard on Linux).
+    /// Writes `text` to the clipboard after this frame. On Linux that is the X11 clipboard, or the
+    /// compositor's own on Wayland where it offers the `ext-data-control` protocol.
     ///
     /// # Examples
     ///
@@ -860,12 +886,53 @@ impl<'a> Ui<'a> {
     /// # });
     /// ```
     pub fn copy_text(&mut self, text: impl Display) {
-        (self.ctx.clipboard, self.ctx.clipboard_image) = (Some(text.to_string()), None);
+        self.ctx.copy_text(text.to_string(), None);
+    }
+
+    /// Like [`copy_text`](Self::copy_text), asking the host for a result under `key`.
+    /// Only the last copy of a frame runs. If another copy replaces it, this one gets no reply.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.button("Copy path").clicked() {
+    ///     ui.copy_text_with_id("path", "/var/log/app.log");
+    /// }
+    /// match ui.take_copy_result("path") {
+    ///     Some(cpui::CopyOutcome::Copied) => { ui.toast("Copied").success(); }
+    ///     Some(cpui::CopyOutcome::Failed) => { ui.toast("Copy failed").danger(); }
+    ///     _ => {}
+    /// }
+    /// # });
+    /// ```
+    pub fn copy_text_with_id(&mut self, key: impl Hash, text: impl Display) {
+        self.ctx.copy_text(text.to_string(), Some(copy_id(key)));
+    }
+
+    /// Takes the reply to [`copy_text_with_id`](Self::copy_text_with_id) once, in the next
+    /// frame. A host that cannot confirm the write reports [`Unknown`](crate::CopyOutcome::Unknown).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// if ui.take_copy_result("link") == Some(cpui::CopyOutcome::Failed) {
+    ///     ui.toast("Could not copy the link").danger();
+    /// }
+    /// # });
+    /// ```
+    pub fn take_copy_result(&mut self, key: impl Hash) -> Option<crate::CopyOutcome> {
+        self.ctx
+            .input
+            .copy_result
+            .take_if(|(id, _)| *id == copy_id(key))
+            .map(|(_, outcome)| outcome)
     }
 
     /// Writes `image` to the clipboard after this frame, as PNG and in the form the system keeps
-    /// images in, for pasting into other programs. Images are written on Windows, macOS, iOS and
-    /// Linux (the X11 clipboard); Android and the web keep the clipboard as it is.
+    /// images in, for pasting into other programs. Android needs `CpuiActivity` and the
+    /// `CpuiClipboard` provider from the distribution guide. The web leaves it unchanged.
     ///
     /// # Examples
     ///
@@ -884,9 +951,8 @@ impl<'a> Ui<'a> {
         self.ctx.write_image = Some(crate::platform::set_clipboard_image);
     }
 
-    /// Reads the clipboard's text (the X11 clipboard on Linux), `None` if it holds none. Text
-    /// copied earlier in this frame is returned, though it is written only after the frame, and
-    /// an image copied then leaves none.
+    /// Reads the clipboard's text, `None` if it holds none. Text copied earlier in this frame is
+    /// returned, though it is written only after the frame, and an image copied then leaves none.
     ///
     /// Read it when the user asks, such as from a Paste button, not every frame: the system can
     /// take a moment to answer, up to half a second on Linux, and iOS asks the user for permission
@@ -907,7 +973,7 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn clipboard_text(&self) -> Option<String> {
         match (&self.ctx.clipboard, &self.ctx.clipboard_image) {
-            (Some(text), _) => Some(text.clone()),
+            (Some((text, _)), _) => Some(text.clone()),
             (None, Some(_)) => None,
             (None, None) => crate::platform::clipboard_text(),
         }
@@ -942,9 +1008,9 @@ impl<'a> Ui<'a> {
     /// returned, and text copied then leaves none.
     ///
     /// Read it when the user pastes, as [`Response::pasted`] reports for a text input, or asks,
-    /// not every frame: the image may be converted to PNG first. Images are read on Windows,
-    /// macOS, iOS and Linux (the X11 clipboard); Android and the web give `None`. iOS asks the
-    /// user for permission when the image comes from another app.
+    /// not every frame: the image may be converted to PNG first. Android reads accessible
+    /// content URIs. The web gives `None`. iOS asks the user for permission
+    /// when the image comes from another app.
     ///
     /// # Examples
     ///
@@ -1241,6 +1307,12 @@ impl<'a> Ui<'a> {
 
     /// Keeps redrawing at the display's refresh rate after this frame.
     ///
+    /// Each of these frames runs `ui` and costs processor time and energy, in the app and in the
+    /// system's compositor. When the picture changes only now and then, ask for the frame at its
+    /// next change with [`request_repaint_after`](Ui::request_repaint_after). For art that moves
+    /// on its own, an [animated](crate::Element::animated) custom area is drawn again without
+    /// running `ui`.
+    ///
     /// # Examples
     ///
     /// ```
@@ -1382,18 +1454,26 @@ impl<'a> Ui<'a> {
         let (width, height) = self.renderer.logical_size();
         let place = place.into();
         let window = Rect::new(0.0, 0.0, width, height);
-        let room = float_room(place.0, window);
+        let bounds = float_bounds(place.0, place.2, window, self.ctx.tree.screen);
+        let room = float_room(place.0, bounds);
         let border = style.border.map_or(0.0, |(width, _)| width);
-        let body = Style::column()
-            .w_fill()
-            .gap(style.gap)
-            .padding(style.padding)
-            .max_h((room - 2.0 * margin - 2.0 * border).max(0.0));
-        let panel = Style {
+        let mut panel = Style {
             gap: 0.0,
             padding: Default::default(),
             ..style
         };
+        // Bounded, so that a panel that clips still grows with its content, up to here.
+        let limit = (room - 2.0 * margin - 2.0 * border).max(0.0);
+        panel.max_height = style.max_height.min(limit);
+        let mut body = Style::column()
+            .w_fill()
+            .gap(style.gap)
+            .padding(style.padding)
+            .max_h(panel.max_height);
+        // A set height is passed on, so that a spacer in the content reaches the bottom.
+        if matches!(style.height, Sizing::Fixed(_)) {
+            body = body.h_fill();
+        }
         self.float_layer(place, panel, true, |ui| {
             ui.scroll_area(body, false, ScrollSetup::default(), f)
         })
@@ -1481,6 +1561,31 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn separator(&mut self) {
         self.rule(Style::default().w_fill().h(1));
+    }
+
+    /// A line across with `text` in the middle of it, such as "or" between two ways to go on.
+    ///
+    /// A text too long for the width ends with an ellipsis. Screen readers read the text, and
+    /// not the lines.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.button("Continue with a passkey");
+    /// ui.labeled_separator("or");
+    /// ui.button("Continue with email");
+    /// # });
+    /// ```
+    pub fn labeled_separator(&mut self, text: impl Display) {
+        let gap = self.ctx.theme.spacing * 1.5;
+        self.row().w_fill().gap(gap).children(|ui| {
+            // The lines share what the text leaves, and keep a stub each beside a long one.
+            let line = Style::default().w_fill().h(1).min_w(gap);
+            ui.rule(line);
+            ui.text(text).text_sm().muted().truncate();
+            ui.rule(line);
+        });
     }
 
     /// A line down a row, as tall as the row, between groups of buttons in a toolbar.
@@ -1818,6 +1923,13 @@ impl<'a> Ui<'a> {
         target.is_some_and(|t| t == id || self.ctx.widgets[widgets..].iter().any(|&(w, _)| w == t))
     }
 
+    /// As [`within`](Self::within), for the widget a click was on, but not one in a popup or dialog
+    /// declared inside, which is on a layer above.
+    fn clicked_within(&self, id: Id, widgets: usize, target: Option<Id>) -> bool {
+        let shown = |(x, y)| self.ctx.pointer_in_widget(id, x, y).is_some();
+        self.within(id, widgets, target) && self.ctx.input.pointer.is_some_and(shown)
+    }
+
     /// Adds a Tab stop. A disabled widget is none, though a [field](Ui::field) still names it.
     fn focus_order(&mut self, id: Id, node: u32) {
         self.ctx.first_control.get_or_insert(id);
@@ -1890,10 +2002,37 @@ impl<'a> Ui<'a> {
         (start, items.len() as u32)
     }
 
+    fn disabled_indices(&self, off: (u32, u32)) -> &[u32] {
+        &self.ctx.disabled_items[off.0 as usize..off.1 as usize]
+    }
+
     /// Whether the option at `index` is among those noted as `off`.
     fn is_off(&self, off: (u32, u32), index: usize) -> bool {
-        let items = &self.ctx.disabled_items[off.0 as usize..off.1 as usize];
-        items.binary_search(&(index as u32)).is_ok()
+        self.disabled_indices(off).binary_search(&(index as u32)).is_ok()
+    }
+
+    /// Checks just the disabled options when clearing a choice or removing a chip by value.
+    fn value_is_off<V: PartialEq, T>(
+        &self,
+        options: &[(V, T)],
+        off: (u32, u32),
+        value: &V,
+    ) -> bool {
+        self.disabled_indices(off).iter().any(|&i| options[i as usize].0 == *value)
+    }
+
+    /// The default, if clearing a single choice would change it. It need not be an option.
+    fn clear_value<V: PartialEq, T>(
+        &self,
+        clear: Option<fn() -> V>,
+        options: &[(V, T)],
+        off: (u32, u32),
+        current: &V,
+    ) -> Option<V> {
+        clear
+            .filter(|_| !self.disabled)
+            .map(|default| default())
+            .filter(|v| v != current && !self.value_is_off(options, off, v))
     }
 
     /// Returns whether `key` was pressed while the widget of `response` had focus. For a
@@ -2194,6 +2333,7 @@ impl<'a> Ui<'a> {
             changed: false,
             submitted: false,
             pasted: false,
+            paste_rejected: false,
             closed: false,
         }
     }
@@ -2241,8 +2381,7 @@ impl<'a> Ui<'a> {
                 false => Font::ui(size),
             },
             color,
-            wrap: false,
-            line_clamp: None,
+            fit: Fit::Cut,
             shrink: false,
             line_height: None,
             align: Align::Start,
@@ -2254,7 +2393,7 @@ impl<'a> Ui<'a> {
         let TextSpec {
             ref text,
             font: face,
-            wrap,
+            fit,
             shrink,
             ..
         } = spec;
@@ -2264,8 +2403,13 @@ impl<'a> Ui<'a> {
         let m = self.renderer.font_system().metrics(face);
         let metrics = LineBox::new(&m, face.size, spec.line_height);
         // Minimum width: the widest unbreakable unit when wrapping, the ellipsis when truncating.
-        let (content, min) = if wrap {
-            let (w, min) = ctx.labels.widths(face, s, || {
+        let (content, min) = if matches!(fit, Fit::Wrap(_)) {
+            let source = Source {
+                font: face,
+                text: s,
+                runs: &[],
+            };
+            let (w, min) = ctx.labels.widths(source, || {
                 crate::wrap::measure(
                     s,
                     crate::wrap::LabelMeasure::new(self.renderer.font_system(), face, s),
@@ -2289,10 +2433,9 @@ impl<'a> Ui<'a> {
             text: spec.text,
             font: face,
             color: spec.color,
-            wrap,
-            line_clamp: spec.line_clamp,
+            fit,
             lines: 0..0,
-            ellipsis: false,
+            cut: Cut::None,
             metrics,
             align: spec.align,
             selection: 0..0,

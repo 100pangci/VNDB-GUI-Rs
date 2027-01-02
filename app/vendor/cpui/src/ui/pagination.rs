@@ -1,8 +1,6 @@
 //! Pagination: page controls for data shown a page at a time.
 
-use std::fmt::{self, Display, Formatter};
-
-use super::{Element, IconName, Kind, Response, Ui, Widget};
+use super::{Element, IconName, Kind, Pattern, Response, Ui, Widget};
 use crate::element::Content;
 use crate::locale::Locale;
 use crate::style::Style;
@@ -149,14 +147,14 @@ impl Widget for Pagination<'_> {
                     match item {
                         Item::Page(number) => {
                             let is_current = number == current;
-                            let label = PageLabel {
-                                pattern: if is_current {
+                            let label = page_label(
+                                if is_current {
                                     locale.current_page
                                 } else {
                                     locale.page
                                 },
-                                page: number,
-                            };
+                                number,
+                            );
                             let placed = ui.key(number, |ui| {
                                 let button = ui
                                     .button(format_args!("{}", number + 1))
@@ -210,10 +208,7 @@ impl Widget for Pagination<'_> {
         });
         ui.ctx.tree.close();
         let label = ui.push_text(locale.pagination);
-        let value = ui.push_text(PageLabel {
-            pattern: locale.page,
-            page: current,
-        });
+        let value = ui.push_text(page_label(locale.page, current));
         let disabled = ui.disabled;
         let access = ui.describe(id, node, accesskit::Role::Group);
         access.label = label;
@@ -253,19 +248,12 @@ fn next(ui: &mut Ui<'_>, locale: Locale, disabled: bool) -> Response {
     })
 }
 
-/// A page's name for assistive technology, from a pattern with `{page}`.
-struct PageLabel {
-    pattern: &'static str,
-    page: usize,
-}
-
-impl Display for PageLabel {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let number = self.page + 1;
-        match self.pattern.split_once("{page}") {
-            Some((before, after)) => write!(f, "{before}{number}{after}"),
-            None => write!(f, "{} {number}", self.pattern),
-        }
+/// A page's name for assistive technology.
+fn page_label(pattern: &'static str, page: usize) -> Pattern<usize> {
+    Pattern {
+        pattern,
+        hole: "{page}",
+        value: page + 1,
     }
 }
 

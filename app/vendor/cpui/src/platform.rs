@@ -10,6 +10,7 @@ mod badge_icon;
 pub(crate) mod drops;
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
 mod linux;
+pub(crate) mod popup;
 pub(crate) mod screens;
 mod time;
 #[cfg(target_arch = "wasm32")]
@@ -42,16 +43,21 @@ use windows::{set_text as set_system_text, text as system_text};
 #[cfg(windows)]
 pub(crate) use windows::raise_file_dialog;
 
-/// Prepares the event loop: on Windows, to read the flags of wheel messages.
+/// Builds the event loop shared by windowed and background apps.
 #[cfg(not(target_os = "android"))]
-pub(crate) fn prepare_event_loop<T>(builder: &mut winit::event_loop::EventLoopBuilder<T>) {
+pub(crate) fn build_event_loop<T>() -> Result<winit::event_loop::EventLoop<T>, crate::Error> {
+    let mut builder = winit::event_loop::EventLoop::with_user_event();
     #[cfg(windows)]
     winit::platform::windows::EventLoopBuilderExtWindows::with_msg_hook(
-        builder,
-        windows::watch_wheel,
+        &mut builder,
+        windows::filter_input,
     );
-    #[cfg(not(windows))]
-    let _ = builder;
+    let event_loop = builder.build().map_err(|e| crate::Error(e.to_string()))?;
+    // CPUI uses window events. On Windows, winit's unused Raw Input registration
+    // interferes with low-level keyboard hooks in the same process.
+    #[cfg(windows)]
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    Ok(event_loop)
 }
 
 /// Whether the wheel event being handled came with Control held by its own account, as a
@@ -67,6 +73,7 @@ pub(crate) fn wheel_control() -> bool {
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::ui::window_buttons::Controls;
 use cpui_render::{Color, DesktopTextSettings, Rect};
 use winit::dpi::LogicalSize;
 #[cfg(not(target_os = "macos"))]
@@ -75,9 +82,8 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes, WindowButtons};
 
-use crate::clipboard::ClipboardImage;
+use crate::clipboard::{ClipboardImage, CopyOutcome};
 use crate::file_dialog::FileDialog;
-use crate::input::Input;
 use crate::window::{Attention, Monitor};
 
 /// Clipboard text with `\n` newlines; a pasted `\r` would stay invisible in inputs.
@@ -85,16 +91,34 @@ pub(crate) fn clipboard_text() -> Option<String> {
     system_text().map(unix_newlines)
 }
 
-/// Writes `\r\n` newlines on Windows.
-pub(crate) fn set_clipboard_text(text: &str) {
-    if cfg!(windows) {
-        set_system_text(&windows_newlines(text));
-    } else {
-        set_system_text(text);
+/// Only tracked writes wait for the X server to confirm clipboard ownership.
+pub(crate) fn set_clipboard_text(_window: &Window, text: &str, _confirm: bool) -> CopyOutcome {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    {
+        set_system_text(text, _confirm)
+    }
+    #[cfg(any(
+        windows,
+        target_vendor = "apple",
+        target_os = "android",
+        target_arch = "wasm32"
+    ))]
+    {
+        #[cfg(windows)]
+        let sent = set_system_text(_window, text);
+        #[cfg(not(windows))]
+        let sent = set_system_text(text);
+        if !sent {
+            CopyOutcome::Failed
+        } else if cfg!(any(windows, target_os = "macos")) {
+            CopyOutcome::Copied
+        } else {
+            CopyOutcome::Unknown
+        }
     }
 }
 
-fn unix_newlines(text: String) -> String {
+pub(crate) fn unix_newlines(text: String) -> String {
     if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {
@@ -102,11 +126,17 @@ fn unix_newlines(text: String) -> String {
     }
 }
 
-fn windows_newlines(text: &str) -> String {
-    unix_newlines(text.to_owned()).replace('\n', "\r\n")
+/// `CF_UNICODETEXT` for both clipboard and drag. An embedded NUL would silently truncate a cut.
+#[cfg(any(windows, test))]
+fn windows_text(text: &str) -> Option<Vec<u8>> {
+    if text.contains('\0') {
+        return None;
+    }
+    let text = unix_newlines(text.to_owned()).replace('\n', "\r\n");
+    Some(text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect())
 }
 
-/// The clipboard's image as PNG, on Windows, Apple platforms and the X11 clipboard.
+/// The clipboard's image as PNG.
 pub(crate) fn clipboard_image() -> Option<ClipboardImage> {
     #[cfg(windows)]
     let image = windows::image();
@@ -114,21 +144,22 @@ pub(crate) fn clipboard_image() -> Option<ClipboardImage> {
     let image = apple::clipboard_image().and_then(ClipboardImage::from_png);
     #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
     let image = linux::image().and_then(ClipboardImage::from_png);
-    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+    #[cfg(target_os = "android")]
+    let image = android::clipboard_image().and_then(ClipboardImage::from_png);
+    #[cfg(target_arch = "wasm32")]
     let image = None;
     image
 }
 
-/// Writes `image` to the clipboard, on Windows, Apple platforms and the X11 clipboard.
-#[cfg_attr(
-    any(target_os = "android", target_arch = "wasm32"),
-    allow(unused_variables)
-)]
-pub(crate) fn set_clipboard_image(image: &ClipboardImage) {
+/// Writes `image` to the clipboard.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub(crate) fn set_clipboard_image(_window: &Window, image: &ClipboardImage) {
     #[cfg(windows)]
-    windows::set_image(image);
+    windows::set_image(_window, image);
     #[cfg(target_vendor = "apple")]
     apple::set_clipboard_image(image.png());
+    #[cfg(target_os = "android")]
+    android::set_clipboard_image(image.png());
     #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
     linux::set_image(image.png());
 }
@@ -145,25 +176,24 @@ pub(crate) type DialogParent = Option<linux::Exported>;
 pub(crate) type DialogParent = ();
 
 /// Starts dragging `out` from `window`, from `at` in logical pixels of the window, to other
-/// programs, and calls `done` when the drag ends: before this returns where the system runs it to
-/// its end (Windows), later where it hands it back (macOS). Returns `false`, without calling
-/// `done`, where it cannot start one.
+/// programs, and calls `done` after this returns, when the drag ends. Windows starts it from the
+/// message loop, outside the handling of the window's event, so that the window goes on painting
+/// while it runs. Returns `false`, without calling `done`, where it cannot start one.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn drag_out(
     window: &Arc<Window>,
     out: &crate::drag_out::DragOut,
-    image: Option<&crate::drag_out::DragImage>,
+    image: Option<crate::drag_out::DragImage>,
     at: (f32, f32),
     done: Box<dyn FnOnce(crate::drag_out::DragEnd)>,
 ) -> bool {
     #[cfg(windows)]
     {
-        let _ = (window, at);
-        done(windows::drag_out(out, image));
-        true
+        let _ = at;
+        windows::drag_out(window, out, image, done)
     }
     #[cfg(target_os = "macos")]
-    apple::drag_out(window, out, image, at, done)
+    apple::drag_out(window, out, image.as_ref(), at, done)
 }
 
 /// Shows a file dialog without blocking. Unsupported platforms report `None` at once.
@@ -400,15 +430,20 @@ pub(crate) fn shows_alpha(event_loop: &winit::event_loop::ActiveEventLoop) -> bo
 }
 
 /// Lets the pointer through `window` to what is behind it, or stops doing so. `transparent`
-/// tells whether the window keeps alpha.
+/// tells whether the window keeps alpha. Returns `true` where that waits for the next frame shown,
+/// on Wayland.
 #[cfg_attr(not(windows), allow(unused_variables))]
-pub(crate) fn set_click_through(window: &Window, click_through: bool, transparent: bool) {
+pub(crate) fn set_click_through(window: &Window, click_through: bool, transparent: bool) -> bool {
     // Unsupported on the web and mobile, where the error is the answer.
     let _ = window.set_cursor_hittest(!click_through);
     #[cfg(windows)]
     if click_through && !transparent {
         windows::show_layered(window);
     }
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    return linux::is_wayland(window);
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    false
 }
 
 /// Asks for attention for `window`, or stops asking (except on Wayland, where only focus ends a
@@ -547,13 +582,35 @@ pub(crate) fn keep_sizing_frame(window: &Window) {
     windows::keep_sizing_frame(window);
 }
 
+/// Keeps the content of `window`, which keeps alpha, as large as the window when it is maximized
+/// (Windows). Ignored elsewhere.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub(crate) fn cover_window(window: &Window) {
+    #[cfg(windows)]
+    windows::cover_window(window);
+}
+
 /// Asks for `window`'s content to be `size`. Returns `true` where that applies at once with no
 /// resize event to follow.
 pub(crate) fn request_inner_size(window: &Window, size: LogicalSize<f32>) -> bool {
     #[cfg(windows)]
     return windows::request_inner_size(window, size);
     #[cfg(not(windows))]
-    window.request_inner_size(size).is_some()
+    {
+        // AppKit keeps the bottom edge of a window without a title bar: keep the top one.
+        let corner = || {
+            let place = cfg!(target_os = "macos").then(|| window.outer_position().ok());
+            Some(place??.to_logical::<f64>(window.scale_factor()))
+        };
+        let before = corner();
+        let applied = window.request_inner_size(size).is_some();
+        if let Some(place) = before
+            && corner() != before
+        {
+            window.set_outer_position(place);
+        }
+        applied
+    }
 }
 
 /// Whether `window` can hide once shown: not on Wayland, where a window shows until it closes,
@@ -580,14 +637,27 @@ pub(crate) fn hide_window(window: &Window) -> Option<winit::dpi::Position> {
     let place = window.outer_position().ok().map(Into::into);
     #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
     let place = None;
+    // winit knows only of a window it minimized itself, and hiding one the shell minimized would
+    // otherwise clear that state without restoring its place.
+    #[cfg(windows)]
+    if window.is_minimized() == Some(true) {
+        window.set_minimized(true);
+    }
     window.set_visible(false);
     place
 }
 
-/// Shows the window menu of `window` at `(x, y)` in it, in logical pixels (Windows; winit shows
-/// it nowhere else).
-pub(crate) fn show_window_menu(window: &Window, (x, y): (f32, f32)) {
-    window.show_window_menu(winit::dpi::LogicalPosition::new(x, y));
+/// Asks the system for the window menu at `(x, y)` in logical pixels. Returns whether
+/// the platform handles the request and may take over the pointer.
+pub(crate) fn show_window_menu(window: &Window, (x, y): (f32, f32)) -> bool {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    let supported = linux::is_wayland(window);
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    let supported = cfg!(windows);
+    if supported {
+        window.show_window_menu(winit::dpi::LogicalPosition::new(x, y));
+    }
+    supported
 }
 
 /// Marks `button`, in physical pixels of the window's content, as its maximize button, which
@@ -607,11 +677,29 @@ pub(crate) fn title_bar_insets(window: &Window) -> crate::window::TitleBarInsets
     crate::window::TitleBarInsets::default()
 }
 
+/// The buttons cpui draws in an integrated title bar, as the desktop arranges them.
+pub(crate) fn window_controls(window: &Window) -> Controls {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    let asked = match linux::is_wayland(window) {
+        true => linux::portal::buttons(),
+        false => linux::xsettings::buttons(),
+    };
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    let asked: Option<Controls> = {
+        let _ = window;
+        None
+    };
+    asked.unwrap_or(Controls::DEFAULT)
+}
+
 /// Does what a double click on the title bar does: on macOS what System Settings choose (zoom,
 /// minimize or nothing), elsewhere maximize or restore.
 pub(crate) fn title_bar_double_click(window: &Window) {
     #[cfg(target_os = "macos")]
     match apple::title_bar_double_click() {
+        apple::DoubleClick::Zoom if window.is_resizable() && !is_fullscreen(window) => {
+            return apple::schedule_zoom(window);
+        }
         apple::DoubleClick::Zoom => {}
         apple::DoubleClick::Minimize => return minimize(window),
         apple::DoubleClick::Nothing => return,
@@ -734,33 +822,44 @@ pub(crate) const DRAW_ON_CREATE: bool = cfg!(any(target_os = "macos", target_os 
 /// Windows fill the screen and need safe area insets.
 pub(crate) const MOBILE: bool = cfg!(any(target_os = "ios", target_os = "android"));
 
+/// How to find the work area of a screen `window` can be on from the screen's `bounds`, both in
+/// physical pixels. Where the system does not tell, it is the whole screen.
+fn work_areas(window: &Window) -> impl Fn(&MonitorHandle, Rect) -> Rect + use<> {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    let x11 = (!linux::is_wayland(window)).then(linux::work_areas).flatten();
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    let _ = window;
+    move |_monitor: &MonitorHandle, bounds: Rect| {
+        #[cfg(windows)]
+        let area = windows::work_area(_monitor);
+        #[cfg(target_os = "macos")]
+        let area = apple::work_area(_monitor);
+        #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+        let area = x11.as_ref().and_then(|areas| areas.within(bounds));
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            all(unix, not(any(target_vendor = "apple", target_os = "android")))
+        )))]
+        let area: Option<Rect> = None;
+        let area = area.map(|area| area.intersect(bounds));
+        area.filter(|area| area.w > 0.0 && area.h > 0.0).unwrap_or(bounds)
+    }
+}
+
 /// The screens `window` can be on, and the bounds of each in physical pixels; none on the web and
 /// mobile.
 pub(crate) fn monitors(window: &Window) -> (Vec<Monitor>, Vec<Rect>) {
     if MOBILE || cfg!(target_arch = "wasm32") {
         return (Vec::new(), Vec::new());
     }
-    // Where the system does not tell, the work area is the whole screen.
-    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
-    let x11 = (!linux::is_wayland(window)).then(linux::work_areas).flatten();
-    let work_area = |_monitor: &MonitorHandle, _bounds: Rect| -> Option<Rect> {
-        #[cfg(windows)]
-        return windows::work_area(_monitor);
-        #[cfg(target_os = "macos")]
-        return apple::work_area(_monitor);
-        #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
-        return x11.as_ref().and_then(|areas| areas.within(_bounds));
-        #[allow(unreachable_code)]
-        None
-    };
+    let work_area = work_areas(window);
     let (handles, screens) = screens::read(window.available_monitors(), window.primary_monitor());
     let monitors = handles.iter().zip(&screens).map(|(monitor, screen)| {
         let bounds = screen.physical;
-        let work = work_area(monitor, bounds).map(|area| area.intersect(bounds));
-        let work = work.filter(|area| area.w > 0.0 && area.h > 0.0);
         Monitor {
             bounds: screen.logical,
-            work_area: screen.logical_area(work.unwrap_or(bounds)),
+            work_area: screen.logical_area(work_area(monitor, bounds)),
             scale: screen.scale,
             primary: screen.primary,
         }
@@ -943,6 +1042,15 @@ impl Native {
             clock.set_running(animating);
         }
     }
+
+    /// Windows: has the next timed wake painted inside the loops that do not run winit's timers,
+    /// as while a window is moved.
+    pub(crate) fn set_wake(&self, at: Option<Instant>) {
+        #[cfg(windows)]
+        self.clock.wake_at(at);
+        #[cfg(not(windows))]
+        let _ = at;
+    }
 }
 
 /// Adds text the input method inserted directly to a key event (macOS).
@@ -967,6 +1075,8 @@ pub(crate) fn key_event(event: KeyEvent) -> KeyEvent {
 )]
 pub(crate) enum TextEvent {
     Commit(String),
+    #[cfg(target_os = "android")]
+    Paste,
     /// Composing text and the input method's cursor in it (a byte range; `None` is the end);
     /// empty text ends composition.
     Preedit(String, Option<(usize, usize)>),
@@ -974,11 +1084,14 @@ pub(crate) enum TextEvent {
     /// nothing left in the control.
     #[cfg(any(target_os = "ios", target_os = "android"))]
     Key(crate::input::Key),
+    /// A key press the input method sent back unused, with the modifiers held as it was pressed.
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    Returned(KeyEvent, ModifiersState),
 }
 
-/// Syncs the system text control and returns true, where one handles input (iOS, `CpuiActivity`
-/// on Android, and CPUI's XIM client on X11). It shows or hides the keyboard by focus and resets
-/// when focus switches inputs. On false the caller toggles the IME through winit.
+/// Syncs the system text control and returns true where one handles input (iOS and X11).
+/// It resets when focus switches inputs. On false the caller toggles the IME through winit.
+#[cfg(not(target_os = "android"))]
 #[cfg_attr(not(target_os = "ios"), allow(unused_variables))]
 pub(crate) fn sync_text_field(
     window: &Arc<Window>,
@@ -991,31 +1104,28 @@ pub(crate) fn sync_text_field(
         apple::focus_text_field(window, focused, area, switched);
         true
     }
-    #[cfg(target_os = "android")]
-    {
-        android::sync_text_input(focused, switched)
-    }
     #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
     {
         linux::ime_sync(window, focused, area, switched)
     }
-    #[cfg(not(any(
-        target_os = "ios",
-        target_os = "android",
-        all(unix, not(any(target_vendor = "apple", target_os = "android")))
-    )))]
+    #[cfg(not(any(target_os = "ios", all(unix, not(target_vendor = "apple")))))]
     {
         false
     }
 }
 
-/// Forwards a key event to the input method CPUI owns (X11); returns whether it consumed the key.
-pub(crate) fn ime_key(window: &Window, pressed: bool) -> bool {
+/// Forwards a key event to the input method CPUI owns (X11). Returns whether the input method has
+/// the key press now: [`take_text`] gives it back if it is not used.
+pub(crate) fn ime_key(
+    window: &Window,
+    event: &winit::event::KeyEvent,
+    modifiers: ModifiersState,
+) -> bool {
     #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
-    return linux::ime_key(window, pressed);
+    return linux::ime_key(window, event, modifiers);
     #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
     {
-        let _ = (window, pressed);
+        let _ = (window, event, modifiers);
         false
     }
 }
@@ -1045,12 +1155,23 @@ pub(crate) fn ime_polling() -> Option<std::time::Duration> {
 }
 
 /// Handles the pending messages of the input method CPUI owns (X11) and returns whether any text
-/// changed.
+/// or key arrived.
 pub(crate) fn ime_poll() -> bool {
     #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
     return linux::ime_poll();
     #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
     false
+}
+
+/// Ends the composition the input method has open in `window`, whose text the interface dropped
+/// (macOS and Windows). Ignored elsewhere.
+pub(crate) fn discard_composition(window: &Window) {
+    #[cfg(target_os = "macos")]
+    apple::discard_composition(window);
+    #[cfg(windows)]
+    windows::cancel_composition(window);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = window;
 }
 
 /// Places the composition window of the IME at the caret `area`, in logical pixels, after winit
@@ -1062,39 +1183,22 @@ pub(crate) fn place_ime_composition(window: &Window, area: Rect) {
     let _ = (window, area);
 }
 
-/// Merges system control or input method text into `input`; `trace` logs to stderr.
-pub(crate) fn take_text(window: Option<&Window>, input: &mut Input, trace: bool) {
+/// Takes the text of the system control or the input method.
+pub(crate) fn take_text(window: Option<&Window>) -> Vec<TextEvent> {
     #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
     let _ = window;
     #[cfg(target_os = "ios")]
-    let events = apple::take_text_events();
+    return apple::take_text_events();
     #[cfg(target_os = "android")]
-    let events = android::take_text_events();
+    return android::take_text_events();
     #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
-    let events = linux::ime_take_text(window);
+    return linux::ime_take_text(window);
     #[cfg(not(any(
         target_os = "ios",
         target_os = "android",
         all(unix, not(any(target_vendor = "apple", target_os = "android")))
     )))]
-    let events: Vec<TextEvent> = Vec::new();
-    for event in events {
-        if trace {
-            eprintln!("cpui: text {event:?}");
-        }
-        match event {
-            TextEvent::Commit(text) => {
-                input.preedit.clear();
-                input.preedit_cursor = None;
-                input.text.push_str(&text);
-            }
-            TextEvent::Preedit(text, cursor) => {
-                (input.preedit, input.preedit_cursor) = (text, cursor);
-            }
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            TextEvent::Key(key) => input.push_key(key),
-        }
-    }
+    Vec::new()
 }
 
 #[cfg(test)]

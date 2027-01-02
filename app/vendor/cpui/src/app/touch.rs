@@ -1,8 +1,10 @@
-//! Touch gestures: finger events become taps, drag scrolls and long presses.
+//! Independent touch areas and the gestures for touches that start elsewhere.
 
 use std::time::Duration;
 
+use crate::TouchPhase;
 use crate::context::Context;
+use crate::context::contacts::Source;
 use crate::id::Id;
 use crate::input::{Input, TOUCH_SLOP};
 use crate::platform::Instant;
@@ -16,7 +18,7 @@ const TAP_TIME: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy)]
 struct Finger {
-    id: u64,
+    id: Source,
     start: (f32, f32),
     target: Option<Id>,
     last: (f32, f32),
@@ -39,31 +41,84 @@ impl Finger {
     }
 }
 
-/// The first two fingers are tracked: one taps, scrolls and presses, two pinch.
+/// The first two uncaptured fingers are tracked: one taps, scrolls and presses, two pinch.
 #[derive(Debug, Default)]
 pub(super) struct Touch {
     finger: Option<Finger>,
     /// The second finger, while it pinches with the first, and where it is.
-    second: Option<(u64, (f32, f32))>,
+    second: Option<(Source, (f32, f32))>,
     /// Until when a tapped widget looks pressed.
     tapped: Option<Instant>,
 }
 
 impl Touch {
-    pub(super) fn start(&mut self, id: u64, at: (f32, f32), now: Instant, ctx: &mut Context) {
-        if let Some(finger) = &mut self.finger {
-            if self.second.is_none() && !finger.pinched {
+    /// Routes a finger without letting an independent contact change the shared pointer.
+    /// Returns whether the input changed.
+    pub(super) fn handle(
+        &mut self,
+        ctx: &mut Context,
+        id: Source,
+        phase: TouchPhase,
+        at: (f32, f32),
+        now: Instant,
+    ) -> bool {
+        let first = self.finger.as_ref().filter(|f| f.id == id);
+        let second = self.second.filter(|&(other, _)| other == id);
+        let last = first.map(|f| f.last).or_else(|| second.map(|(_, at)| at));
+        if phase == TouchPhase::Down {
+            if last.is_some() {
+                return false;
+            }
+            // Only independent areas need a hit test for the second and later fingers.
+            let target = if self.finger.is_none() || ctx.contacts.enabled() {
+                ctx.pointer_hit(at).0
+            } else {
+                None
+            };
+            if ctx.contacts.start(id, target, at) {
+                return true;
+            }
+            if let Some(finger) = &mut self.finger {
+                if finger.pinched {
+                    return false;
+                }
                 finger.pinched = true;
                 self.second = Some((id, at));
+                ctx.cancel_touch_scroll();
                 ctx.input.cancel = true;
+            } else {
+                self.start(id, target, at, now, ctx);
             }
-            return;
+        } else if last.is_none() {
+            // Only a down can choose a target. This also ignores pen hover and late releases.
+            return ctx.contacts.update(id, phase, at);
+        } else if phase == TouchPhase::Move {
+            // Android reports all fingers when any one moves, including stationary ones.
+            if last == Some(at) {
+                return false;
+            }
+            self.moved(first.is_some(), at, &mut ctx.input);
+        } else if first.is_some() {
+            self.end(at, phase == TouchPhase::Cancel, now, ctx);
+        } else {
+            self.second = None;
         }
+        ctx.input.touch = true;
+        true
+    }
+
+    fn start(
+        &mut self,
+        id: Source,
+        target: Option<Id>,
+        at: (f32, f32),
+        now: Instant,
+        ctx: &mut Context,
+    ) {
         if self.tapped.take().is_some() {
             ctx.touched = None;
         }
         ctx.input.pointer = Some(at);
-        let (target, _) = ctx.pointer_hit(at);
         let grabbed = target.is_some_and(|id| ctx.grabbers.contains(&id));
         let caught = ctx.catch_fling();
         let input = &mut ctx.input;
@@ -89,31 +144,28 @@ impl Touch {
     }
 
     /// Beyond [`TOUCH_SLOP`] the press is cancelled and movement scrolls.
-    pub(super) fn moved(&mut self, id: u64, at: (f32, f32), input: &mut Input) {
+    fn moved(&mut self, first: bool, at: (f32, f32), input: &mut Input) {
         let Some(finger) = self.finger.as_mut() else {
             return;
         };
         if finger.pinched {
             // The two fingers zoom by how much further apart they are, about their middle.
-            let Some((second, other)) = self.second.as_mut() else {
+            let Some((_, other)) = self.second.as_mut() else {
                 return;
             };
-            let (a, b) = (finger.last, *other);
-            match id {
-                _ if id == finger.id => finger.last = at,
-                _ if id == *second => *other = at,
-                _ => return,
+            let apart = |p: (f32, f32), q: (f32, f32)| (p.0 - q.0).hypot(p.1 - q.1);
+            let before = apart(finger.last, *other);
+            if first {
+                finger.last = at;
+            } else {
+                *other = at;
             }
-            let apart = |(p, q): ((f32, f32), (f32, f32))| (p.0 - q.0).hypot(p.1 - q.1);
             let (c, d) = (finger.last, *other);
             let center = ((c.0 + d.0) / 2.0, (c.1 + d.1) / 2.0);
-            if apart((a, b)) > 0.0 {
-                input.pinch_by(apart((c, d)) / apart((a, b)), center);
+            if before > 0.0 {
+                input.pinch_by(apart(c, d) / before, center);
             }
             input.pointer = Some(center);
-            return;
-        }
-        if finger.id != id {
             return;
         }
         let past_slop = finger.past_slop(at);
@@ -135,22 +187,15 @@ impl Touch {
         input.pointer = Some(at);
     }
 
-    /// Handles lift and cancel. Returns whether this was the tracked finger.
-    pub(super) fn end(
-        &mut self,
-        id: u64,
-        at: (f32, f32),
-        cancelled: bool,
-        now: Instant,
-        ctx: &mut Context,
-    ) -> bool {
-        if self.second.is_some_and(|(second, _)| second == id) {
-            self.second = None;
-            return false;
-        }
-        let Some(finger) = self.finger.filter(|f| f.id == id) else {
-            return false;
+    /// Handles lift or cancellation of the primary finger.
+    fn end(&mut self, at: (f32, f32), cancelled: bool, now: Instant, ctx: &mut Context) {
+        let Some(finger) = self.finger.take() else {
+            return;
         };
+        self.second = None;
+        if cancelled {
+            ctx.cancel_touch_scroll();
+        }
         // A tap is delivered on lift, but cannot move its press to a different control.
         let missed = !finger.grabbed
             && !finger.held
@@ -164,8 +209,6 @@ impl Touch {
         // A long press cancelled its press already; lifting from it drops what it dragged.
         input.cancel |= cancel;
         (input.pointer, input.released, input.down) = (Some(at), true, false);
-        self.finger = None;
-        true
     }
 
     /// Shows a resting finger's widget pressed, fires a long press, and ends the pressed look of

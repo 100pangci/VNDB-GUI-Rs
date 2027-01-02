@@ -117,7 +117,7 @@ macro_rules! actions {
     };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ActionKey {
     ty: TypeId,
     name: &'static str,

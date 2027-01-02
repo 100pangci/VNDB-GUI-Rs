@@ -387,6 +387,9 @@ impl Icons {
         let t = ui.theme();
         let name = icon.name();
         let now = ui.elapsed().as_secs_f32();
+        if ui.take_copy_result(name) == Some(cpui::CopyOutcome::Copied) {
+            self.copied = Some((icon, now));
+        }
         let copied = matches!(self.copied, Some((i, at)) if i == icon && now - at < COPIED_FOR);
         let cell = ui
             .column()
@@ -416,8 +419,8 @@ impl Icons {
             ui.set_cursor(CursorIcon::Pointer);
         }
         if response.clicked() {
-            ui.copy_text(format_args!("IconName::{name}"));
-            self.copied = Some((icon, now));
+            ui.copy_text_with_id(name, format_args!("IconName::{name}"));
+            self.copied = None;
         }
         if copied {
             ui.request_repaint();

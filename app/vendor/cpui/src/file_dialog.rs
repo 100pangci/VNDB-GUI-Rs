@@ -55,7 +55,8 @@ pub struct FileFilter {
 /// A system file dialog, opened with [`Ui::show_file_dialog`].
 ///
 /// On Linux the desktop portal shows it, else `zenity` or `kdialog`. Where none can, and on iOS,
-/// Android and the web, it closes at once as [`FileDialogOutcome::Unavailable`].
+/// Android and the web, it closes at once as [`FileDialogOutcome::Unavailable`]. For Android
+/// documents, pass the same configuration to `cpui_documents::Request::show`.
 ///
 /// # Examples
 ///

@@ -43,6 +43,7 @@ impl<'a> Ui<'a> {
             radius: 0.0,
             passive: false,
             track_pointer: false,
+            multi_touch: false,
             decoration: false,
             role: None,
             label: None,
@@ -89,6 +90,36 @@ impl<'a> Ui<'a> {
     ) -> Element<'_, 'a, CustomArea> {
         Element::new(self, CustomArea::new(tag, width.into(), height.into()))
     }
+
+    /// Returns the active fingers and this frame's touch events for a canvas or custom area.
+    ///
+    /// The view is empty unless the widget opts in with `multi_touch`. Positions are in
+    /// logical pixels from the widget's top left.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let pad = ui.custom_area(0, 240, 120).multi_touch().response();
+    /// let fingers = ui.contacts_on(&pad).active().count();
+    /// ui.text(format_args!("{fingers} fingers"));
+    /// # });
+    /// ```
+    pub fn contacts_on(&self, response: &Response) -> crate::Contacts<'_> {
+        self.ctx.contacts.view(response.id)
+    }
+
+    fn area_response(&mut self, kind: Kind, track_pointer: bool, multi_touch: bool) -> Response {
+        let id = self.next_id(kind);
+        let response = self.respond(id);
+        if track_pointer && response.hovered {
+            self.ctx.pointer_tracked = true;
+        }
+        if multi_touch && !self.disabled && !self.inert {
+            self.ctx.register_contacts(id);
+        }
+        response
+    }
 }
 
 /// An area drawn by [`crate::App::paint`]; created by [`Ui::custom_area`].
@@ -108,6 +139,8 @@ pub struct CustomArea {
     height: Sizing,
     opaque: bool,
     revision: Option<u64>,
+    /// Painted again on every refresh; see [`CustomArea::animated`].
+    animated: bool,
     focusable: bool,
     /// Taken from the rest of the window while it has focus.
     keys: KeySet,
@@ -117,6 +150,7 @@ pub struct CustomArea {
     passive: bool,
     /// Asks for a frame on every move of the pointer in it; see [`CustomArea::track_pointer`].
     track_pointer: bool,
+    multi_touch: bool,
 }
 
 impl CustomArea {
@@ -127,12 +161,14 @@ impl CustomArea {
             height,
             opaque: false,
             revision: None,
+            animated: false,
             focusable: false,
             keys: KeySet::of(&[]),
             ime: false,
             radius: 0.0,
             passive: false,
             track_pointer: false,
+            multi_touch: false,
         }
     }
 }
@@ -152,6 +188,31 @@ impl Element<'_, '_, CustomArea> {
         self
     }
 
+    /// Marks parts of this area for repaint in this frame. Rectangles are logical pixels
+    /// relative to its top left. Calls accumulate, including across layout passes.
+    ///
+    /// Supply both the previous and new bounds of anything that moved. Use an empty slice for
+    /// unchanged content. This sets a default [revision](Self::revision) of zero. Changing the
+    /// revision still repaints the area, as does [animating](Self::animated) it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Rect;
+    /// # cpui::doctest::show(move |ui| {
+    /// let dirty = [Rect::new(10.0, 10.0, 40.0, 20.0)];
+    /// ui.custom_area(0, 200, 100).revision(1).damage(&dirty);
+    /// # });
+    /// ```
+    pub fn damage(mut self, rects: &[Rect]) -> Self {
+        self.spec().revision.get_or_insert(0);
+        if !rects.is_empty() {
+            let id = self.ui.peek_id(Kind::Custom);
+            self.ui.ctx.custom_damage.extend(rects.iter().map(|&rect| (id, rect)));
+        }
+        self
+    }
+
     /// The content revision: the area is redrawn only when it or the area's position changes, or
     /// something else redraws part of it. Without one, it is redrawn every frame.
     ///
@@ -165,6 +226,48 @@ impl Element<'_, '_, CustomArea> {
     /// ```
     pub fn revision(mut self, revision: u64) -> Self {
         self.spec().revision = Some(revision);
+        self
+    }
+
+    /// Paints the area again on every refresh while it shows, without running
+    /// [`ui`](crate::App::ui) again: for a waveform, a meter or other art that moves on its own,
+    /// this costs far less than [`Ui::request_repaint`].
+    ///
+    /// [`App::paint`](crate::App::paint) draws each of these frames, so it reads what changes
+    /// itself, such as a clock or a shared sample buffer. `ui` runs, and what it declares
+    /// changes, only when something else asks for a frame: input, a timer, a
+    /// [`Waker`](crate::Waker) or another animation. A [revision](Self::revision) is ignored.
+    /// In a browser, where the standard clock is not available, the `web-time` crate has one.
+    ///
+    /// In a window, the frames follow the screen's refresh. [`Context::frame`](crate::Context::frame)
+    /// runs `ui` every time and reports [`repaint`](crate::FrameOutput::repaint).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Instant;
+    ///
+    /// use cpui::{App, Color, Frame, Rect, Sizing, Ui};
+    ///
+    /// struct Pulse {
+    ///     start: Instant,
+    /// }
+    ///
+    /// impl App for Pulse {
+    ///     fn ui(&mut self, ui: &mut Ui<'_>) {
+    ///         ui.custom_area(0, Sizing::FILL, 48).animated();
+    ///     }
+    ///
+    ///     fn paint(&mut self, _tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+    ///         let phase = self.start.elapsed().as_secs_f32().fract();
+    ///         let bar = Rect::new(rect.x, rect.y, rect.w * phase, rect.h);
+    ///         frame.rect(bar, Color::hex(0x2563eb));
+    ///     }
+    /// }
+    /// # cpui::doctest::run(Pulse { start: Instant::now() });
+    /// ```
+    pub fn animated(mut self) -> Self {
+        self.spec().animated = true;
         self
     }
 
@@ -269,10 +372,9 @@ impl Element<'_, '_, CustomArea> {
         self
     }
 
-    /// Asks for a frame on every move of the pointer over the area, where normally a frame
-    /// follows only a change of the hovered widget, a drag or a touch. For anything drawn from
-    /// the pointer's position, such as a link that shows the hand cursor, a crosshair, or a
-    /// readout under the pointer, read with [`Ui::pointer`] and [`Ui::set_cursor`].
+    /// Asks for a frame whenever the pointer moves over the area. Moves before the same
+    /// refresh share a frame with the latest position, except during a drag.
+    /// For a link that shows the hand cursor, use [`Ui::pointer`] and [`Ui::set_cursor`].
     ///
     /// # Examples
     ///
@@ -291,15 +393,32 @@ impl Element<'_, '_, CustomArea> {
         self.spec().track_pointer = true;
         self
     }
+
+    /// Tracks each finger that starts in the area independently.
+    ///
+    /// Read the touches with [`Ui::contacts_on`]. Mouse input still goes through [`Response`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.custom_area(0, 240, 120).multi_touch().aria_label("Drawing pad");
+    /// # });
+    /// ```
+    pub fn multi_touch(mut self) -> Self {
+        self.spec().multi_touch = true;
+        self
+    }
 }
 
 impl Widget for CustomArea {
     fn show(self, ui: &mut Ui<'_>) -> Response {
-        let id = ui.next_id(Kind::Custom);
-        let mut response = ui.respond(id);
-        if self.track_pointer && response.hovered {
-            ui.ctx.pointer_tracked = true;
-        }
+        let mut response = ui.area_response(
+            Kind::Custom,
+            self.track_pointer,
+            self.multi_touch && !self.passive,
+        );
+        let id = response.id;
         if self.focusable {
             (response.focused, response.ring) = ui.take_focus(id, self.keys);
         }
@@ -308,9 +427,13 @@ impl Widget for CustomArea {
         let style = style.focus_ring(&theme, response.ring);
         let content = Content::Custom {
             key: self.tag,
-            revision: self.revision,
+            // An animated area changes every time it is painted.
+            revision: self.revision.filter(|_| !self.animated),
         };
         let node = ui.leaf(style, (0.0, 0.0), content);
+        if self.animated {
+            ui.ctx.animated.push(node);
+        }
         ui.widget(id, node, self.passive);
         if self.focusable {
             ui.focus_order(id, node);
@@ -319,7 +442,12 @@ impl Widget for CustomArea {
             // Until `Ui::set_ime_caret`, candidates open at the area.
             let size = ui.ctx.local_rect_of(id).map_or((0.0, 0.0), |r| (r.w, r.h));
             let caret = Rect::new(0.0, 0.0, size.0, size.1);
-            ui.ctx.ime = Some(ImeTarget { id, node, caret });
+            ui.ctx.ime = Some(ImeTarget {
+                id,
+                role: accesskit::Role::TextInput,
+                node,
+                caret,
+            });
         }
         if self.opaque {
             ui.ctx.opaque.push(node);
@@ -355,6 +483,7 @@ pub struct Canvas<'u, 'a> {
     passive: bool,
     /// Asks for a frame on every move of the pointer in it; see [`Canvas::track_pointer`].
     track_pointer: bool,
+    multi_touch: bool,
     /// Only shows something; see [`Canvas::decoration`].
     decoration: bool,
     /// How it is described to assistive technology; not at all unless one of these is set.
@@ -569,10 +698,9 @@ impl Canvas<'_, '_> {
         self
     }
 
-    /// Asks for a frame on every move of the pointer over the canvas, where normally a frame
-    /// follows only a change of the hovered widget, a drag or a touch. For anything drawn from
-    /// the pointer's position, such as a crosshair or a readout under the pointer, read with
-    /// [`Ui::pointer`] and [`Ui::set_cursor`].
+    /// Asks for a frame whenever the pointer moves over the canvas. Moves before the same
+    /// refresh share a frame with the latest position, except during a drag.
+    /// For a crosshair or a readout under the pointer, use [`Ui::pointer`] and [`Ui::set_cursor`].
     ///
     /// # Examples
     ///
@@ -589,6 +717,26 @@ impl Canvas<'_, '_> {
     /// ```
     pub fn track_pointer(mut self) -> Self {
         self.track_pointer = true;
+        self
+    }
+
+    /// Tracks each finger that starts in the canvas independently.
+    ///
+    /// Read the touches with [`Painter::contacts`] while drawing or [`Ui::contacts_on`] afterward.
+    /// Mouse input still goes through [`Response`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # cpui::doctest::show(move |ui| {
+    /// let pad = ui.canvas(240, 120).multi_touch().paint(|_| {});
+    /// if pad.clicked() {
+    ///     // Handle a mouse click.
+    /// }
+    /// # });
+    /// ```
+    pub fn multi_touch(mut self) -> Self {
+        self.multi_touch = true;
         self
     }
 
@@ -625,11 +773,12 @@ impl Canvas<'_, '_> {
     /// ```
     pub fn paint(self, draw: impl FnOnce(&mut Painter<'_>)) -> Response {
         let ui = self.ui;
-        let id = ui.next_id(Kind::Canvas);
-        let mut response = ui.respond(id);
-        if self.track_pointer && response.hovered {
-            ui.ctx.pointer_tracked = true;
-        }
+        let mut response = ui.area_response(
+            Kind::Canvas,
+            self.track_pointer,
+            self.multi_touch && !self.passive && !self.decoration,
+        );
+        let id = response.id;
         if self.focusable {
             (response.focused, response.ring) = ui.take_focus(id, self.keys);
         }
@@ -653,6 +802,7 @@ impl Canvas<'_, '_> {
             theme,
             size,
             response,
+            contacts: ctx.contacts.view(id),
             opaque: false,
             ime: ime.then_some(&ctx.input),
             caret: None,
@@ -674,7 +824,12 @@ impl Canvas<'_, '_> {
         if ime {
             // Without a caret, candidates open at the canvas.
             let caret = caret.unwrap_or(Rect::new(0.0, 0.0, size.0, size.1));
-            ui.ctx.ime = Some(ImeTarget { id, node, caret });
+            ui.ctx.ime = Some(ImeTarget {
+                id,
+                role: accesskit::Role::TextInput,
+                node,
+                caret,
+            });
         }
         let described = self.role.is_some()
             || self.label.is_some()

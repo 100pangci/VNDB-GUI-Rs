@@ -28,15 +28,14 @@ use crate::style::{Sizing, Style};
 /// ```
 #[derive(Clone)]
 pub struct Bitmap {
-    width: u32,
-    height: u32,
-    rgba: Arc<[u8]>,
+    data: Arc<cpui_render::Bitmap>,
     key: u64,
 }
 
 impl PartialEq for Bitmap {
     fn eq(&self, other: &Self) -> bool {
-        self.size() == other.size() && self.rgba == other.rgba
+        Arc::ptr_eq(&self.data, &other.data)
+            || self.size() == other.size() && self.rgba() == other.rgba()
     }
 }
 
@@ -55,15 +54,16 @@ impl Bitmap {
     /// assert_eq!(bitmap.size(), (2, 1));
     /// ```
     pub fn from_rgba(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Option<Bitmap> {
-        let rgba = rgba.into();
-        let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        (rgba.len() == len).then(|| Bitmap {
-            width,
-            height,
-            rgba,
+        let bitmap = cpui_render::Bitmap::from_shared_rgba(width, height, rgba.into())?;
+        Some(Bitmap {
+            data: Arc::new(bitmap),
             key: NEXT.fetch_add(1, Ordering::Relaxed),
         })
+    }
+
+    pub(crate) fn pixels(&self) -> &cpui_render::Bitmap {
+        &self.data
     }
 
     /// Decodes a PNG of any color type and bit depth, interlaced or not, to 8-bit RGBA.
@@ -204,7 +204,7 @@ impl Bitmap {
     /// # });
     /// ```
     pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        self.data.size()
     }
 
     /// The pixels, row by row from the top left, four bytes each: red, green, blue and alpha,
@@ -220,7 +220,7 @@ impl Bitmap {
     /// assert_eq!(bitmap.rgba(), rgba);
     /// ```
     pub fn rgba(&self) -> &[u8] {
-        &self.rgba
+        self.data.rgba()
     }
 
     /// Tells images apart: shared by clones, and new for each bitmap made, even from reused pixels.
@@ -231,7 +231,7 @@ impl Bitmap {
     /// The `width` × `height` pixels at `(x, y)` scaled to `size`; see
     /// `cpui_render::scale_rgba`.
     pub(crate) fn scaled(&self, area: (u32, u32, u32, u32), size: (u32, u32)) -> Bitmap {
-        let out = cpui_render::scale_rgba(&self.rgba, self.width, area, size);
+        let out = cpui_render::scale_rgba(self.rgba(), self.size().0, area, size);
         Bitmap::from_rgba(size.0, size.1, out).expect("the size matches the pixels")
     }
 }
@@ -265,7 +265,7 @@ impl std::error::Error for ImageError {}
 
 impl fmt::Debug for Bitmap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Bitmap({}×{})", self.width, self.height)
+        write!(f, "Bitmap({}×{})", self.size().0, self.size().1)
     }
 }
 
@@ -389,7 +389,8 @@ impl Widget for Image {
         let id = ui.next_id(Kind::Image);
         let response = ui.respond(id);
         let style = Style::default().w(self.width).h(self.height);
-        let content = (self.bitmap.width as f32, self.bitmap.height as f32);
+        let (w, h) = self.bitmap.size();
+        let content = (w as f32, h as f32);
         let node = ui.leaf(style, content, Content::Image(self.bitmap));
         ui.decoration(id, node);
         if !self.alt.is_empty() {

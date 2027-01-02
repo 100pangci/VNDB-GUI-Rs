@@ -7,7 +7,7 @@ use cpui_render::{Color, Font, Frame, PathList, Rect};
 use crate::style::Align;
 use crate::ui::Bitmap;
 use crate::ui::IconName;
-use crate::wrap::LineBox;
+use crate::wrap::{Cut, Fit, LineBox};
 
 #[derive(Debug, Clone)]
 pub(crate) enum Content {
@@ -18,17 +18,13 @@ pub(crate) enum Content {
         text: Range<u32>,
         font: Font,
         color: Color,
-        /// Wraps to the container's width.
-        wrap: bool,
-        /// Wraps to at most this many lines.
-        line_clamp: Option<u32>,
+        fit: Fit,
         /// Wrapped lines in `Context::lines`. Without wrapping: empty, or the one truncated line.
         lines: Range<u32>,
-        /// Its last line ends with an ellipsis.
-        ellipsis: bool,
+        cut: Cut,
         metrics: LineBox,
         align: Align,
-        /// Selected bytes of `text`; empty without a selection.
+        /// Selected bytes of the displayed label; empty without a selection.
         selection: Range<u32>,
     },
     /// A paragraph of styled runs (see [`crate::rich`]).

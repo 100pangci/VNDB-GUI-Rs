@@ -33,6 +33,7 @@ fluent-bundle = { workspace = true, optional = true }
 fluent-syntax = { workspace = true, optional = true }
 fluent-langneg = { workspace = true, optional = true }
 unic-langid = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -47,6 +48,8 @@ webp = ["dep:image-webp"]
 word-break = []
 # Translations of the application's text in Fluent files (`cpui::i18n`, `t!`).
 i18n = ["dep:fluent-bundle", "dep:fluent-syntax", "dep:fluent-langneg", "dep:unic-langid"]
+# `Serialize` and `Deserialize` for `Date` and `Time`, as the text they display.
+serde = ["dep:serde"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -79,6 +82,7 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
+    "Win32_UI_Input_Touch",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
